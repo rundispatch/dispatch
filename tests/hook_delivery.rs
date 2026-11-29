@@ -42,7 +42,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-fn flock(path: &Path) -> fs::File {
+fn flock(path: &Path) -> Held {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let file = fs::OpenOptions::new()
         .create(true)
@@ -55,7 +55,20 @@ fn flock(path: &Path) -> fs::File {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    file
+    Held(file)
+}
+
+/// A lock `flock` took. Dropped, it unlocks, as Dispatch's `OperationLock`
+/// does, before its descriptor closes: a child another test's thread is
+/// starting holds a copy of every descriptor until it execs, and a lock
+/// let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 struct Project {
@@ -63,7 +76,7 @@ struct Project {
     root: PathBuf,
     worktree: PathBuf,
     state: PathBuf,
-    watched: Option<fs::File>,
+    watched: Option<Held>,
 }
 
 impl Project {
@@ -98,26 +111,6 @@ impl Project {
     fn hold_watch(&mut self) {
         let lock = format!("serve-{}.lock", Self::key(&self.root));
         self.watched = Some(flock(&self.state.join("locks").join(lock)));
-    }
-
-    /// Let go of the serve lock, and wait until nobody holds it: a process
-    /// forked meanwhile holds it with us until it execs.
-    fn release_watch(&mut self) {
-        self.watched = None;
-        let path = self
-            .state
-            .join("locks")
-            .join(format!("serve-{}.lock", Self::key(&self.root)));
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            let probe = fs::File::open(&path).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the serve lock stayed held");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn dispatch(&self, args: &[&str]) -> Output {
@@ -287,7 +280,7 @@ impl Project {
 
     /// Run the project owner until `done` holds, then stop it.
     fn owner(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
-        self.release_watch();
+        self.watched = None;
         let output = self.dispatch(&["start"]);
         assert!(output.status.success(), "{output:?}");
         let deadline = Instant::now() + Duration::from_secs(300);

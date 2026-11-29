@@ -245,9 +245,13 @@ impl Project {
             .truncate(false)
             .open(path)
             .unwrap();
-        // SAFETY: the descriptor is open for the whole call. Closing the file
-        // lets go of the lock again.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        // SAFETY: the descriptor is open for the whole call.
+        let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+        // Unlocked before it closes: a child another test's thread is
+        // starting holds a copy of the descriptor until it execs.
+        // SAFETY: unlocks only this probe's descriptor.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        free
     }
 
     fn source_lock(&self) -> PathBuf {

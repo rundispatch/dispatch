@@ -20,6 +20,17 @@ use dispatch::{
 };
 use serde_json::Value;
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn db(state_dir: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(state_dir.join("dispatch.db")).unwrap()
 }
@@ -449,7 +460,7 @@ impl AllocationFixture {
         fs::create_dir_all(&state_dir).unwrap();
         fs::write(source.join("src/lib.rs"), "pub fn original() {}\n").unwrap();
         let agent = temp.path().join("codex");
-        fs::write(
+        executable(
             &agent,
             "#!/bin/sh\n\
              if [ \"$1\" = \"--version\" ]; then printf 'codex fixture 1.0\\n'; exit 0; fi\n\
@@ -465,9 +476,7 @@ impl AllocationFixture {
              fi\n\
              printf 'delivered\\n' > delivered.txt\n\
              printf '{\"type\":\"result\",\"model\":\"observed-model\"}\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fs::write(
             source.join("dispatch.yml"),
             format!(

@@ -650,6 +650,10 @@ fn finish_waits_for_the_owner_to_let_go_of_the_run() {
     assert_eq!(held, 0);
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        // Unlocked before it closes: a child another test's thread is
+        // starting holds a copy of the descriptor until it execs.
+        // SAFETY: unlocks only the descriptor this test locked.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
         drop(lock);
     });
     let finish = p.dispatch(&["finish", &id]);

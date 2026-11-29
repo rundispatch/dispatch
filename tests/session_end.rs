@@ -403,6 +403,11 @@ fn an_end_with_the_process_gone_finishes_the_work_and_its_checks_run_once() {
     );
     p.ticks();
     assert_eq!(p.checks_run(), 1);
+    // Its event may be written a moment after the record, as in
+    // `assert_reopened`.
+    wait_until("the finishing event", || {
+        !p.events(&id, "attach.finished").is_empty()
+    });
     assert_eq!(p.events(&id, "attach.finished").len(), 1);
 }
 

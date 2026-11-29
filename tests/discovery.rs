@@ -747,6 +747,10 @@ fn a_registration_in_flight_is_left_alone_and_a_failure_is_noted_once_then_retri
     p.ticks();
     assert!(p.runs().is_empty());
     assert!(p.listed().is_empty());
+    // Unlocked before it closes: a child another test's thread is starting
+    // holds a copy of the descriptor until it execs.
+    // SAFETY: unlocks only the descriptor this test locked.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
     drop(file);
     wait_until("Work once the lock is free", || p.runs_in(&held).len() == 1);
 

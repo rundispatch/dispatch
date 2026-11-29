@@ -17,8 +17,19 @@ struct Fixture {
     source: PathBuf,
     state: PathBuf,
 }
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 fn executable(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }

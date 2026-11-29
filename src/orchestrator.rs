@@ -4517,13 +4517,21 @@ mod tests {
             fs::write(project.join("original.txt"), "original")?;
             let agent = temp.path().join("codex");
             let marker = temp.path().join("spawned");
+            // Only `cp` ever writes the agent, so no child another test's
+            // thread is forking holds it open for writing (ETXTBSY).
+            let staged = agent.with_extension("script");
             fs::write(
-                &agent,
+                &staged,
                 format!(
                     "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fixture; exit 0; fi\nif [ \"$1\" = 'app-server' ]; then\nwhile IFS= read -r line; do\ncase \"$line\" in\n*'\"id\":0'*) printf '%s\\n' '{{\"id\":0,\"result\":{{\"userAgent\":\"fixture\"}}}}' ;;\n*'\"id\":1'*) printf '%s\\n' '{{\"id\":1,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\",\"email\":\"fixture@example.invalid\"}}}}}}' ;;\n*'\"id\":2'*) printf '%s\\n' '{{\"id\":2,\"result\":{{\"rateLimitsByLimitId\":{{}}}}}}'; exit 0 ;;\nesac\ndone\nexit 0\nfi\ntouch '{}'\n",
                     marker.display()
                 ),
             )?;
+            let copied = std::process::Command::new("cp")
+                .arg(&staged)
+                .arg(&agent)
+                .status()?;
+            assert!(copied.success());
             fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
             fs::write(
                 project.join("dispatch.yml"),

@@ -20,6 +20,19 @@ struct Project {
     state: PathBuf,
 }
 
+/// A descriptor on a lock this test probes or holds. Dropped, it unlocks, as
+/// Dispatch's `OperationLock` does, before it closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only this guard's own descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Project {
     /// A plain directory (not Git), with no `resources.yml` anywhere.
     fn new() -> Self {
@@ -75,9 +88,10 @@ impl Project {
         let Ok(file) = fs::OpenOptions::new().write(true).open(self.lock_path()) else {
             return false;
         };
+        let probe = Held(file);
         // SAFETY: a non-blocking probe on a descriptor this function owns;
-        // closing it on return releases the probe.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+        // dropping it on return releases the probe.
+        unsafe { libc::flock(probe.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
     }
 }
 
@@ -273,8 +287,11 @@ fn stop_never_signals_a_process_the_record_does_not_identify() {
     // Lock held by someone the record does not identify: refused.
     fs::write(project.record_path(), record.to_string()).unwrap();
     fs::create_dir_all(project.lock_path().parent().unwrap()).unwrap();
-    let holder = fs::File::create(project.lock_path()).unwrap();
-    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let holder = Held(fs::File::create(project.lock_path()).unwrap());
+    assert_eq!(
+        unsafe { libc::flock(holder.0.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
     let refused = project.dispatch(&["stop"]);
     assert!(!refused.status.success());
     assert!(

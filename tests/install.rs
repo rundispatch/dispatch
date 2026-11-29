@@ -19,6 +19,17 @@ use sha2::{Digest, Sha256};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// The release archive this machine installs. Elsewhere `uname` is made to
 /// claim Linux on x86_64, whose archive then holds this machine's binary.
 fn platform() -> (&'static str, Option<(&'static str, &'static str)>) {
@@ -116,23 +127,19 @@ impl Install {
             Some(value) => format!("echo {value}"),
             None => "echo 'unknown oid' >&2; exit 1".into(),
         };
-        fs::write(
+        executable(
             &path,
-            format!("#!/bin/sh\n[ \"$*\" = \"-n sysctl.proc_translated\" ] || exit 1\n{answer}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$*\" = \"-n sysctl.proc_translated\" ] || exit 1\n{answer}\n"),
+        );
     }
 
     /// A `uname` that reports `system` and `machine`.
     fn uname(&self, system: &str, machine: &str) {
         let path = self.tools.join("uname");
-        fs::write(
+        executable(
             &path,
-            format!("#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; esac\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; esac\n"),
+        );
     }
 
     /// `sh scripts/install.sh` with only the system's directories on `PATH`.
@@ -575,8 +582,10 @@ fn the_packager_names_each_archive_as_the_installer_asks_for_it() {
     let built = install.temp.path().join("built");
     fs::create_dir_all(&built).unwrap();
     let binary = built.join("dispatch");
-    fs::write(&binary, format!("#!/bin/sh\necho \"dispatch {VERSION}\"\n")).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(
+        &binary,
+        &format!("#!/bin/sh\necho \"dispatch {VERSION}\"\n"),
+    );
     // This machine's own name only where it is one of the four.
     let native = platform().1.is_none().then_some(None);
     for target in native

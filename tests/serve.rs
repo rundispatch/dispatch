@@ -21,8 +21,14 @@ use std::{
 use assert_cmd::cargo_bin_cmd;
 use serde_json::Value;
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 fn executable(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 

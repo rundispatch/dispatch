@@ -46,7 +46,20 @@ struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
-    watched: Option<fs::File>,
+    watched: Option<Held>,
+}
+
+/// The serve lock `hold_watch` took. Dropped, it unlocks, as Dispatch's
+/// `OperationLock` does, before its descriptor closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Project {
@@ -87,18 +100,12 @@ impl Project {
         // SAFETY: the descriptor stays open while the lock is held.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(locked, 0);
-        self.watched = Some(file);
+        self.watched = Some(Held(file));
     }
 
-    /// Run the owner: let go of the serve lock, wait until a process
-    /// forked meanwhile no longer holds it with us, and start it.
+    /// Run the owner: let go of the serve lock, and start it.
     fn start_owner(&mut self) {
         self.watched = None;
-        self.until("the serve lock is free", |p| {
-            let probe = fs::File::open(p.serve_lock()).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-        });
         self.ok(&["start"]);
     }
 

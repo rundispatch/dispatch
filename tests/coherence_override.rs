@@ -6,13 +6,29 @@
 //! `auth.validate(token)`.
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 use assert_cmd::cargo_bin_cmd;
 use serde_json::Value;
 
 const ADMIN: &str =
     "from auth import validate\n\n\ndef require_admin(token):\n    return validate(token)\n";
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -34,14 +50,12 @@ impl Fixture {
         )
         .unwrap();
         let agent = temp.path().join("agent");
-        fs::write(
+        executable(
             &agent,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'fixture 1.0\\n'; exit 0; fi\ncat > admin.py <<'PY'\n{ADMIN}PY\nprintf '{{\"type\":\"result\",\"model\":\"fixture\"}}\\n'\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fs::write(
             source.join("dispatch.yml"),
             format!(

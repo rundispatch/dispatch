@@ -449,16 +449,13 @@ def listed_order(watch, candidates):
 
 
 def confirm(watch, question):
-    """Answer a confirmation with its non-Cancel choice."""
+    """Answer with the first choice, the non-Cancel one (focus starts on
+    Cancel, the last). Wait until the frame shows it focused, so the digit
+    is seen to move focus, then Enter."""
     watch.shows(question)
-    for digit in "123":
-        watch.send(digit)
-        watch.settle(0.3)
-        chosen = watch.selected() or ""
-        if "Cancel" not in chosen:
-            watch.send("\r")
-            return
-    raise AssertionError("no choice besides Cancel\n" + watch.screen())
+    watch.send("1")
+    watch.until("the first choice focused", lambda: "Cancel" not in (watch.selected() or "Cancel"))
+    watch.send("\r")
 
 
 # --------------------------------------------------------------- the project

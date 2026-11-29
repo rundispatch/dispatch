@@ -53,7 +53,20 @@ struct Project {
     worktree: PathBuf,
     state: PathBuf,
     /// Held, the project counts as watched with no owner running.
-    watched: Option<fs::File>,
+    watched: Option<Held>,
+}
+
+/// The serve lock `hold_watch` took. Dropped, it unlocks, as Dispatch's
+/// `OperationLock` does, before its descriptor closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -113,23 +126,6 @@ impl Project {
         self.state.join("locks").join(format!("serve-{key}.lock"))
     }
 
-    /// Let go of the project's serve lock. A process another test forked
-    /// meanwhile holds it with us until it execs, which a loaded machine
-    /// delays: wait until nobody holds it.
-    fn release_watch(&mut self) {
-        self.watched = None;
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            let probe = fs::File::open(self.serve_lock()).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the serve lock stayed held");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// Hold the project's serve lock, as an owner would.
     fn hold_watch(&mut self) {
         let path = self.serve_lock();
@@ -145,7 +141,7 @@ impl Project {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        self.watched = Some(file);
+        self.watched = Some(Held(file));
     }
 
     fn dispatch(&self, args: &[&str]) -> Output {
@@ -336,7 +332,7 @@ impl Project {
     /// Run the project owner until `done` holds, then stop it, and return its
     /// log.
     fn owner(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> String {
-        self.release_watch();
+        self.watched = None;
         let output = self.dispatch(&["start"]);
         assert!(
             output.status.success(),
@@ -436,7 +432,7 @@ fn killed_after_the_workspace_lock_nothing_is_captured_and_the_owner_removes_it(
     let (mut p, id) = killed_at("after_lock");
     assert_eq!(p.registrations()[0].1, ["registration.lock"]);
     // Younger than the budget, a registration may still be running.
-    p.release_watch();
+    p.watched = None;
     let output = Command::new(assert_cmd::cargo_bin!("dispatch"))
         .arg("--state-dir")
         .arg(&p.state)
