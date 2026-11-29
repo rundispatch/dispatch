@@ -200,3 +200,136 @@ fn first_metadata_path(state: &Path) -> Option<PathBuf> {
         .map(|entry| entry.path().join("metadata.json"))
         .find(|path| path.is_file())
 }
+
+/// Runs `git` in `dir` as a person would, under a fixed identity and with
+/// none of this machine's Git configuration.
+fn person_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A Git source at `temp/source` with one commit of `a.txt` and a
+/// `dispatch.yml` whose one check is `check`, and `exclude` as its
+/// `.git/info/exclude`.
+fn git_source(temp: &Path, check: &str, exclude: &str) -> PathBuf {
+    let source = temp.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.txt"), "a\n").unwrap();
+    fs::write(
+        source.join("dispatch.yml"),
+        format!("checks:\n  verify:\n    - {check}\n"),
+    )
+    .unwrap();
+    person_git(&source, &["init", "--quiet"]);
+    person_git(&source, &["add", "-A"]);
+    person_git(&source, &["commit", "--quiet", "-m", "initial"]);
+    fs::write(source.join(".git/info/exclude"), exclude).unwrap();
+    source
+}
+
+/// The metadata of a native `fake-good` run of `source`, which succeeded.
+fn fake_good_run(state: &Path, source: &Path) -> Value {
+    let output = cargo_bin_cmd!("dispatch")
+        .arg("--state-dir")
+        .arg(state)
+        .arg("run")
+        .arg(source)
+        .arg("--allow-unsafe-local")
+        .args(["--task", "Write a file.", "--agent", "fake-good", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run_id = result["run_id"].as_str().unwrap();
+    let metadata = state.join("runs").join(run_id).join("metadata.json");
+    serde_json::from_slice(&fs::read(metadata).unwrap()).unwrap()
+}
+
+/// A file that only `.git/info/exclude` ignores, as Claude Code's own lines
+/// there do, is in the candidate and ignored there as in the baseline: the
+/// agent and its checks see it, and Δ does not hold it.
+#[cfg(unix)]
+#[test]
+fn a_file_only_info_exclude_ignores_is_in_the_candidate_for_the_agent_and_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = git_source(
+        temp.path(),
+        "test \"$(cat local.txt)\" = abc",
+        "/local.txt\n",
+    );
+    fs::write(source.join("local.txt"), "abc\n").unwrap();
+
+    let metadata = fake_good_run(&temp.path().join("state"), &source);
+    let candidate = &metadata["candidates"][0];
+    assert_eq!(candidate["status"], "completed");
+    assert_eq!(candidate["checks"][0]["status"], "passed");
+    assert_eq!(
+        candidate["diff_stats"]["changed_files"],
+        serde_json::json!(["dispatch-fake-good.txt"])
+    );
+    let workspace = Path::new(candidate["workspace_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(workspace.join("local.txt")).unwrap(),
+        "abc\n"
+    );
+}
+
+/// Another worktree of the source inside it, under the `.claude/worktrees/`
+/// its `info/exclude` ignores as Claude Code writes it, is in neither the
+/// baseline nor the candidate, and stays as it was in the source.
+#[cfg(unix)]
+#[test]
+fn an_ignored_worktree_inside_the_source_is_never_copied_into_a_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = git_source(temp.path(), "test -f a.txt", "**/.claude/worktrees/\n");
+    person_git(
+        &source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "wt",
+            ".claude/worktrees/wt",
+        ],
+    );
+    let worktree = source.join(".claude/worktrees/wt");
+    fs::create_dir(worktree.join("target")).unwrap();
+    fs::write(worktree.join("target/out.bin"), "build output\n").unwrap();
+
+    let metadata = fake_good_run(&temp.path().join("state"), &source);
+    let candidate = &metadata["candidates"][0];
+    assert_eq!(candidate["status"], "completed");
+    assert_eq!(candidate["checks"][0]["status"], "passed");
+    for root in [&metadata["baseline_path"], &candidate["workspace_path"]] {
+        let root = Path::new(root.as_str().unwrap());
+        assert!(root.join("a.txt").is_file(), "{}", root.display());
+        assert!(
+            !root.join(".claude/worktrees/wt").exists(),
+            "{}",
+            root.display()
+        );
+    }
+    assert!(worktree.join(".git").is_file());
+    assert!(worktree.join("target/out.bin").is_file());
+}

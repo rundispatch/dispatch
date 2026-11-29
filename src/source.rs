@@ -309,13 +309,17 @@ pub(crate) fn create_snapshot_with_mode(
         .prefix(".dispatch-baseline-")
         .tempdir_in(run_dir)
         .with_context(|| format!("failed to create a snapshot in {}", run_dir.display()))?;
-    copy_tree_contents(&source, staging.path())?;
+    // Outside strict mode a Git source is fenced by its ignore rules, and
+    // another repository or worktree in it that they exclude, such as a
+    // runtime's worktree with its build output, is left out of the copy.
+    // Strict mode fences the whole tree, so it copies the whole tree.
+    let by_ignore_rules = !strict && matches!(kind, SourceKind::Git | SourceKind::GitWorktree);
+    copy_tree(&source, staging.path(), by_ignore_rules)?;
 
     // A source changed while it was being copied is not a trustworthy baseline.
     // Check both ends so a mixed snapshot cannot be accepted silently.
     let fingerprint_after = fingerprint(&source)?;
-    let copied_fingerprint = if !strict && matches!(kind, SourceKind::Git | SourceKind::GitWorktree)
-    {
+    let copied_fingerprint = if by_ignore_rules {
         fingerprint_git_tree(staging.path(), &source)?
     } else {
         fingerprint(staging.path())?
@@ -635,7 +639,7 @@ pub fn create_candidate_workspace(baseline_path: &Path, candidate_dir: &Path) ->
             .arg(&candidate_dir);
         checked_output(clone, "failed to clone the frozen baseline")?;
 
-        configure_candidate_repository(&candidate_dir)?;
+        configure_candidate_repository(&candidate_dir, &baseline_path)?;
         let mut read_tree = git_command(&candidate_dir);
         read_tree.args(["read-tree", "HEAD"]);
         checked_output(read_tree, "failed to prepare the candidate Git index")?;
@@ -1670,7 +1674,20 @@ pub(crate) fn parents_are_directories(
 }
 
 fn copy_tree_contents(source: &Path, destination: &Path) -> Result<()> {
+    copy_tree(source, destination, false)
+}
+
+/// `copy_tree_contents`. With `leave_out_ignored_repositories`, `source` is a
+/// Git checkout, and another repository or worktree in it (a directory holding
+/// `.git`) that its ignore rules exclude is not copied at all.
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    leave_out_ignored_repositories: bool,
+) -> Result<()> {
     let mut directory_permissions = Vec::new();
+    // The walk is depth first, so it leaves a kept repository for good.
+    let mut kept_repository: Option<PathBuf> = None;
     let mut entries = WalkDir::new(source)
         .follow_links(false)
         .into_iter()
@@ -1690,6 +1707,20 @@ fn copy_tree_contents(source: &Path, destination: &Path) -> Result<()> {
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
 
         if metadata.is_dir() {
+            // Git never looks inside a nested repository for the checkout's
+            // rules, so one that is kept is copied whole, as it is.
+            if leave_out_ignored_repositories
+                && !kept_repository
+                    .as_ref()
+                    .is_some_and(|kept| relative.starts_with(kept))
+                && fs::symlink_metadata(entry.path().join(".git")).is_ok()
+            {
+                if is_ignored(source, relative)? {
+                    entries.skip_current_dir();
+                    continue;
+                }
+                kept_repository = Some(relative.to_owned());
+            }
             match fs::symlink_metadata(&target) {
                 Ok(existing) if !existing.is_dir() || existing.file_type().is_symlink() => bail!(
                     "snapshot destination unexpectedly contains {}",
@@ -2040,11 +2071,14 @@ fn initialize_internal_repository(path: &Path, source: &Path, honor_ignore: bool
     Ok(())
 }
 
-fn configure_candidate_repository(path: &Path) -> Result<()> {
+/// The baseline keeps on disk, untracked, what its ignore rules exclude, its
+/// `info/exclude` included; the candidate ignores the same files.
+fn configure_candidate_repository(path: &Path, baseline_path: &Path) -> Result<()> {
     let mut config = git_command(path);
     config.args(["config", "--local", "core.autocrlf", "false"]);
     checked_output(config, "failed to configure candidate repository")?;
-    install_internal_attributes(path)
+    install_internal_attributes(path)?;
+    copy_source_info_exclude(baseline_path, path)
 }
 
 /// The private repositories must describe the literal local files. Higher
@@ -2102,6 +2136,25 @@ fn copy_source_info_exclude(source: &Path, internal_path: &Path) -> Result<()> {
     fs::write(info.join("exclude"), contents)
         .context("failed to copy source info/exclude into internal repository")?;
     Ok(())
+}
+
+/// True when the checkout's ignore rules exclude `relative`. A tracked path,
+/// such as a submodule's, is never ignored.
+fn is_ignored(checkout: &Path, relative: &Path) -> Result<bool> {
+    let mut check = git_command(checkout);
+    // Led by `./`, a name such as `:!x` is a path, never pathspec magic.
+    check
+        .args(["check-ignore", "--quiet", "--"])
+        .arg(Path::new(".").join(relative));
+    let output = run_git(check, None, "failed to read the source's ignore rules")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "failed to read the source's ignore rules: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 fn ensure_internal_repository(path: &Path) -> Result<()> {
@@ -4718,6 +4771,95 @@ mod tests {
         assert!(tracked.contains(&"src/lib.rs"));
         assert!(!tracked.contains(&"scratch.txt"));
         assert!(snapshot.baseline_path.join("scratch.txt").exists());
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_only_the_nested_repositories_the_source_ignores() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        write(&source.join("src/lib.rs"), "pub fn f() {}\n");
+        initialize_user_repository(&source);
+        write(&source.join(".git/info/exclude"), "**/.claude/worktrees/\n");
+        run_git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "wt",
+                ".claude/worktrees/wt",
+            ],
+        );
+        write(&source.join(".claude/worktrees/wt/target/out"), "build\n");
+        write(&source.join("vendor/dep/lib.rs"), "nested\n");
+        run_git(&source.join("vendor/dep"), &["init", "--quiet"]);
+
+        let snapshot = create_snapshot(&source, &temp.path().join("run")).unwrap();
+        let baseline = &snapshot.baseline_path;
+        assert!(!baseline.join(".claude/worktrees/wt").exists());
+        // A nested repository the source does not ignore is copied and
+        // tracked as before, without its `.git`.
+        assert_eq!(
+            fs::read_to_string(baseline.join("vendor/dep/lib.rs")).unwrap(),
+            "nested\n"
+        );
+        assert!(!baseline.join("vendor/dep/.git").exists());
+        assert_eq!(
+            run_git(baseline, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            "src/lib.rs\nvendor/dep/lib.rs"
+        );
+        let world = crate::coherence::world::observe(
+            &source,
+            baseline,
+            &snapshot.baseline_commit,
+            &snapshot.kind,
+        )
+        .unwrap();
+        assert!(world.changes.is_empty(), "{:?}", world.changes);
+        let workspace =
+            create_candidate_workspace(baseline, &temp.path().join("candidate")).unwrap();
+        assert!(!workspace.join(".claude/worktrees/wt").exists());
+        assert!(workspace.join("vendor/dep/lib.rs").is_file());
+
+        // Strict mode fences the whole tree, and so copies it whole, never a `.git`.
+        let strict = create_snapshot_with_mode(&source, &temp.path().join("strict"), true)
+            .unwrap()
+            .baseline_path;
+        assert!(strict.join(".claude/worktrees/wt/target/out").is_file());
+        assert!(!strict.join(".claude/worktrees/wt/.git").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_asks_only_about_repositories_outside_kept_ones_by_their_literal_names() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        write(&source.join("a.txt"), "a\n");
+        write(&source.join("sub/s.txt"), "s\n");
+        initialize_user_repository(&source.join("sub"));
+        // `sub` is committed as a gitlink; a repository inside it is the
+        // submodule's business, never the checkout's ignore rules'.
+        initialize_user_repository(&source);
+        assert!(run_git(&source, &["ls-files", "--stage", "sub"]).starts_with("160000 "));
+        write(&source.join("sub/inner/i.txt"), "i\n");
+        run_git(&source.join("sub/inner"), &["init", "--quiet"]);
+        // Read as pathspecs, `:!y` is refused and `:x` means the ignored `x`.
+        write(&source.join(".git/info/exclude"), "/x\n");
+        for name in [":!y", ":x"] {
+            write(&source.join(name).join("f.txt"), name);
+            run_git(&source.join(name), &["init", "--quiet"]);
+        }
+
+        let snapshot = create_snapshot(&source, &temp.path().join("run")).unwrap();
+        let baseline = &snapshot.baseline_path;
+        assert!(baseline.join("sub/inner/i.txt").is_file());
+        for name in [":!y", ":x"] {
+            assert_eq!(
+                fs::read_to_string(baseline.join(name).join("f.txt")).unwrap(),
+                name
+            );
+        }
     }
 
     #[test]
