@@ -638,6 +638,13 @@ pub(crate) fn claim(state: &State, workspace: &Path, via: &str) -> Option<String
     Some(ask.text)
 }
 
+/// The Work whose ask waits for `workspace`, a canonical path: only a
+/// session of that Work takes it.
+pub(crate) fn recipient(state: &State, workspace: &Path) -> Option<String> {
+    let ask: Ask = serde_json::from_slice(&fs::read(pending(state, workspace)).ok()?).ok()?;
+    Some(ask.run_id)
+}
+
 /// Where an ask for `workspace`, a canonical path, waits.
 pub(crate) fn pending(state: &State, workspace: &Path) -> PathBuf {
     state

@@ -1192,9 +1192,9 @@ fn print_auto_apply_outcome(run: &RunRecord, outcome: &ApplyOutcome) {
 /// A `RunMode::Attached` run whose lifecycle is still `Working` for this
 /// workspace, if one exists (part 14.8's "already attached" refusal and part
 /// 6.9's reattach rule).
-/// Record another runtime session on active Work: a resume, a clear, a
-/// compaction or a fork into the same workspace. The same session reported
-/// twice is recorded once. Waits up to `wait` for the run's lock, which a
+/// Record another runtime session on active Work: a resume, a clear or a
+/// fork into the same workspace. The same session reported twice is
+/// recorded once. Waits up to `wait` for the run's lock, which a
 /// tick holds to record, and a typed command for as long as it runs: a
 /// `finish` through its checks. `false`: the Work finished meanwhile, and a
 /// session never joins finished Work.

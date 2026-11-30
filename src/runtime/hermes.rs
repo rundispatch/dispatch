@@ -127,17 +127,18 @@ pub fn handle(state: &State, input: &[u8], terminal_cwd: Option<&OsStr>) -> Outp
     // conversation or final response, however long that has grown.
     let event = super::head(input).remove("hook_event_name");
     let worktree = terminal_cwd.map(Path::new);
+    // Its payload names no session, so what waits goes by the worktree.
     let reply = match event.as_ref().and_then(serde_json::Value::as_str) {
         Some("pre_llm_call") => {
             // An ask no edited turn took comes after the notes.
-            let notes = worktree.and_then(|cwd| super::deliver(state, cwd, "pre_llm_call"));
-            let ask = worktree.and_then(|cwd| super::catch_up(state, cwd, "turn"));
+            let notes = worktree.and_then(|cwd| super::deliver(state, cwd, "pre_llm_call", None));
+            let ask = worktree.and_then(|cwd| super::catch_up(state, cwd, "turn", None));
             let context: Vec<String> = notes.into_iter().chain(ask).collect();
             (!context.is_empty()).then(|| serde_json::json!({"context": context.join("\n")}))
         }
         // Only the turn's first verify: the nudges after it are the person's.
         Some("pre_verify") if attempt(input) == Some(0) => worktree
-            .and_then(|cwd| super::catch_up(state, cwd, "verify"))
+            .and_then(|cwd| super::catch_up(state, cwd, "verify", None))
             .map(|ask| serde_json::json!({"action": "continue", "message": ask})),
         Some("pre_verify") => None,
         _ => {
@@ -245,6 +246,8 @@ fn finalize(
         cwd: worktree,
         model: None,
         kind,
+        // Only the end of the process that locked the worktree comes here.
+        locked_here: true,
     };
     super::ingest(state, event).map(|_| ())
 }

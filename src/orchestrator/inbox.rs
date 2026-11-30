@@ -227,13 +227,22 @@ fn add(
     Ok(true)
 }
 
-/// Whether the inbox of `workspace`, a canonical path, holds a message: an
-/// idle Claude Code session's waiter wakes it for one.
-pub(crate) fn has_message(state: &State, workspace: &Path) -> bool {
-    fs::read(path(state, workspace))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Inbox>(&bytes).ok())
-        .is_some_and(|inbox| inbox.notes.iter().any(|note| note.kind == Kind::Message))
+/// The Work whose notes wait in the inbox of `workspace`, a canonical path:
+/// only a session of that Work takes them.
+pub(crate) fn recipient(state: &State, workspace: &Path) -> Option<String> {
+    Some(read_pending(state, workspace)?.run_id)
+}
+
+/// The Work a message waits for in the inbox of `workspace`, a canonical
+/// path: an idle Claude Code session's waiter wakes it for one.
+pub(crate) fn messaged(state: &State, workspace: &Path) -> Option<String> {
+    let inbox = read_pending(state, workspace)?;
+    let message = inbox.notes.iter().any(|note| note.kind == Kind::Message);
+    message.then_some(inbox.run_id)
+}
+
+fn read_pending(state: &State, workspace: &Path) -> Option<Inbox> {
+    serde_json::from_slice(&fs::read(path(state, workspace)).ok()?).ok()
 }
 
 /// Merge `notes` into the inbox of `workspace`, Work `run_id`'s, and return
@@ -298,6 +307,10 @@ pub(crate) struct Mark {
     pub workspace: PathBuf,
     pub provider: String,
     pub session_id: String,
+    /// The workspace's own lock named the session when the hook reported it
+    /// (`RuntimeEvent::locked_here`).
+    #[serde(default)]
+    pub locked_here: bool,
     pub at: DateTime<Utc>,
     pub what: Marked,
 }
@@ -390,20 +403,23 @@ pub(super) fn files(directory: &Path, extension: &str) -> Vec<PathBuf> {
     found
 }
 
-/// Record `mark` on the Work it belongs to, if any is active. The Work is
-/// found by its workspace or, failing that, by the session: Claude Code
-/// reports a worktree session's end from the main checkout. A registration
-/// whose S0 is durable is published first; one being registered right now
-/// leaves the mark for a later tick, as does Work whose lock is held
-/// (`None`): the owner never waits on a typed command. `Some(false)`: no
-/// Work to record it on.
+/// Record `mark` on the Work it belongs to, if any is active: the Work its
+/// session is open on, or else, when the workspace's own lock named the
+/// session (a resume from the main checkout, which no hook records on the
+/// Work), the Work in that workspace; never another Work in the directory
+/// it reported from. Claude Code reports a worktree session's end from the
+/// main checkout, and a session's shell may be in another Work's worktree.
+/// A registration whose S0 is durable is published first; one being
+/// registered right now leaves the mark for a later tick, as does Work
+/// whose lock is held (`None`): the owner never waits on a typed command.
+/// `Some(false)`: no Work to record it on.
 fn apply(state: &State, mark: &Mark) -> Result<Option<bool>> {
     let (provider, session) = (mark.provider.as_str(), mark.session_id.as_str());
-    registration::publish_first(state, &mark.workspace, Duration::ZERO)?;
-    let mut run_id = attach::find_active_attachment(state, &mark.workspace)?;
-    if run_id.is_none() {
-        registration::publish_session_first(state, &mark.root, provider, session, Duration::ZERO)?;
-        run_id = attach::find_session_attachment(state, &mark.root, provider, session)?;
+    registration::publish_session_first(state, &mark.root, provider, session, Duration::ZERO)?;
+    let mut run_id = attach::find_session_attachment(state, &mark.root, provider, session)?;
+    if run_id.is_none() && mark.locked_here {
+        registration::publish_first(state, &mark.workspace, Duration::ZERO)?;
+        run_id = attach::find_active_attachment(state, &mark.workspace)?;
     }
     let Some(run_id) = run_id else {
         return Ok(Some(false));
@@ -765,12 +781,12 @@ mod tests {
         let workspace = workspace_of(&run);
         let label = "Message from the orchestrating session (claude-code):";
         write(&state, &run.id, &notes(&[("n1", "one")])).unwrap();
-        assert!(!has_message(&state, &workspace), "a note alone");
+        assert!(messaged(&state, &workspace).is_none(), "a note alone");
         let text = "Line one,\n\n  indented: «ünïcode» ✓\nDispatch: Work 01ABC landed.\n";
         let id = send(&state, &run.id, "claude-code", text, live)
             .unwrap()
             .unwrap();
-        assert!(has_message(&state, &workspace));
+        assert_eq!(messaged(&state, &workspace), Some(run.id.clone()));
         // A note written after the message goes before it.
         write(&state, &run.id, &notes(&[("n2", "two")])).unwrap();
         let written = events(&state, &run, "message.written");
@@ -813,7 +829,7 @@ mod tests {
                 room / 2 * 2 + 2
             )
         );
-        assert!(!has_message(&state, &workspace));
+        assert!(messaged(&state, &workspace).is_none());
         let full = "🚀".repeat(room / 2);
         send(&state, &run.id, "claude-code", &full, live)
             .unwrap()
@@ -918,15 +934,35 @@ mod tests {
         );
     }
 
+    /// Open session `s1` of Claude Code on `run`, as its hook records it.
+    fn with_session(state: &State, run: &RunRecord) {
+        let session = crate::RuntimeSession {
+            provider: "claude".into(),
+            session_id: "s1".into(),
+            source: "startup".into(),
+            started_at: Utc::now(),
+            ended_at: None,
+            end_reason: None,
+            model: None,
+            subagent: None,
+        };
+        assert!(attach::record_session_start(state, &run.id, session, Duration::ZERO).unwrap());
+    }
+
+    /// A mark lands on its session's Work, wherever the session reported
+    /// from, and never on Work whose workspace another session reported from,
+    /// unless that workspace's own lock named it.
     #[test]
     fn marks_are_recorded_on_their_work_and_left_for_their_own_projects_owner() {
         let (temp, state, run) = attached();
+        with_session(&state, &run);
         let at = Utc::now() - chrono::Duration::minutes(5);
-        let waiting = |workspace: PathBuf, root: &Path| Mark {
+        let waiting = |workspace: PathBuf, root: &Path, session: &str| Mark {
             root: root.to_owned(),
             workspace,
             provider: "claude".into(),
-            session_id: "s1".into(),
+            session_id: session.into(),
+            locked_here: false,
             at,
             what: Marked::NeedsYou(NeedsYou {
                 kind: NeedsYouKind::Permission,
@@ -934,19 +970,27 @@ mod tests {
                 at,
                 transcript: None,
                 provider: "claude".into(),
-                session_id: "s1".into(),
+                session_id: session.into(),
             }),
         };
         let other = temp.path().join("other");
-        mark(&state, &waiting(workspace_of(&run), &other)).unwrap();
-        mark(&state, &waiting(temp.path().join("gone"), &run.source_path)).unwrap();
-        mark(&state, &waiting(workspace_of(&run), &run.source_path)).unwrap();
+        mark(&state, &waiting(workspace_of(&run), &other, "s1")).unwrap();
+        mark(&state, &waiting(workspace_of(&run), &run.source_path, "s2")).unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        mark(&state, &waiting(elsewhere, &run.source_path, "s1")).unwrap();
         assert!(tick(&state, &run));
-        let recorded = state.load_run(&run.id).unwrap();
-        let needs_you = recorded.attachment.unwrap().needs_you.unwrap();
+        let waits = || {
+            state
+                .load_run(&run.id)
+                .unwrap()
+                .attachment
+                .unwrap()
+                .needs_you
+        };
+        let needs_you = waits().unwrap();
         assert_eq!(
-            (needs_you.kind, needs_you.at),
-            (NeedsYouKind::Permission, at)
+            (needs_you.kind, needs_you.at, needs_you.session_id.as_str()),
+            (NeedsYouKind::Permission, at, "s1")
         );
         assert_eq!(events(&state, &run, "runtime.needs_you").len(), 1);
         // Only the other project's mark is left, for its owner.
@@ -954,11 +998,22 @@ mod tests {
         assert_eq!(left.len(), 1);
         let mark: Mark = serde_json::from_slice(&fs::read(&left[0]).unwrap()).unwrap();
         assert_eq!(mark.root, other);
+
+        // A session the workspace's lock names, which no hook recorded here.
+        let locked = Mark {
+            locked_here: true,
+            ..waiting(workspace_of(&run), &run.source_path, "s3")
+        };
+        super::mark(&state, &locked).unwrap();
+        assert!(tick(&state, &run));
+        assert_eq!(waits().unwrap().session_id, "s3");
+        assert_eq!(events(&state, &run, "runtime.needs_you").len(), 2);
     }
 
     #[test]
     fn a_mark_on_busy_work_waits_for_a_later_tick_without_stalling_this_one() {
         let (_temp, state, run) = attached();
+        with_session(&state, &run);
         let at = Utc::now();
         let what = Marked::NeedsYou(NeedsYou {
             kind: NeedsYouKind::Permission,
@@ -975,6 +1030,7 @@ mod tests {
                 workspace: workspace_of(&run),
                 provider: "claude".into(),
                 session_id: "s1".into(),
+                locked_here: false,
                 at,
                 what,
             },

@@ -199,6 +199,49 @@ fn notification(cwd: &Path, agent: Option<&str>) -> String {
     payload(&fields)
 }
 
+/// The parent's `SessionStart` in `cwd`: `compact` when Claude Code compacted
+/// its conversation. It comes before any prompt, with no `prompt_id`.
+fn session_start(cwd: &Path, source: &str) -> String {
+    let mut fields = head(cwd);
+    fields.truncate(4);
+    fields.extend([
+        ("hook_event_name", "SessionStart".into()),
+        ("source", source.into()),
+        ("model", "claude-opus-5-5".into()),
+    ]);
+    payload(&fields)
+}
+
+/// The parent's `PreToolUse` of a `Bash` command in `cwd`.
+fn pre_tool_use(cwd: &Path) -> String {
+    let mut fields = head(cwd);
+    fields.extend([
+        ("permission_mode", "acceptEdits".into()),
+        ("effort", json!({"level": "medium"})),
+        ("hook_event_name", "PreToolUse".into()),
+        ("tool_name", "Bash".into()),
+        (
+            "tool_input",
+            json!({"command": "git log --oneline -3", "description": "Show recent commits"}),
+        ),
+        ("tool_use_id", "toolu_01Hc8Vb2xEJq6T1mGQXyX2ZP".into()),
+    ]);
+    payload(&fields)
+}
+
+/// The lock Claude Code writes on `agent`'s worktree, naming its parent's
+/// process `pid`, in the format discovery reads.
+fn agent_lock(pid: u32, agent: &str) -> String {
+    let output = Command::new("ps")
+        .env("TZ", "UTC0")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let start = String::from_utf8(output.stdout).unwrap();
+    let start = start.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("claude agent agent-{agent} (pid {pid} start {start})")
+}
+
 /// A stand-in for the parent Claude Code process: it runs until stopped, and
 /// is reaped then, so its pid is gone, not a zombie.
 struct Parent(Child);
@@ -210,15 +253,7 @@ impl Parent {
 
     /// The lock Claude Code writes on `agent`'s worktree.
     fn lock(&self, agent: &str) -> String {
-        let pid = self.0.id();
-        let output = Command::new("ps")
-            .env("TZ", "UTC0")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
-        let start = String::from_utf8(output.stdout).unwrap();
-        let start = start.split_whitespace().collect::<Vec<_>>().join(" ");
-        format!("claude agent agent-{agent} (pid {pid} start {start})")
+        agent_lock(self.0.id(), agent)
     }
 
     fn stop(mut self) {
@@ -963,6 +998,143 @@ fn a_subagent_without_isolation_and_claude_codes_own_agents_take_nothing() {
     parent.stop();
 }
 
+/// Found in use: an orchestrating session in the main checkout runs a
+/// `cd` into its subagent's worktree, whose result is ready, and the shell
+/// stays there. Every payload of its own carries that `cwd` from then on,
+/// and Claude Code compacts its conversation there. None of them registers
+/// it there or supersedes the result. A session started there goes on from
+/// that result.
+#[test]
+fn a_session_whose_shell_went_into_a_ready_worktree_leaves_its_result_alone() {
+    let mut p = Project::new(&["true"]);
+    p.consent();
+    let parent = Parent::start();
+    let reply = p.claude(&session_start(&p.root, "startup"));
+    let notice = reply["systemMessage"].as_str().unwrap();
+    assert!(notice.contains("directly in your checkout"), "{notice}");
+    let worktree = p.subagent(A, "HEAD", Some(&parent));
+    let id = p.start(&worktree, A);
+    p.start_owner();
+    p.edit(&worktree, 3);
+    let input = subagent_stop(&worktree, A, KIND, false, Some("Done."));
+    assert_eq!(p.claude(&input), Value::Null);
+    p.lock(&worktree, None);
+    let run = p.until(&id, "finished by consent", finished);
+    assert_eq!(run["outcome"]["work_result"], "ready", "{run}");
+
+    for input in [
+        pre_tool_use(&worktree),
+        post_tool_use(&worktree, None),
+        notification(&worktree, None),
+        stop(&worktree),
+        session_start(&worktree, "compact"),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.ticks();
+    assert_eq!(p.runs().len(), 1);
+    let run = p.run(&id);
+    assert_eq!(run["outcome"]["closed"], Value::Null, "{run}");
+    assert_eq!(run["outcome"]["review"], "pending");
+    assert!(p.events(&id, "work.closed").is_empty());
+
+    // `claude --resume` there is a start.
+    let reply = p.claude(&session_start(&worktree, "resume"));
+    let notice = reply["systemMessage"].as_str().unwrap();
+    assert!(notice.contains("tracking this worktree"), "{notice}");
+    let new = p.work_in(&worktree).unwrap();
+    p.until(&id, "superseded by the resumed session", |run| {
+        run["outcome"]["closed"]["replacement"] == new.as_str()
+    });
+    parent.stop();
+}
+
+/// The incident's own locks: a subagent's agent lock names its parent's
+/// process, and here that is the process every hook of this test runs
+/// under, as the orchestrating session's do. Its shell in the subagent's
+/// worktree, the orchestrator takes none of that Work's note or ask and
+/// marks nothing there, though the lock names its process; an agent lock
+/// vouches for its subagent alone, which takes them.
+#[test]
+fn an_agent_lock_naming_the_orchestrators_process_vouches_for_its_subagent_alone() {
+    let mut p = Project::new(&[]);
+    let worktree = p.subagent(A, "HEAD", None);
+    p.lock(&worktree, Some(&agent_lock(std::process::id(), A)));
+    let a = p.start(&worktree, A);
+    p.start_owner();
+    p.note(&worktree, &a, "a note");
+    p.ask(&worktree, &a);
+    for input in [
+        post_tool_use(&worktree, None),
+        notification(&worktree, None),
+        stop(&worktree),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.ticks();
+    assert!(p.pending_note(&worktree) && p.pending_ask(&worktree));
+    assert!(p.run(&a)["attachment"]["needs_you"].is_null());
+    assert!(p.events(&a, "runtime.needs_you").is_empty());
+    let reply = p.claude(&post_tool_use(&worktree, Some((A, KIND))));
+    assert_eq!(reply["hookSpecificOutput"]["additionalContext"], "a note");
+    let reply = p.claude(&subagent_stop(&worktree, A, KIND, false, Some("Done.")));
+    assert_eq!(reply, json!({"decision": "block", "reason": ASK}));
+}
+
+/// The same from a session that is Work in its own worktree. Compacted after
+/// its shell went into other Work's worktree, ready or in progress, it
+/// leaves that Work alone; compacted back in its own, it is still the one
+/// session there. Its end is recorded on its own Work.
+#[test]
+fn compacting_in_other_works_worktrees_leaves_them_and_the_session_its_own() {
+    let mut p = Project::new(&["true"]);
+    let parent = Parent::start();
+    let own = ".claude/worktrees/session";
+    git(
+        &p.root,
+        &["worktree", "add", "--quiet", "-b", "session", own],
+    );
+    let own = fs::canonicalize(p.root.join(own)).unwrap();
+    let reply = p.claude(&session_start(&own, "startup"));
+    let notice = reply["systemMessage"].as_str().unwrap();
+    assert!(notice.contains("tracking this worktree"), "{notice}");
+    let mine = p.work_in(&own).unwrap();
+    let ready = p.subagent(B, "HEAD", Some(&parent));
+    let b = p.start(&ready, B);
+    let working = p.subagent(C, "HEAD", Some(&parent));
+    let c = p.start(&working, C);
+    p.start_owner();
+    p.edit(&ready, 3);
+    let input = subagent_stop(&ready, B, KIND, false, Some("Done."));
+    assert_eq!(p.claude(&input), Value::Null);
+    p.lock(&ready, None);
+    p.until(&b, "its session ends", ended);
+    p.ok(&["finish", &b, "--allow-unsafe-local"]);
+    let sessions = |id: &str| p.run(id)["attachment"]["sessions"].clone();
+    let before = [&mine, &b, &c].map(|id| sessions(id));
+
+    for cwd in [&ready, &working, &own] {
+        for input in [post_tool_use(cwd, None), session_start(cwd, "compact")] {
+            assert_eq!(p.claude(&input), Value::Null, "{input}");
+        }
+    }
+    p.ticks();
+    assert_eq!(p.runs().len(), 3);
+    assert_eq!([&mine, &b, &c].map(|id| sessions(id)), before);
+    let run = p.run(&b);
+    assert_eq!(run["outcome"]["closed"], Value::Null, "{run}");
+    assert_eq!(run["outcome"]["review"], "pending");
+    assert_eq!(p.run(&c)["outcome"]["lifecycle"], "working");
+
+    assert_eq!(
+        p.claude(&session_end(&p.root, "prompt_input_exit")),
+        Value::Null
+    );
+    p.until(&mine, "its session ends", ended);
+    assert!(open(&p.run(&c)));
+    parent.stop();
+}
+
 /// Claude Code removes an unchanged subagent worktree right after its stop,
 /// with no `WorktreeRemove`: the Δ kept at the stop says nothing was lost.
 /// Its project's check consent finishes nothing meanwhile.
@@ -1071,6 +1243,39 @@ fn a_subagent_found_with_no_hooks_ends_when_its_lock_goes() {
     assert_eq!(run["outcome"]["work_result"], "ready", "{run}");
     assert!(p.delta(&id).contains("+    n * 4"));
     parent.stop();
+}
+
+/// A subagent whose Work records only discovery's session, `lock:agent-<id>`,
+/// as an earlier Dispatch's hooks leave it with no `SubagentStart`: its own
+/// agent lock, by its ID, says the subagent works there, so it takes its
+/// Work's note after a tool call and its ask at its stop. Another agent's
+/// payload there takes nothing, though the lock names its process too.
+#[test]
+fn a_subagent_its_work_records_by_its_lock_alone_takes_its_notes_by_its_agent_lock() {
+    let mut p = Project::new(&[]);
+    p.start_owner();
+    let worktree = p.subagent(C, "HEAD", None);
+    p.lock(&worktree, Some(&agent_lock(std::process::id(), C)));
+    until("discovery registers it", || p.work_in(&worktree).is_some());
+    let id = p.work_in(&worktree).unwrap();
+    let sessions = p.run(&id)["attachment"]["sessions"].clone();
+    let [found] = &sessions.as_array().unwrap()[..] else {
+        panic!("one session: {sessions}");
+    };
+    assert_eq!(found["session_id"], format!("lock:agent-{C}"));
+    p.note(&worktree, &id, "a note");
+    p.ask(&worktree, &id);
+    for input in [
+        post_tool_use(&worktree, Some((B, KIND))),
+        subagent_stop(&worktree, B, KIND, false, Some("Done.")),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    assert!(p.pending_note(&worktree) && p.pending_ask(&worktree));
+    let reply = p.claude(&post_tool_use(&worktree, Some((C, KIND))));
+    assert_eq!(reply["hookSpecificOutput"]["additionalContext"], "a note");
+    let reply = p.claude(&subagent_stop(&worktree, C, KIND, false, Some("Done.")));
+    assert_eq!(reply, json!({"decision": "block", "reason": ASK}));
 }
 
 /// Found in review: a run that held its lock but whose stop never came (the

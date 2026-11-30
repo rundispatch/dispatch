@@ -102,7 +102,7 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
         });
     let (session_id, transcript) = match &subagent {
         Some(subagent) => (
-            format!("{}_agent-{}", input.session_id, subagent.agent_id),
+            agent_session(&input.session_id, &subagent.agent_id),
             input.agent_transcript_path.or(input.transcript_path),
         ),
         None => (input.session_id, input.transcript_path),
@@ -110,6 +110,12 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
     let kind = match input.hook_event_name.as_str() {
         "SessionStart" => {
             let source = input.source.unwrap_or_else(|| "startup".into());
+            // A compaction goes on with the same session in the same
+            // process, so it starts nothing: its `cwd` is wherever a `cd`
+            // left the shell, another Work's worktree included.
+            if source == "compact" {
+                return Ok(None);
+            }
             // A new session, or a fork into its own workspace, begins before
             // any edit; anything else may follow edits made earlier.
             let resumed = !matches!(source.as_str(), "startup" | "fork");
@@ -173,6 +179,7 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
         cwd,
         model,
         kind,
+        locked_here: false,
     }))
 }
 
@@ -188,6 +195,12 @@ fn isolated<'a>(cwd: &Path, agent_id: &'a str) -> Option<&'a str> {
         .join("worktrees")
         .join(format!("agent-{id}"));
     (super::session_id(id) && super::workspace(cwd)?.ends_with(own)).then_some(id)
+}
+
+/// The session of subagent `agent_id` under its parent's `session`: a
+/// session of its own, as its Work records it.
+fn agent_session(session: &str, agent_id: &str) -> String {
+    format!("{session}_agent-{agent_id}")
 }
 
 /// What `dispatch hook claude` prints, and its exit status.
@@ -208,7 +221,8 @@ const REMOVAL_DEADLINE: Duration = Duration::from_secs(240);
 pub fn handle(state: &State, input: &[u8]) -> Output {
     // Asks and notes first, from the payload's head: a tool's output or the
     // last message can make the rest larger than Dispatch reads. Once claimed
-    // they are always printed.
+    // they are always printed. At a start, notes come once the session is
+    // recorded on its Work.
     let head = super::head(input);
     let text = |name: &str| head.get(name).and_then(Value::as_str);
     let (event, cwd) = (text("hook_event_name"), text("cwd").map(Path::new));
@@ -216,10 +230,25 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     // takes no note or ask there: they are the Work's there.
     let agent = text("agent_id");
     let subagent = agent.and_then(|id| isolated(cwd?, id));
-    let takes = agent.is_none() || subagent.is_some();
     if subagent.is_none() && matches!(event, Some("SubagentStart" | "SubagentStop")) {
         return notice(Ok(Reply::Silent), None);
     }
+    // Only a session of the Work takes that Work's notes and asks, as the
+    // shell's directory may be another Work's worktree: the session as the
+    // Work records it, or the one the workspace's own lock names, which no
+    // hook may have recorded there (a resume from the main checkout).
+    let session = match (text("session_id"), agent, subagent) {
+        (Some(id), _, Some(agent)) => Some(agent_session(id, agent)),
+        (Some(id), None, None) => Some(id.to_owned()),
+        _ => None,
+    };
+    let locked_here = || cwd.is_some_and(|cwd| own_lock(cwd, subagent));
+    let takes = |work: &str| {
+        session
+            .as_deref()
+            .is_some_and(|id| super::holds(state, work, ("claude", id)) || locked_here())
+    };
+    let deliver = |via: &str| super::deliver(state, cwd?, via, Some(&takes));
     // An ask to catch up keeps the turn, or the subagent's run, going, as its
     // reason, so it has not ended. Never on one a stop hook already kept
     // going.
@@ -228,9 +257,9 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
         Some("SubagentStop") => Some("subagent_stop"),
         _ => None,
     };
-    if let Some(via) = via.filter(|_| takes)
+    if let Some(via) = via
         && head.get("stop_hook_active") != Some(&Value::Bool(true))
-        && let Some(reason) = cwd.and_then(|cwd| super::catch_up(state, cwd, via))
+        && let Some(reason) = cwd.and_then(|cwd| super::catch_up(state, cwd, via, Some(&takes)))
     {
         return Output {
             stdout: serde_json::json!({"decision": "block", "reason": reason}).to_string(),
@@ -241,19 +270,18 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     if let (Some("SubagentStop"), Some(cwd), Some(id)) = (event, cwd, subagent) {
         return notice(stopped(state, cwd, id), None);
     }
-    let notes = match (event, cwd) {
-        (Some(event @ ("SessionStart" | "SubagentStart" | "PostToolUse")), Some(cwd)) if takes => {
-            super::deliver(state, cwd, event).map(|notes| (event, notes))
-        }
-        _ => None,
-    };
     if event == Some("PostToolUse") {
+        let notes = deliver("PostToolUse").map(|notes| ("PostToolUse", notes));
         return notice(Ok(Reply::Silent), notes);
     }
+    // At a start, once the session is recorded on the Work it starts or
+    // joins, so that it takes that Work's notes.
+    let start = event.filter(|event| matches!(*event, "SessionStart" | "SubagentStart"));
+    let started = || Some((start?, deliver(start?)?));
     let mut event = match parse(input) {
         Ok(Some(event)) => event,
-        Ok(None) => return notice(Ok(Reply::Silent), notes),
-        Err(error) => return notice(Err(error), notes),
+        Ok(None) => return notice(Ok(Reply::Silent), started()),
+        Err(error) => return notice(Err(error), started()),
     };
     // Read only in a project someone watches: it takes a `ps`.
     if let EventKind::Start {
@@ -264,13 +292,21 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     {
         subagent.locked = agent_locked(&event.cwd, &subagent.agent_id);
     }
+    // The waits and the end of a session no hook recorded land by its lock.
+    if matches!(
+        event.kind,
+        EventKind::NeedsYou { .. } | EventKind::End { .. }
+    ) {
+        event.locked_here = locked_here();
+    }
     // Recorded only, never replied to: `Stop`'s stdout reaches Claude Code.
     if matches!(event.kind, EventKind::NeedsYou { .. }) {
         let _ = super::ingest(state, event);
         return notice(Ok(Reply::Silent), None);
     }
     if !matches!(event.kind, EventKind::WorkspaceRemoved) {
-        return notice(super::ingest(state, event), notes);
+        let reply = super::ingest(state, event);
+        return notice(reply, started());
     }
     // Run it where a deadline can be kept; if the deadline passes, this
     // process exits and the attempt with it, leaving nothing half-written
@@ -314,6 +350,21 @@ fn stopped(state: &State, cwd: &Path, agent_id: &str) -> Result<Reply> {
         return Ok(Reply::Silent);
     };
     super::stopped(state, &workspace, agent_id).context("keeping this subagent's changes")
+}
+
+/// Whether the worktree holding `cwd` is locked by the hook's own session,
+/// read from its lock file alone: a `claude session` lock naming the Claude
+/// Code process this hook runs under, or, for `agent`, a subagent in its own
+/// worktree, that subagent's agent lock. Never an agent lock by its process:
+/// it names the parent session's, an orchestrating session whose shell may
+/// only have gone there.
+fn own_lock(cwd: &Path, agent: Option<&str>) -> bool {
+    let lock = super::workspace(cwd).and_then(|workspace| worktree_signals(&workspace).lock);
+    match (lock, agent) {
+        (Some(Lock::Session { pid, .. }), None) => parent() == Some(pid),
+        (Some(Lock::Agent { id, .. }), Some(agent)) => id == agent,
+        _ => false,
+    }
 }
 
 /// Whether the worktree holding `cwd` has the agent lock of `agent_id`, and
@@ -370,9 +421,11 @@ pub const MAX_WAIT: Duration = Duration::from_secs(WAITER_TIMEOUT - 60);
 /// to catch up for its workspace, or for a message from an orchestrating
 /// session in its inbox, which it delivers after the notes there; a message
 /// that does not fit after them goes in the next delivery. It looks once a
-/// second, with one `stat` of the ask and one read of the inbox, and leaves
-/// at once in a project nobody watches or a workspace the owner keeps no
-/// record for. It leaves when a newer waiter of its session starts, when its
+/// second, with one `stat` of the ask and one read of the inbox, and takes
+/// either only for Work its session is open on (`holds`) or in a workspace
+/// whose own lock names it (`own_lock`). It leaves at once
+/// in a project nobody watches or a workspace the owner keeps no record
+/// for. It leaves when a newer waiter of its session starts, when its
 /// session ends (its parent, the Claude Code process, changes), and after
 /// `max_wait`. It never prints to stdout.
 pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
@@ -397,6 +450,8 @@ pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
         return quiet;
     };
     let pending = catchup::pending(state, &workspace);
+    let ours =
+        |work: &String| super::holds(state, work, ("claude", session)) || own_lock(cwd, None);
     // A second first: an ask waiting at this `Stop` is the `Stop` hook's to
     // deliver, keeping the turn going rather than waking it once it ended.
     loop {
@@ -405,11 +460,13 @@ pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
             return quiet;
         }
         let text = if pending.exists() {
-            catchup::claim(state, &workspace, "wake")
-        } else if inbox::has_message(state, &workspace) {
-            inbox::claim(state, &workspace, "wake")
+            catchup::recipient(state, &workspace)
+                .filter(&ours)
+                .and_then(|_| catchup::claim(state, &workspace, "wake"))
         } else {
-            None
+            inbox::messaged(state, &workspace)
+                .filter(&ours)
+                .and_then(|_| inbox::claim(state, &workspace, "wake"))
         };
         if let Some(text) = text {
             return Output {
@@ -1184,6 +1241,21 @@ mod tests {
         assert!(INSTALLED.contains(&("Notification", Some(&names.join("|")), 5, "", false)));
     }
 
+    /// A compaction goes on with the session wherever its shell is: no
+    /// event, unlike a resume.
+    #[test]
+    fn a_compaction_is_no_start() {
+        let start = |source: &str| {
+            let fields = serde_json::json!({"source": source, "model": "claude-opus-5-5"});
+            parse(&probe("SessionStart", fields)).unwrap()
+        };
+        assert!(start("compact").is_none());
+        assert!(matches!(
+            start("resume").unwrap().kind,
+            EventKind::Start { resumed: true, .. }
+        ));
+    }
+
     /// Only in its own worktree is a subagent a session of its own, named
     /// from its parent's and its ID, with or without the `agent-` prefix.
     /// Elsewhere it registers nothing, and its wait on the person is its
@@ -1471,8 +1543,9 @@ mod tests {
 
     const ASK: &str = "Dispatch: Work 01AAAAAA (Claude Code) landed a change this Work relies on.";
 
-    /// A watched repository with a linked worktree in which an ask to catch
-    /// up waits: the state, the worktree, and the lock that watches it.
+    /// A watched repository with a linked worktree whose Work, the probe's
+    /// session open on it, an ask to catch up waits for: the state, the
+    /// worktree, and the lock that watches it.
     fn asked(temp: &Path) -> (State, PathBuf, crate::lock::OperationLock) {
         let temp = fs::canonicalize(temp).unwrap();
         let repo = temp.join("repo");
@@ -1499,10 +1572,39 @@ mod tests {
         let state = State {
             root: temp.join("state"),
         };
+        let request = crate::orchestrator::attach::AttachRequest {
+            workspace: worktree.clone(),
+            root: Some(repo.clone()),
+            task: None,
+            agent: Some("claude".into()),
+            pid: None,
+            command: None,
+            allow_unsafe_local: false,
+            auto_apply: false,
+            runtime: None,
+        };
+        let run = crate::orchestrator::attach::create(&state, request).unwrap();
+        let session = crate::RuntimeSession {
+            provider: "claude".into(),
+            session_id: "96fce6bd-fe23-4b1c-bd1e-b171635c421b".into(),
+            source: "startup".into(),
+            started_at: chrono::Utc::now(),
+            ended_at: None,
+            end_reason: None,
+            model: None,
+            subagent: None,
+        };
+        let recorded = crate::orchestrator::attach::record_session_start(
+            &state,
+            &run.id,
+            session,
+            Duration::ZERO,
+        );
+        assert!(recorded.unwrap());
         let serving = crate::orchestrator::background::acquire(&state, &repo).unwrap();
         let pending = catchup::pending(&state, &worktree);
         fs::create_dir_all(pending.with_file_name("delivered")).unwrap();
-        let ask = serde_json::json!({"version": 1, "run_id": "r", "landings": [], "text": ASK});
+        let ask = serde_json::json!({"version": 1, "run_id": run.id, "landings": [], "text": ASK});
         fs::write(&pending, ask.to_string()).unwrap();
         (state, worktree, serving)
     }

@@ -223,10 +223,11 @@ impl Project {
         (worktree, id)
     }
 
-    /// What a `PostToolUse` hook after a tool call in `cwd` gave the agent.
-    fn tool(&self, cwd: &Path) -> Option<String> {
+    /// What a `PostToolUse` hook after a tool call of `session` in `cwd`
+    /// gave the agent: a session takes only its own Work's notes.
+    fn tool(&self, session: &str, cwd: &Path) -> Option<String> {
         let reply = self.claude(&payload(&[
-            ("session_id", "d8e3f50b-7e08-4064-bae3-d75790d0d970".into()),
+            ("session_id", session.into()),
             ("cwd", cwd.to_str().unwrap().into()),
             ("hook_event_name", "PostToolUse".into()),
             ("tool_name", "Bash".into()),
@@ -326,12 +327,12 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
             .iter()
             .all(|id| !p.events(id, "note.written").is_empty())
     });
-    for (worktree, other) in [(&wb, &a), (&wa, &b)] {
-        let heard = p.tool(&worktree.join("src")).expect("one note");
+    for (session, worktree, other) in [("b", &wb, &a), ("a", &wa, &b)] {
+        let heard = p.tool(session, &worktree.join("src")).expect("one note");
         let line = " (Claude Code): both change f (src/lib.rs)";
         assert!(heard.starts_with("Dispatch: other Work touches this Work ("));
         assert!(heard.lines().any(|l| names(l, other, line)), "{heard}");
-        assert_eq!(p.tool(worktree), None, "heard once");
+        assert_eq!(p.tool(session, worktree), None, "heard once");
     }
 
     p.ok(&["finish", &a]);
@@ -370,7 +371,7 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
     .unwrap();
     assert_eq!(sources[0]["landed_run"], a.as_str());
     let commit = sources[0]["commit"].as_str().unwrap();
-    let heard = p.tool(&wb).expect("the landing note");
+    let heard = p.tool("b", &wb).expect("the landing note");
     let lines: Vec<&str> = heard.lines().skip(1).collect();
     assert_eq!(lines.len(), 2, "{heard}");
     let landed = " (Claude Code), landed: both change f (src/lib.rs)";
@@ -379,7 +380,7 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
         lines[1],
         format!("The source with this change is commit {commit}.")
     );
-    assert_eq!(p.tool(&wa), None, "A, applied, hears nothing more");
+    assert_eq!(p.tool("a", &wa), None, "A, applied, hears nothing more");
 }
 
 /// A real trial's sequence: Work A hears of Work B, which lands a change A
@@ -408,7 +409,7 @@ fn a_landing_merged_before_the_window_reopens_is_not_noted() {
 
     p.start_owner();
     p.until("A has a note", |p| !p.events(&a, "note.written").is_empty());
-    let heard = p.tool(&wa).expect("one note");
+    let heard = p.tool("a", &wa).expect("one note");
     let line =
         " (Claude Code): it changes the signature of validate (src/auth.rs), which this Work uses";
     assert!(heard.lines().any(|l| names(l, &b, line)), "{heard}");
@@ -457,5 +458,5 @@ fn a_landing_merged_before_the_window_reopens_is_not_noted() {
         1,
         "no note of the landing"
     );
-    assert_eq!(p.tool(&wa), None);
+    assert_eq!(p.tool("a", &wa), None);
 }

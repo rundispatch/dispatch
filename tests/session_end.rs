@@ -64,6 +64,47 @@ fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
+/// The lock `claude --worktree <name>` holds while process `pid` runs, in
+/// the format discovery reads.
+fn session_lock(pid: u32, name: &str) -> String {
+    let output = Command::new("ps")
+        .env("TZ", "UTC0")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let start = String::from_utf8(output.stdout).unwrap();
+    format!(
+        "claude session {name} (pid {pid} start {})",
+        start.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+}
+
+/// The lock of a Claude Code process whose hooks are this test's: a hook a
+/// test runs is this process's child, as a session's hooks are its Claude
+/// Code process's.
+fn hooks_lock(name: &str) -> String {
+    session_lock(std::process::id(), name)
+}
+
+/// A waiter a test started, stopped when the test ends unless it left.
+struct Waiter(Option<Child>);
+
+impl Waiter {
+    /// How it left, once it does.
+    fn left(mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A stand-in for a Claude Code process: it runs until it is stopped, and
 /// is reaped then, so its pid is gone, not a zombie.
 struct Agent(Child);
@@ -79,17 +120,7 @@ impl Agent {
 
     /// The lock `claude --worktree <name>` holds while this process runs.
     fn lock(&self, name: &str) -> String {
-        let output = Command::new("ps")
-            .env("TZ", "UTC0")
-            .args(["-o", "lstart=", "-p", &self.pid().to_string()])
-            .output()
-            .unwrap();
-        let start = String::from_utf8(output.stdout).unwrap();
-        format!(
-            "claude session {name} (pid {} start {})",
-            self.pid(),
-            start.split_whitespace().collect::<Vec<_>>().join(" ")
-        )
+        session_lock(self.pid(), name)
     }
 
     fn stop(mut self) {
@@ -258,12 +289,17 @@ impl Project {
     }
 
     fn hook(&self, event: Value) -> String {
+        // The registration deadline is not under test here.
+        self.hook_within(event, 600_000)
+    }
+
+    /// `hook`, its registration given `budget` milliseconds.
+    fn hook_within(&self, event: Value, budget: u64) -> String {
         let mut child = Command::new(assert_cmd::cargo_bin!("dispatch"))
             .arg("--state-dir")
             .arg(&self.state)
             .args(["hook", "claude"])
-            // The registration deadline is not under test here.
-            .env("DISPATCH_REGISTRATION_BUDGET_MS", "600000")
+            .env("DISPATCH_REGISTRATION_BUDGET_MS", budget.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -961,4 +997,235 @@ fn discovery_reopens_work_when_a_new_session_locks_its_worktree() {
     let created = p.events(&new, "attach.created");
     assert_eq!(created[0]["payload"]["via"], "discovery");
     resumed.stop();
+}
+
+const NOTE: &str = "Work 01ABC (claude) landed fn f in src/lib.rs.";
+const ASK: &str = "Dispatch: Work 01AAAAAA (Claude Code) landed a change this Work relies on.";
+
+/// Leave a note and an ask to catch up for Work `id` in `worktree`, as the
+/// owner writes them: the ask about a landing its S0 never moves past.
+fn leave(p: &Project, worktree: &Path, id: &str) {
+    let key = hex::encode(Sha256::digest(worktree.as_os_str().as_encoded_bytes()));
+    let landed = serde_json::json!({
+        "run_id": "01AAAAAAAAAAAAAAAAAAAAAAAA", "runtime": "Claude Code",
+        "commit": "0000000000000000000000000000000000000000",
+        "at": "2999-01-01T00:00:00Z", "targets": [],
+    });
+    let notes =
+        serde_json::json!({"version": 1, "run_id": id, "notes": [{"id": "n1", "text": NOTE}]});
+    let ask = serde_json::json!({"version": 1, "run_id": id, "landings": [landed], "text": ASK});
+    for (directory, pending) in [("inbox", notes), ("catchup", ask)] {
+        let directory = p.state.join(directory);
+        fs::create_dir_all(directory.join("delivered")).unwrap();
+        fs::write(directory.join(format!("{key}.json")), pending.to_string()).unwrap();
+    }
+}
+
+/// Session `session` in `worktree` hears Work `id`'s note after a tool
+/// call, waits on the person there, and is asked to catch up at its turn's
+/// end: all of it Work `id`'s.
+fn hears(p: &Project, worktree: &Path, session: &str, id: &str) {
+    let payload = |event: &str, fields: Value| {
+        let mut input = serde_json::json!({
+            "session_id": session, "transcript_path": format!("/dev/null/{session}.jsonl"),
+            "cwd": worktree, "hook_event_name": event,
+        });
+        for (name, value) in fields.as_object().unwrap() {
+            input[name] = value.clone();
+        }
+        input
+    };
+    let tool = serde_json::json!({
+        "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""},
+    });
+    let reply = p.hook(payload("PostToolUse", tool));
+    assert!(reply.contains(NOTE), "{reply}");
+    let permission = serde_json::json!({
+        "notification_type": "permission_prompt", "message": "Claude needs your permission",
+    });
+    assert_eq!(p.hook(payload("Notification", permission)), "");
+    p.until(id, "its wait on the person", |run| {
+        run["attachment"]["needs_you"]["session_id"] == session
+    });
+    let stop = serde_json::json!({"stop_hook_active": false, "last_assistant_message": "Done."});
+    let reply: Value = serde_json::from_str(&p.hook(payload("Stop", stop))).unwrap();
+    assert_eq!(
+        reply,
+        serde_json::json!({"decision": "block", "reason": ASK})
+    );
+}
+
+/// Found in review: `claude --resume` from the main checkout, into Work in
+/// progress whose session ended. The resumed process locks the worktree,
+/// but its `SessionStart` reports the checkout, so no hook records it on the
+/// Work: the worktree's lock, naming the process its hooks run under, is
+/// what says the session works there.
+#[test]
+fn a_session_resumed_from_the_checkout_into_work_in_progress_is_its_works_by_the_lock() {
+    let p = Project::new(COUNTED);
+    let agent = Agent::start();
+    let worktree = p.worktree("x", &agent);
+    p.watch();
+    let id = registered(&p, &worktree, &agent);
+    exit(&p, &worktree, agent);
+    p.until(&id, "its session's end", |run| {
+        run["attachment"]["sessions"][0]["ended_at"].is_string()
+    });
+    p.lock(&worktree, Some(&hooks_lock("x")));
+    assert_eq!(p.session_start(&p.root, SESSION, "resume"), "");
+    leave(&p, &worktree, &id);
+    hears(&p, &worktree, SESSION, &id);
+}
+
+/// The same resumed session, idle: its waiter, which runs under the process
+/// the worktree's lock names, wakes it with a message for its Work.
+#[test]
+fn the_waiter_of_a_session_no_hook_recorded_wakes_it_by_the_lock() {
+    let p = Project::new(COUNTED);
+    let agent = Agent::start();
+    let worktree = p.worktree("x", &agent);
+    p.watch();
+    let id = registered(&p, &worktree, &agent);
+    let key = hex::encode(Sha256::digest(worktree.as_os_str().as_encoded_bytes()));
+    let record = p.state.join("catchup/work").join(format!("{key}.json"));
+    wait_until("the owner's record of the live Work", || record.exists());
+    exit(&p, &worktree, agent);
+    p.until(&id, "its session's end", |run| {
+        run["attachment"]["sessions"][0]["ended_at"].is_string()
+    });
+    p.lock(&worktree, Some(&hooks_lock("x")));
+    assert_eq!(p.session_start(&p.root, SESSION, "resume"), "");
+    let mut waiter = Command::new(assert_cmd::cargo_bin!("dispatch"))
+        .arg("--state-dir")
+        .arg(&p.state)
+        .args(["hook", "claude-wait", "--max-wait", "120"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(|child| Waiter(Some(child)))
+        .unwrap();
+    let stop = serde_json::json!({
+        "session_id": SESSION, "transcript_path": format!("/dev/null/{SESSION}.jsonl"),
+        "cwd": worktree, "hook_event_name": "Stop", "stop_hook_active": false,
+        "last_assistant_message": "Done.",
+    });
+    let mut stdin = waiter.0.as_mut().unwrap().stdin.take().unwrap();
+    stdin.write_all(stop.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    wait_until("the waiter waits", || {
+        p.state.join("waiters").join(SESSION).exists()
+    });
+    let text = "Message from the orchestrating session (claude-code):\nWake up.";
+    let message = serde_json::json!({"version": 1, "run_id": id, "notes": [
+        {"id": "m1", "kind": "message", "text": text}]});
+    let inbox = p.state.join("inbox");
+    fs::create_dir_all(inbox.join("delivered")).unwrap();
+    fs::write(inbox.join(format!("{key}.json")), message.to_string()).unwrap();
+    let woke = waiter.left();
+    assert_eq!(woke.status.code(), Some(2), "{woke:?}");
+    assert_eq!(String::from_utf8_lossy(&woke.stderr), format!("{text}\n"));
+    assert!(!inbox.join(format!("{key}.json")).exists(), "taken");
+}
+
+/// Found in review: the same resume into a result awaiting review, which
+/// discovery reopens under the lock's session, `lock:x@<pid>`, the one
+/// session that Work records.
+#[test]
+fn a_session_resumed_from_the_checkout_into_a_result_is_its_reopened_works_by_the_lock() {
+    let p = Project::new(COUNTED);
+    p.consent();
+    let agent = Agent::start();
+    let worktree = p.worktree("x", &agent);
+    p.watch();
+    let old = registered(&p, &worktree, &agent);
+    p.edit(&worktree, 2);
+    let finish = p.dispatch(&["finish", &old]);
+    assert!(finish.status.success(), "{}", text(&finish));
+    exit(&p, &worktree, agent);
+    p.lock(&worktree, Some(&hooks_lock("x")));
+    assert_eq!(p.session_start(&p.root, SESSION, "resume"), "");
+    wait_until("the reopened Work", || p.runs().len() == 2);
+    let new = other_than(&p, &old);
+    assert_reopened(&p, &old, &new);
+    let sessions = p.run(&new)["attachment"]["sessions"].clone();
+    let [session] = &sessions.as_array().unwrap()[..] else {
+        panic!("one session: {sessions}");
+    };
+    assert_eq!(
+        session["session_id"],
+        format!("lock:x@{}", std::process::id())
+    );
+    leave(&p, &worktree, &new);
+    hears(&p, &worktree, SESSION, &new);
+}
+
+/// Found in review: `dispatch attach --workspace` of a worktree a running
+/// session made before the watch began, so discovery only listed it. The
+/// Work records no session; the worktree's lock names the session's.
+#[test]
+fn a_typed_attach_of_a_running_sessions_worktree_is_its_works_by_the_lock() {
+    let p = Project::new(COUNTED);
+    let agent = Agent::start();
+    let worktree = p.worktree("x", &agent);
+    p.lock(&worktree, Some(&hooks_lock("x")));
+    p.watch();
+    let output = p.dispatch(&[
+        "attach",
+        "--workspace",
+        worktree.to_str().unwrap(),
+        "--agent",
+        "claude",
+        "--allow-unsafe-local",
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let id = p.only_id();
+    let sessions = &p.run(&id)["attachment"]["sessions"];
+    assert!(sessions.as_array().is_none_or(Vec::is_empty), "{sessions}");
+    leave(&p, &worktree, &id);
+    hears(&p, &worktree, SESSION, &id);
+    agent.stop();
+}
+
+/// Found in review: a session resumed in the worktree while a typed command
+/// holds its Work past the registration's budget, so its start records it
+/// nowhere. The worktree's lock, its new process's, still says it works
+/// there.
+#[test]
+fn a_session_whose_start_ran_out_of_time_is_its_works_by_the_lock() {
+    use std::os::fd::AsRawFd;
+    let p = Project::new(COUNTED);
+    let agent = Agent::start();
+    let worktree = p.worktree("x", &agent);
+    p.watch();
+    let id = registered(&p, &worktree, &agent);
+    p.lock(&worktree, Some(&hooks_lock("x")));
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(p.state.join("runs").join(&id).join(".operation.lock"))
+        .unwrap();
+    // SAFETY: the descriptor stays open while the lock is held.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let start = serde_json::json!({
+        "session_id": "s2", "transcript_path": "/dev/null/s2.jsonl", "cwd": worktree,
+        "hook_event_name": "SessionStart", "source": "resume", "model": "claude-opus-5-5",
+    });
+    let reply = p.hook_within(start, 3_000);
+    assert!(reply.contains("track"), "{reply}");
+    // SAFETY: unlocks only the descriptor this test locked.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    let sessions = p.run(&id)["attachment"]["sessions"].clone();
+    assert!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["session_id"] != "s2"),
+        "{sessions}"
+    );
+    leave(&p, &worktree, &id);
+    hears(&p, &worktree, "s2", &id);
+    agent.stop();
 }

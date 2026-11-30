@@ -161,6 +161,11 @@ impl Waiter {
         until("the waiter left", || child.try_wait().unwrap().is_some());
         self.0.take().unwrap().wait_with_output().unwrap()
     }
+
+    /// Whether it still waits.
+    fn waiting(&mut self) -> bool {
+        self.0.as_mut().unwrap().try_wait().unwrap().is_none()
+    }
 }
 
 impl Drop for Waiter {
@@ -2318,6 +2323,59 @@ fn an_idle_session_never_asked_to_catch_up_is_woken_by_its_waiter_with_a_message
         [&delivered["message"], &delivered["via"]],
         [message.as_str(), "wake"]
     );
+    mcp.close();
+}
+
+/// An orchestrating session in the main checkout whose shell went into its
+/// worker's worktree: neither its tool calls nor its waiter there take the
+/// message it sends that worker, and the worker's session then takes it.
+#[test]
+fn send_reaches_its_worker_though_the_senders_shell_is_in_the_workers_worktree() {
+    let p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree("x", false);
+    let worker = p.session_start(&worktree);
+    let mut fields = p.head(PARENT, &p.root);
+    fields.extend([
+        ("hook_event_name", "SessionStart".into()),
+        ("source", "startup".into()),
+        ("model", "claude-opus-5-5".into()),
+    ]);
+    let notice = p.reply(&fields)["systemMessage"].clone();
+    assert!(
+        notice
+            .as_str()
+            .unwrap()
+            .contains("directly in your checkout"),
+        "{notice}"
+    );
+    let key = hex::encode(Sha256::digest(worktree.as_os_str().as_encoded_bytes()));
+    let record = p.state.join(format!("catchup/work/{key}.json"));
+    until("the owner's record", || record.exists());
+    let mut waiter = p.waiter(PARENT, &worktree);
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.initialize();
+    sent(&mut mcp, &worker, MESSAGE, "next_tool_call");
+    // Long enough for a few looks: a shorter wait can only miss a wrong
+    // wake, never fail this test.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(waiter.waiting(), "the sender's waiter took it");
+    let mut fields = p.head(PARENT, &worktree);
+    fields.extend([
+        ("hook_event_name", "PostToolUse".into()),
+        ("tool_name", "Read".into()),
+        (
+            "tool_input",
+            json!({"file_path": worktree.join("src/lib.rs")}),
+        ),
+        ("tool_response", json!({"type": "text"})),
+    ]);
+    assert_eq!(p.reply(&fields), Value::Null, "the sender took it");
+    assert_eq!(
+        context(&p.tool_use(&worktree, false), "PostToolUse"),
+        format!("{LABEL}\n{MESSAGE}")
+    );
+    assert!(waiter.waiting());
     mcp.close();
 }
 

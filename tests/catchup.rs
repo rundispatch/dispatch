@@ -363,6 +363,11 @@ impl Project {
         fs::canonicalize(self.root.join(worktree)).unwrap()
     }
 
+    /// The Work in `worktree`, whose session alone takes what waits for it.
+    fn work(&self, worktree: &Path) -> String {
+        self.work_in(worktree).expect("Work in the worktree")
+    }
+
     /// Mark `worktree` as holding Work the owner follows for catch-up, as
     /// the owner does for live Claude Code Work.
     fn follow(&self, worktree: &Path) {
@@ -371,15 +376,16 @@ impl Project {
             .join("catchup/work")
             .join(format!("{}.json", key(worktree)));
         fs::create_dir_all(record.parent().unwrap()).unwrap();
-        let text = serde_json::json!({"version": 1, "run_id": "r", "asked": []});
+        let text = serde_json::json!({"version": 1, "run_id": self.work(worktree), "asked": []});
         fs::write(record, text.to_string()).unwrap();
     }
 
-    /// Leave an ask to catch up for `worktree`, as the owner does.
+    /// Leave an ask to catch up for the Work in `worktree`, as the owner does.
     fn ask(&self, worktree: &Path) {
         let catchup = self.state.join("catchup");
         fs::create_dir_all(catchup.join("delivered")).unwrap();
-        let ask = serde_json::json!({"version": 1, "run_id": "r", "landings": [], "text": ASK});
+        let id = self.work(worktree);
+        let ask = serde_json::json!({"version": 1, "run_id": id, "landings": [], "text": ASK});
         fs::write(
             catchup.join(format!("{}.json", key(worktree))),
             ask.to_string(),
@@ -387,14 +393,15 @@ impl Project {
         .unwrap();
     }
 
-    /// Leave `entries`, `(id, kind, text)`, in the inbox of `worktree`, as
-    /// the owner and `dispatch mcp`'s `send` leave them.
+    /// Leave `entries`, `(id, kind, text)`, in the inbox of the Work in
+    /// `worktree`, as the owner and `dispatch mcp`'s `send` leave them.
     fn inbox(&self, worktree: &Path, entries: &[(&str, &str, &str)]) {
         let notes: Vec<Value> = entries
             .iter()
             .map(|(id, kind, text)| serde_json::json!({"id": id, "text": text, "kind": kind}))
             .collect();
-        let inbox = serde_json::json!({"version": 1, "run_id": "r", "notes": notes});
+        let id = self.work(worktree);
+        let inbox = serde_json::json!({"version": 1, "run_id": id, "notes": notes});
         let directory = self.state.join("inbox");
         fs::create_dir_all(directory.join("delivered")).unwrap();
         let path = directory.join(format!("{}.json", key(worktree)));
@@ -546,7 +553,7 @@ fn quiet(output: &Output) -> bool {
 #[test]
 fn the_waiter_wakes_its_session_with_an_ask_that_comes_while_it_waits() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.follow(&worktree);
     let waiter = p.waiter("s1", &worktree.join("src"), 3_600);
     until("the waiter waits", || p.registered("s1").exists());
@@ -567,7 +574,7 @@ fn the_waiter_wakes_its_session_with_an_ask_that_comes_while_it_waits() {
 #[test]
 fn the_waiter_wakes_its_session_for_a_message_after_the_notes_ahead_of_it() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.follow(&worktree);
     let mut waiter = p.waiter("s1", &worktree, 3_600);
     until("the waiter waits", || p.registered("s1").exists());
@@ -600,7 +607,7 @@ fn the_waiter_wakes_its_session_for_a_message_after_the_notes_ahead_of_it() {
 #[test]
 fn a_waiter_wakes_with_the_notes_alone_when_the_message_does_not_fit_after_them() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.follow(&worktree);
     let waiter = p.waiter("s1", &worktree, 3_600);
     until("the waiter waits", || p.registered("s1").exists());
@@ -627,7 +634,7 @@ fn a_waiter_wakes_with_the_notes_alone_when_the_message_does_not_fit_after_them(
 #[test]
 fn a_waiter_steps_aside_for_a_newer_one_of_its_session_alone() {
     let p = Project::new();
-    let (worktree, elsewhere) = (p.worktree("w"), p.worktree("w2"));
+    let ((worktree, _), (elsewhere, _)) = (p.session("s1"), p.session("s2"));
     p.follow(&worktree);
     p.follow(&elsewhere);
     let first = p.waiter("s1", &worktree, 3_600);
@@ -673,7 +680,7 @@ impl Drop for Orphan {
 #[test]
 fn a_waiter_leaves_when_the_session_that_started_it_is_gone() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.follow(&worktree);
     let input = p._temp.path().join("stop.json");
     fs::write(&input, stop("s1", &worktree, false, "done")).unwrap();
@@ -716,7 +723,7 @@ fn a_waiter_leaves_when_the_session_that_started_it_is_gone() {
 #[test]
 fn a_waiter_leaves_at_once_with_nothing_to_wait_for_and_after_its_longest_wait() {
     let mut p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.ask(&worktree);
     // The owner keeps no record for this workspace: no Work to ask.
     assert!(quiet(&p.waiter("s1", &worktree, 3_600).left()));
@@ -748,7 +755,7 @@ fn a_waiter_leaves_at_once_with_nothing_to_wait_for_and_after_its_longest_wait()
 #[test]
 fn a_runtime_this_dispatch_does_not_know_wakes_no_session() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.follow(&worktree);
     p.ask(&worktree);
     let output = p.hook("claude-later", &[], "s1", &worktree).left();
@@ -765,7 +772,7 @@ fn a_runtime_this_dispatch_does_not_know_wakes_no_session() {
 #[test]
 fn a_stop_of_any_size_delivers_the_ask() {
     let p = Project::new();
-    let worktree = p.worktree("w");
+    let (worktree, _) = p.session("s1");
     p.ask(&worktree);
     let huge = stop("s1", &worktree, false, &"x".repeat(1024 * 1024));
     assert_eq!(
