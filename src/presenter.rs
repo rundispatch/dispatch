@@ -774,14 +774,15 @@ fn styled_body<'a>(body: &'a str, palette: &Theme) -> Text<'a> {
 /// A menu's body and rows: the title (the body's first line) in bold, like
 /// the watch and review headers, the rest of the body as it is, a blank line,
 /// then one row per choice. The focused row is the focus color, the marker
-/// and bold, so it still stands out without color.
+/// and bold, so it still stands out without color. Returns the text, and the
+/// line its rows start at and the focused row's line (`draw_view`).
 fn menu<'a>(
     body: &'a str,
     rows: &'a [(String, bool)],
     focus: usize,
     palette: &Theme,
     ascii: bool,
-) -> Text<'a> {
+) -> (Text<'a>, (usize, usize)) {
     let mut lines: Vec<Line> = body
         .lines()
         .enumerate()
@@ -794,6 +795,7 @@ fn menu<'a>(
             Line::styled(line, style)
         })
         .collect();
+    let start = lines.len();
     lines.push(Line::default());
     for (i, (row, disabled)) in rows.iter().enumerate() {
         let style = if *disabled {
@@ -810,12 +812,23 @@ fn menu<'a>(
         };
         lines.push(Line::styled(format!("{mark} {row}"), style));
     }
-    Text::from(lines)
+    (Text::from(lines), (start, start + 1 + focus))
 }
 
+/// The body from its top, with the editor and the hints below it. A menu
+/// (`menu`: the line its rows start at, and its focused row's line) keeps
+/// its focused row in view. The hints get only what is left once that row
+/// and the title have a line each. A menu that does not fit loses the blank
+/// line before its rows. Then a body that leaves at least two row lines
+/// comes first, and the rows scroll in the room it leaves; a taller one
+/// leaves the rows the room, short of the title's line, and is cut to what
+/// they leave. Rows too many for their room scroll just far enough that the
+/// focused one is in view.
+#[allow(clippy::too_many_arguments)]
 fn draw_view(
     frame: &mut ratatui::Frame,
-    body: Text,
+    mut body: Text,
+    menu: Option<(usize, usize)>,
     editor: Option<&Editor>,
     hint: &str,
     palette: &Theme,
@@ -833,33 +846,54 @@ fn draw_view(
             palette.secondary
         })
         .wrap(Wrap { trim: false });
+    let focus_and_title = if menu.is_some() { 2 } else { 0 };
     let hint_height = (hints.line_count(area.width) as u16)
         .min(3)
-        .min(area.height.saturating_sub(input_height));
-    let paragraph = Paragraph::new(body).wrap(Wrap { trim: false });
-    let body_height = paragraph
-        .line_count(area.width)
-        .min(area.height.saturating_sub(input_height + hint_height) as usize)
-        as u16;
+        .min(area.height.saturating_sub(input_height + focus_and_title));
+    let room = area.height.saturating_sub(input_height + hint_height);
+    let height = |lines: &[Line]| {
+        let paragraph = Paragraph::new(Text::from(lines.to_vec())).wrap(Wrap { trim: false });
+        u16::try_from(paragraph.line_count(area.width)).unwrap_or(u16::MAX)
+    };
+    let (rows, rows_height, scroll) = match menu {
+        Some((start, focus)) => {
+            let mut rows = body.lines.split_off(start);
+            let blank = usize::from(height(&body.lines).saturating_add(height(&rows)) > room);
+            rows.drain(..blank);
+            let body_height = height(&body.lines);
+            let left = if body_height.saturating_add(height(&rows).min(2)) <= room {
+                room - body_height
+            } else {
+                room - u16::from(room > 1)
+            };
+            let rows_height = height(&rows).min(left);
+            let scroll = height(&rows[..=focus - start - blank]).saturating_sub(rows_height);
+            (rows, rows_height, scroll)
+        }
+        None => (Vec::new(), 0, 0),
+    };
+    let drawn = height(&body.lines).min(room - rows_height);
     frame.render_widget(
-        paragraph,
-        Rect::new(area.x, area.y, area.width, body_height),
+        Paragraph::new(body).wrap(Wrap { trim: false }),
+        Rect::new(area.x, area.y, area.width, drawn),
     );
+    frame.render_widget(
+        Paragraph::new(Text::from(rows))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        Rect::new(area.x, area.y + drawn, area.width, rows_height),
+    );
+    let used = drawn + rows_height;
     if let Some(editor) = editor {
         frame.render_widget(
             Paragraph::new(if ascii { ">" } else { "›" }).style(palette.focus),
-            Rect::new(
-                area.x,
-                area.y + body_height,
-                area.width.min(2),
-                input_height,
-            ),
+            Rect::new(area.x, area.y + used, area.width.min(2), input_height),
         );
         frame.render_widget(
             &editor.text,
             Rect::new(
                 area.x + 2,
-                area.y + body_height,
+                area.y + used,
                 area.width.saturating_sub(2),
                 input_height,
             ),
@@ -869,10 +903,10 @@ fn draw_view(
         hints,
         Rect::new(
             area.x,
-            area.y + body_height + input_height,
+            area.y + used + input_height,
             area.width,
             area.height
-                .saturating_sub(body_height + input_height)
+                .saturating_sub(used + input_height)
                 .min(hint_height),
         ),
     );
@@ -1215,6 +1249,7 @@ impl Ui {
             draw_view(
                 frame,
                 styled_body(&body, &self.palette),
+                None,
                 editor,
                 &hint,
                 &self.palette,
@@ -1444,8 +1479,17 @@ impl Ui {
         loop {
             let key = format!("{body}\0{rows:?}\0{focus}\0{hint}");
             self.draw_frame(&key, |frame, palette| {
-                let text = menu(&body, &rows, focus, palette, ascii);
-                draw_view(frame, text, None, &hint, palette, ascii, auto_apply);
+                let (text, lines) = menu(&body, &rows, focus, palette, ascii);
+                draw_view(
+                    frame,
+                    text,
+                    Some(lines),
+                    None,
+                    &hint,
+                    palette,
+                    ascii,
+                    auto_apply,
+                );
             })?;
             let Some(event) = self.next().await? else {
                 self.closed = true;
@@ -2367,6 +2411,7 @@ mod tests {
                     draw_view(
                         f,
                         Text::from("Your answer"),
+                        None,
                         Some(&editor),
                         "Enter send",
                         &Theme::from_hints(true, None, None, None, None),
@@ -2413,13 +2458,26 @@ mod tests {
             ("Add Codex — not found on PATH".to_owned(), true),
             ("Back".to_owned(), false),
         ];
-        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        draw_sized_menu(body, &rows, 1, (60, 12), palette, ascii)
+    }
+
+    /// A menu as `select` draws it, in an area of `size`.
+    fn draw_sized_menu(
+        body: &str,
+        rows: &[(String, bool)],
+        focus: usize,
+        (width, height): (u16, u16),
+        palette: &Theme,
+        ascii: bool,
+    ) -> (Vec<String>, ratatui::buffer::Buffer) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| {
-                let text = menu(body, &rows, 1, palette, ascii);
+                let (text, lines) = menu(body, rows, focus, palette, ascii);
                 draw_view(
                     f,
                     text,
+                    Some(lines),
                     None,
                     "↑↓ move · Enter choose · Esc back",
                     palette,
@@ -2514,6 +2572,123 @@ mod tests {
             );
             for y in [1, 2, 3, 4, 6, 7, 8] {
                 assert_eq!(bold(y), 0, "{}", text[y as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_taller_than_its_area_keeps_its_title_and_focused_row_in_view() {
+        let palette = Theme::from_hints(true, None, None, None, None);
+        // The launch screen's old wording, as test input only: not the
+        // product's text, which `the_launch_warning_stays_whole_at_80_by_12`
+        // checks.
+        let body = "Let an orchestrator start agents here?\nThey run with your permissions, \
+                    not in a sandbox, the same as --allow-unsafe-local.\nNothing lands until \
+                    you run dispatch accept.";
+        let title = "  Let an orchestrator start agents here?";
+        let hint = "  ↑↓ move · Enter choose · Esc back";
+        let rows: Vec<(String, bool)> = (1..=9).map(|n| (format!("Row {n}"), false)).collect();
+        // Moving to the last row and back to the first, as a person does.
+        for focus in [8, 7, 0, 8] {
+            let (text, _) = draw_sized_menu(body, &rows, focus, (60, 9), &palette, false);
+            let focused = format!("  › Row {}", focus + 1);
+            assert!(
+                text.contains(&focused),
+                "{focused:?} is not in view: {text:#?}"
+            );
+            assert_eq!((&*text[0], &*text[8]), (title, hint), "{text:#?}");
+        }
+        // Under 3 rows, the focused row comes first, then the title.
+        for focus in [8, 0] {
+            let focused = format!("  › Row {}", focus + 1);
+            let (text, _) = draw_sized_menu(body, &rows, focus, (60, 1), &palette, false);
+            assert_eq!(text, [focused.as_str()]);
+            let (text, _) = draw_sized_menu(body, &rows, focus, (60, 2), &palette, false);
+            assert_eq!(text, [title, focused.as_str()]);
+        }
+        // A hint wrapped to 3 lines waits for the focused row and the title.
+        let (text, _) = draw_sized_menu(body, &rows, 8, (14, 3), &palette, false);
+        assert_eq!(text[..2], ["  Let an", "  › Row 9"], "{text:#?}");
+        // Short of room, the blank line before the rows goes first,
+        let rows = &rows[..4];
+        let (text, _) = draw_sized_menu(body, rows, 3, (60, 9), &palette, false);
+        // The test input's old wording, wrapped.
+        let lines = [
+            title,
+            "  They run with your permissions, not in a sandbox, the",
+            "  same as --allow-unsafe-local.",
+            "  Nothing lands until you run dispatch accept.",
+            "    Row 1",
+            "    Row 2",
+            "    Row 3",
+            "  › Row 4",
+            hint,
+        ];
+        assert_eq!(text, lines, "{text:#?}");
+        // then the rows scroll, and the body stays whole.
+        let (text, _) = draw_sized_menu(body, rows, 3, (60, 8), &palette, false);
+        assert_eq!(text, [&lines[..4], &lines[5..]].concat(), "{text:#?}");
+    }
+
+    #[test]
+    fn a_body_taller_than_its_area_leaves_every_row_in_view() {
+        // As `dispatch clean` lists many workspaces: the body is cut, not
+        // the two rows.
+        let palette = Theme::from_hints(true, None, None, None, None);
+        let body: Vec<String> = (1..=25).map(|n| format!("workspace {n}")).collect();
+        let rows = [
+            ("Remove them".to_owned(), false),
+            ("Cancel".to_owned(), false),
+        ];
+        let (text, _) = draw_sized_menu(&body.join("\n"), &rows, 1, (80, 20), &palette, false);
+        assert_eq!(text[..2], ["  workspace 1", "  workspace 2"], "{text:#?}");
+        assert_eq!(text[17..19], ["    Remove them", "  › Cancel"], "{text:#?}");
+        // One line short of the room, too: the body is cut, not a row.
+        let body = &body[..18].join("\n");
+        let (text, _) = draw_sized_menu(body, &rows, 1, (80, 20), &palette, false);
+        assert_eq!(text[17..19], ["    Remove them", "  › Cancel"], "{text:#?}");
+    }
+
+    #[test]
+    fn the_launch_warning_stays_whole_at_80_by_12() {
+        let palette = Theme::from_hints(true, None, None, None, None);
+        let row = |label: &str| (label.to_owned(), false);
+        let mut rows: Vec<_> = [
+            "[x] Claude Code",
+            "[ ] Codex",
+            "[ ] Cursor",
+            "[ ] Hermes",
+            "At most 3 running at once",
+            "Allow",
+            "Show exactly what runs",
+            "Back",
+        ]
+        .map(row)
+        .into();
+        // Without a consent, all of it fits, without the blank line.
+        let (text, _) = draw_sized_menu(setup::LAUNCHES, &rows, 7, (80, 12), &palette, false);
+        let warning: Vec<String> = setup::LAUNCHES.lines().map(|l| format!("  {l}")).collect();
+        assert_eq!(text[..3], warning, "{text:#?}");
+        assert_eq!((&*text[3], &*text[10]), ("    [x] Claude Code", "  › Back"));
+        // A consent adds Remove, and a change the line saying so: the body
+        // stays whole, and the rows scroll with the focus.
+        rows.insert(6, row("Remove"));
+        let changed = format!(
+            "{}\nChanged since you allowed launches, so not launched until you allow them \
+             again: Claude Code.",
+            setup::LAUNCHES
+        );
+        for (body, lines) in [(setup::LAUNCHES, 3), (changed.as_str(), 5)] {
+            for (focus, hidden) in [(8, "    [x] Claude Code"), (0, "    Back")] {
+                let (text, _) = draw_sized_menu(body, &rows, focus, (80, 12), &palette, false);
+                let shown: Vec<&str> = text[..lines].iter().map(|l| l.trim()).collect();
+                assert_eq!(shown.join(" "), body.replace('\n', " "), "{text:#?}");
+                assert!(
+                    text.contains(&format!("  › {}", rows[focus].0)),
+                    "{text:#?}"
+                );
+                assert!(!text.iter().any(|l| l == hidden), "{text:#?}");
+                assert_eq!(text[11], "  ↑↓ move · Enter choose · Esc back");
             }
         }
     }
