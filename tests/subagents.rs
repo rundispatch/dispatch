@@ -11,7 +11,7 @@
 use std::{
     fs,
     io::Write,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -234,12 +234,44 @@ impl Drop for Parent {
     }
 }
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
     /// The serve lock while no owner runs: the project reads as watched.
     watched: Option<Held>,
+    reaper: Child,
 }
 
 /// The serve lock `hold_watch` took. Dropped, it unlocks, as Dispatch's
@@ -280,6 +312,7 @@ impl Project {
             root: fs::canonicalize(&root).unwrap(),
             state: temp.path().join("state"),
             watched: None,
+            reaper: reaper(temp.path()),
             _temp: temp,
         };
         project.hold_watch();
@@ -555,6 +588,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch().arg("stop").output();
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 

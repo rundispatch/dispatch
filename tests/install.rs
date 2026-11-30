@@ -8,7 +8,10 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -50,6 +53,37 @@ const PLATFORMS: [&str; 4] = [
     "linux-aarch64",
 ];
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Install {
     temp: tempfile::TempDir,
     release: PathBuf,
@@ -58,6 +92,14 @@ struct Install {
     /// Commands the script finds first, such as a `uname` that says
     /// otherwise.
     tools: PathBuf,
+    reaper: Child,
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
+    }
 }
 
 impl Install {
@@ -69,6 +111,7 @@ impl Install {
             bin: base.join("bin"),
             home: base.join("home"),
             tools: base.join("tools"),
+            reaper: reaper(temp.path()),
             temp,
         };
         for dir in [&install.release, &install.home, &install.tools] {

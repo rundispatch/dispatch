@@ -10,14 +10,45 @@
 use std::{
     fs,
     io::Write,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
 
 struct Project {
     _temp: tempfile::TempDir,
@@ -25,6 +56,7 @@ struct Project {
     state: PathBuf,
     /// `HOME` for Dispatch, when the test gives it one of its own.
     home: Option<PathBuf>,
+    reaper: Child,
 }
 
 /// Releases a deliberately blocked project check even if an assertion fails.
@@ -128,6 +160,7 @@ impl Project {
             root: fs::canonicalize(&root).unwrap(),
             state: temp.path().join("state"),
             home: None,
+            reaper: reaper(temp.path()),
             _temp: temp,
         }
     }
@@ -349,6 +382,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
