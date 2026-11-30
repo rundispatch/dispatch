@@ -2709,6 +2709,7 @@ mod tests {
             error: None,
             diff_stats: stats,
             checks: Vec::new(),
+            final_message: None,
         }
     }
 

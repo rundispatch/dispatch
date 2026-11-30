@@ -991,14 +991,28 @@ fn patch_line(candidate: &CandidateRecord) -> String {
 fn print_review_commands(state: &State, run: &RunRecord, validity: Option<&crate::Validity>) {
     println!("Review\n  dispatch diff {}\n", run.id);
     if awaits_review(run) {
-        let decision = validity.map_or(Decision::Continue, |validity| validity.decision);
-        let (step, alternative) =
-            next_step(run, decision, newest_source(state, run).as_ref(), None);
+        let (step, alternative) = review_step(state, run, validity);
         println!("Then\n  {step}");
         if let Some(alternative) = alternative {
             println!("  {alternative}");
         }
     }
+}
+
+/// `next_step` for a result waiting for review as it stands (`validity`;
+/// `None` reads as CONTINUE), unless accept would refuse it for its own
+/// checks (`apply::refused_for_own_checks`): then that refusal's own step.
+fn review_step(
+    state: &State,
+    run: &RunRecord,
+    validity: Option<&crate::Validity>,
+) -> (String, Option<String>) {
+    let decision = validity.map_or(Decision::Continue, |validity| validity.decision);
+    let world_changed = validity.map(|validity| validity.world_changed);
+    if decision == Decision::Continue && apply::refuses_own_checks(run, world_changed) {
+        return (apply::own_checks_step(&run.id), None);
+    }
+    next_step(run, decision, newest_source(state, run).as_ref(), None)
 }
 
 /// What a person can do with a result waiting for review, given its verdict:
@@ -1009,7 +1023,8 @@ fn print_review_commands(state: &State, run: &RunRecord, validity: Option<&crate
 /// attached Work by running its agent again. Work in progress whose agent
 /// was `asked` to catch up waits for its S0 to move, which the project owner
 /// follows and checks. Each names the Work; `watch` and accept's refusal
-/// show the same step.
+/// show the same step. finish and check ask `review_step`, which has no
+/// accept for a CONTINUE that accept refuses for its own checks.
 pub(crate) fn next_step(
     run: &RunRecord,
     decision: Decision,
@@ -1377,6 +1392,15 @@ async fn execute_candidate(
         Ok(result) => {
             usage_categories = result.usage_categories;
             failure = result.failure;
+            if native {
+                let most = crate::FINAL_MESSAGE_CHARS;
+                candidate.final_message = result.final_result.ok().map(|message| {
+                    match message.char_indices().nth(most) {
+                        Some(_) => message.chars().take(most - 1).chain(['…']).collect(),
+                        None => message,
+                    }
+                });
+            }
             if native && result.execution.status == ExecutionStatus::Succeeded && cleanup_confirmed
             {
                 checkpoint = result.checkpoint;
@@ -1773,6 +1797,10 @@ pub fn run_result(run: &RunRecord) -> RunResult {
             .attachment
             .as_ref()
             .and_then(|a| a.workspace_removed.clone()),
+        final_message: run
+            .candidates
+            .first()
+            .and_then(|candidate| candidate.final_message.clone()),
     }
 }
 
@@ -2788,12 +2816,7 @@ fn print_check(
         return;
     }
     println!("At accept: {}", accept_scope(state, run, validity));
-    match next_step(
-        run,
-        validity.decision,
-        newest_source(state, run).as_ref(),
-        None,
-    ) {
+    match review_step(state, run, Some(validity)) {
         (step, Some(alternative)) => println!("Next: {step}  (or {alternative})"),
         (step, None) => println!("Next: {step}"),
     }
@@ -3559,7 +3582,8 @@ fn review_locked(
     let reasons = normalize_reasons(reasons)?;
     let mut merged = None;
     // An accept is recorded only once the work has landed. When coherence or
-    // the apply refuses it, the refusal is recorded and the review stays
+    // the apply refuses it, the refusal is recorded, except one for the
+    // Work's own checks, which records nothing; either way the review stays
     // pending: no human acceptance of work that never reached the source.
     if accept && !already_auto_applied {
         let id = run.id.clone();
@@ -4085,6 +4109,7 @@ mod tests {
             error: None,
             diff_stats: DiffStats::default(),
             checks: vec![],
+            final_message: None,
         }
     }
 
@@ -4448,6 +4473,54 @@ mod tests {
         );
     }
 
+    /// A STOP names the Work that landed its patch even while that Work's
+    /// `metadata.json` is behind: its landing is committed to SQLite, and the
+    /// file is written only after.
+    #[test]
+    fn a_stop_names_a_landing_whose_metadata_is_not_written_yet() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = State::discover(Some(temp.path().join("state")))?;
+        state.initialize()?;
+        let mut database = Database::open(state.db_path())?;
+        let mut runs = Vec::new();
+        for id in ["01LANDED", "01STOPPED"] {
+            let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+                "id":id, "task":"t", "exact_prompt":"t",
+                "source_path":"/source", "source_kind":"directory", "source_git_head":null,
+                "source_fingerprint":"b", "baseline_path":"/b", "baseline_commit":"abc",
+                "status":"ready_for_evaluation", "created_at":"2026-11-28T10:00:00Z", "completed_at":null,
+                "environment":{"dispatch_version":"t","os":"t","architecture":"t","execution_backend":"local","timeout_secs":30,"cpus":1.0,"memory":"1g","max_parallel":1},
+                "applied_candidate":null
+            }))?;
+            let diff_path = state.run_dir(id).join("delta.patch");
+            write_text(&diff_path, "diff --git a/f.txt b/f.txt\n+f\n")?;
+            run.candidates.push(CandidateRecord {
+                id: format!("{id}-A"),
+                diff_path,
+                ..sample_candidate()
+            });
+            database.sync_run(&run)?;
+            state.save_run(&run)?;
+            runs.push(run);
+        }
+        let (mut landed, stopped) = (runs.remove(0), runs.remove(0));
+        landed.outcome.application = ApplicationState::Applied;
+        landed.status = RunStatus::Applied;
+        let event = EventRecord {
+            run_id: landed.id.clone(),
+            event_type: "result.applied".into(),
+            timestamp: Utc::now(),
+            payload: serde_json::json!({}),
+            ..EventRecord::default()
+        };
+        database.commit_transition(&mut landed, event)?;
+        assert_eq!(
+            apply::landed_by(&state, &stopped),
+            Some("01LANDED".to_owned())
+        );
+        Ok(())
+    }
+
     #[test]
     fn agent_time_after_invalid_uses_only_attempt_timestamps() {
         let mut run: RunRecord = serde_json::from_value(serde_json::json!({
@@ -4615,6 +4688,7 @@ mod tests {
             error: None,
             diff_stats: DiffStats::default(),
             checks: vec![],
+            final_message: None,
         };
 
         assert_eq!(

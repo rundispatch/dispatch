@@ -1870,6 +1870,264 @@ fn propose_landing_gives_its_own_accept_to_a_result_that_lands_alone() {
     assert_eq!(p.run(&ready)["outcome"]["application"], "applied");
 }
 
+/// Three results wait, two of them with failed checks, so none lands with
+/// another. Those two say so, in the words accept's batch gives, with no
+/// command: the source has not moved, so their own checks are the merged
+/// result's, and accept refuses them, even with an override. The third, with
+/// nothing against it, carries no reason and the command that lands it.
+#[test]
+fn propose_landing_says_which_results_own_checks_failed() {
+    let p = Project::new(&["test ! -f bad"]);
+    let ready = p.work("wt-ready", &[("src/new.rs", "pub fn new() {}\n")]);
+    let failed = [
+        p.work(
+            "wt-one",
+            &[("src/one.rs", "pub fn one() {}\n"), ("bad", "")],
+        ),
+        p.work(
+            "wt-two",
+            &[("src/two.rs", "pub fn two() {}\n"), ("bad", "")],
+        ),
+    ];
+    for id in &failed {
+        assert_eq!(p.run(id)["outcome"]["verification"], "failed");
+    }
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    let proposal = mcp.tool("propose_landing", json!({}));
+    mcp.close();
+    assert_eq!(proposal["members"], json!([]), "{proposal}");
+    let left_out = proposal["left_out"].as_array().unwrap();
+    assert_eq!(left_out.len(), 3, "{proposal}");
+    let left = |id: &str| {
+        left_out
+            .iter()
+            .find(|left| left["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {proposal}"))
+    };
+    assert_eq!(left(&ready)["reasons"], json!([]), "{proposal}");
+    assert_eq!(left(&ready)["accept"], format!("dispatch accept {ready}"));
+    for id in &failed {
+        assert_eq!(left(id)["decision"], "continue", "{proposal}");
+        assert_eq!(
+            left(id)["reasons"],
+            json!(["its own checks failed"]),
+            "{proposal}"
+        );
+        assert_eq!(left(id)["accept"], Value::Null, "{proposal}");
+    }
+    // What it withholds is what accept refuses: nothing applied or reviewed.
+    let id = &failed[0];
+    let overridden = ["--despite-refresh", "--explanation", "it holds"];
+    for extra in [&[][..], &overridden[..]] {
+        let output = p.dispatch(&[&["accept", id.as_str()][..], extra].concat());
+        let said = text(&output);
+        assert!(!output.status.success(), "{said}");
+        assert!(
+            said.contains("Merged checks: not run — the source has not moved"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("{id} was not applied: its own checks failed")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("Next: dispatch show {id}")),
+            "{said}"
+        );
+        assert!(!said.contains("Applied Candidate"), "{said}");
+    }
+    assert_eq!(p.run(id)["outcome"]["application"], "not_applied");
+    assert_eq!(p.run(id)["outcome"]["review"], "pending");
+    assert_eq!(p.of("review.accepted"), 0);
+    assert!(!p.root.join("src/one.rs").exists());
+    // The command it gives is what accept does with such a result.
+    p.ok(&["accept", &ready]);
+    assert_eq!(p.run(&ready)["outcome"]["application"], "applied");
+}
+
+/// The only result waiting for review, its checks failed, is left out with
+/// that reason and no command, since accept refuses it.
+#[test]
+fn propose_landing_leaves_out_the_only_result_when_its_own_checks_failed() {
+    let p = Project::new(&["test ! -f bad"]);
+    let id = p.work(
+        "wt-bad",
+        &[("src/one.rs", "pub fn one() {}\n"), ("bad", "")],
+    );
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    let proposal = mcp.tool("propose_landing", json!({}));
+    mcp.close();
+    assert_eq!(proposal["members"], json!([]), "{proposal}");
+    assert_eq!(proposal["accept"], Value::Null, "{proposal}");
+    assert_eq!(
+        proposal["left_out"],
+        json!([{"id": id, "decision": "continue", "reasons": ["its own checks failed"], "accept": null}]),
+        "{proposal}"
+    );
+}
+
+/// A result whose own checks failed, on a source that has not moved, is one
+/// accept refuses, so nothing offers it accept: finish and check give the
+/// refusal's own next step, and accept's batch lists it apart under a
+/// heading that promises no accept.
+#[test]
+fn nothing_offers_accept_for_a_result_accept_refuses_for_its_own_checks() {
+    let p = Project::new(&["test ! -f bad"]);
+    let id = p.attach(
+        "wt-bad",
+        &[("src/one.rs", "pub fn one() {}\n"), ("bad", "")],
+    );
+    let finished = p.ok(&["finish", &id]);
+    assert_eq!(p.run(&id)["outcome"]["verification"], "failed");
+    let step = format!("dispatch show {id} for its checks' output, then dispatch reject {id}");
+    let accept = format!("dispatch accept {id}");
+    assert!(
+        finished.contains(&format!("Then\n  {step}\n")),
+        "{finished}"
+    );
+    assert!(!finished.contains(&accept), "{finished}");
+    let checked = p.ok(&["check", &id]);
+    assert!(checked.contains(&format!("Next: {step}\n")), "{checked}");
+    assert!(!checked.contains(&accept), "{checked}");
+    // Two results that land together: accept proposes them and lists this
+    // one apart.
+    p.work("wt-a", &[("src/a.rs", "pub fn a() {}\n")]);
+    p.work("wt-b", &[("src/b.rs", "pub fn b() {}\n")]);
+    let proposed = text(&p.dispatch(&["accept"]));
+    assert!(
+        proposed.contains("2 results can land together"),
+        "{proposed}"
+    );
+    assert!(
+        proposed.contains(&format!(
+            "Not in the batch; decide each on its own:\n  {id}  "
+        )),
+        "{proposed}"
+    );
+    assert!(!proposed.contains("accept each"), "{proposed}");
+    // What they give is what accept says when it refuses it.
+    let refused = p.dispatch(&["accept", &id]);
+    let said = text(&refused);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains(&format!("Next: {step}.")), "{said}");
+}
+
+/// Strict accept runs no merged checks and applies only onto a source
+/// unchanged since the Work began, so what it would land is the Work's own
+/// tree: a result whose own checks failed is refused there too, as
+/// propose_landing says.
+#[test]
+fn strict_accept_refuses_a_result_whose_own_checks_failed() {
+    let p = Project::new(&["test ! -f bad"]);
+    let yml = fs::read_to_string(p.root.join("dispatch.yml")).unwrap();
+    let strict = yml.replace("coherence:\n", "coherence:\n  accept: strict\n");
+    fs::write(p.root.join("dispatch.yml"), strict).unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "strict accept"]);
+    let id = p.work(
+        "wt-bad",
+        &[("src/one.rs", "pub fn one() {}\n"), ("bad", "")],
+    );
+    assert_eq!(p.run(&id)["outcome"]["verification"], "failed");
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    let proposal = mcp.tool("propose_landing", json!({}));
+    mcp.close();
+    assert_eq!(proposal["left_out"][0]["id"], id, "{proposal}");
+    assert_eq!(proposal["left_out"][0]["accept"], Value::Null, "{proposal}");
+    let output = p.dispatch(&["accept", &id]);
+    let said = text(&output);
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.contains("Merged checks: not run — accept is strict"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("{id} was not applied: its own checks failed")),
+        "{said}"
+    );
+    assert!(!said.contains("Applied Candidate"), "{said}");
+    assert_eq!(p.run(&id)["outcome"]["application"], "not_applied");
+    assert_eq!(p.run(&id)["outcome"]["review"], "pending");
+    assert_eq!(p.of("review.accepted"), 0);
+    assert!(!p.root.join("src/one.rs").exists());
+}
+
+/// Once the source moved since the Work began, the merged checks decide a
+/// result whose own checks failed, as before accept refused one for them:
+/// failing on the source with its Δ, accept refuses it on their account and
+/// records that; passing, it lands.
+#[test]
+fn a_moved_source_lets_the_merged_checks_decide_a_result_whose_own_checks_failed() {
+    let p = Project::new(&["test ! -f bad", "test -f fixed"]);
+    let bad = p.work(
+        "wt-bad",
+        &[("src/one.rs", "pub fn one() {}\n"), ("bad", "")],
+    );
+    let fixed = p.work("wt-fixed", &[("src/two.rs", "pub fn two() {}\n")]);
+    for id in [&bad, &fixed] {
+        assert_eq!(p.run(id)["outcome"]["verification"], "failed");
+    }
+    // The source moves: what both lacked lands there.
+    fs::write(p.root.join("fixed"), "").unwrap();
+    git(&p.root, &["add", "fixed"]);
+    git(&p.root, &["commit", "--quiet", "-m", "fixed"]);
+
+    let output = p.dispatch(&["accept", &bad]);
+    let said = text(&output);
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("Merged checks: did not pass"), "{said}");
+    assert!(!said.contains("its own checks failed"), "{said}");
+    assert_eq!(
+        p.run(&bad)["outcome"]["application"],
+        "blocked_by_source_drift"
+    );
+    assert!(!p.root.join("src/one.rs").exists());
+
+    let landed = p.ok(&["accept", &fixed]);
+    assert!(landed.contains("Applied Candidate"), "{landed}");
+    assert_eq!(p.run(&fixed)["outcome"]["application"], "applied");
+    assert!(p.root.join("src/two.rs").exists());
+}
+
+/// A result that finished more than an hour ago leaves the project view as
+/// it lands. A wait on any Work, after work gave its row, still wakes for it.
+#[test]
+fn a_wait_on_any_work_wakes_when_a_result_it_gave_lands_long_after_it_finished() {
+    let p = Project::new(&["true"]);
+    let id = p.work("wt-old", &[("src/old.rs", "pub fn old() {}\n")]);
+    // Its run finished two hours ago, as committed and as projected.
+    let finished = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    let db = rusqlite::Connection::open(p.state.join("dispatch.db")).unwrap();
+    db.execute(
+        "UPDATE runs SET run_projection_json = json_set(run_projection_json, '$.completed_at', ?1) WHERE id = ?2",
+        rusqlite::params![finished, id],
+    )
+    .unwrap();
+    drop(db);
+    let mut run = p.run(&id);
+    run["completed_at"] = json!(finished);
+    let metadata = p.state.join("runs").join(&id).join("metadata.json");
+    fs::write(&metadata, run.to_string()).unwrap();
+
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.initialize();
+    let work = mcp.tool("work", json!({}));
+    assert_eq!(work["work"][0]["run_id"], id, "{work}");
+    let wait = mcp.request(
+        "tools/call",
+        json!({"name": "wait", "arguments": {"timeout_s": 120}}),
+    );
+    p.ok(&["accept", &id]);
+    let woke = result(&mcp.answer(&wait).1);
+    mcp.close();
+    assert_eq!(woke["woke"], "finished", "{woke}");
+    assert_eq!(woke["work"][0]["run_id"], id, "{woke}");
+    assert_eq!(woke["work"][0]["state"], "applied", "{woke}");
+    // work's rows are as they were: it no longer lists the landed result.
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    assert_eq!(mcp.tool("work", json!({}))["work"], json!([]));
+    mcp.close();
+}
+
 /// The owner's checks hold the source: `propose_landing` answers at once
 /// that it is busy, where `accept` waits, and it holds no lock after.
 #[test]
@@ -2684,6 +2942,54 @@ fn start_refuses_an_agent_whose_command_or_checks_changed_since_it_was_allowed()
     assert_eq!(woke["woke"], "finished", "{woke}");
     assert_eq!(woke["work"][0]["state"], "ready", "{woke}");
     assert!(!ran.exists());
+    mcp.close();
+}
+
+/// status gives what a native run's agent said at the end, as its adapter
+/// parses it, bounded; `dispatch status --json` gives the same.
+#[test]
+fn status_gives_a_native_runs_final_message() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (p, mut mcp) = server();
+    mcp.initialize();
+    let said = "x".repeat(5_000);
+    let codex = p.temp.path().join("codex");
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex fixture'; exit 0; fi\n\
+             echo 'pub fn new() {{}}' > src/new.rs\n\
+             printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{said}\"}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let yml = format!(
+        "checks:\n  verify:\n    - \"true\"\nharnesses:\n  codex:\n    executable: {codex:?}\n"
+    );
+    fs::write(p.root.join("dispatch.yml"), yml).unwrap();
+    p.allow(&["codex", "fake-good"], 2);
+    let started = mcp.tool("start", json!({"agent": "codex", "task": "add a file"}));
+    let woke = mcp.tool("wait", json!({"ids": [started["id"]], "timeout_s": 300}));
+    assert_eq!(woke["work"][0]["state"], "ready", "{woke}");
+    let id = started["id"].as_str().unwrap();
+    let status = mcp.tool("status", json!({"id": id}));
+    // Cut, it says so.
+    assert_eq!(
+        status["final_message"],
+        format!("{}…", "x".repeat(3_999)),
+        "{status}"
+    );
+    let shown: Value = serde_json::from_str(&p.ok(&["status", id, "--json"])).unwrap();
+    assert_eq!(shown["final_message"], status["final_message"]);
+    // A stand-in with no final message to parse has none.
+    let started = mcp.tool("start", json!({"agent": "fake-good", "task": "add a file"}));
+    let woke = mcp.tool("wait", json!({"ids": [started["id"]], "timeout_s": 300}));
+    assert_eq!(woke["work"][0]["state"], "ready", "{woke}");
+    let status = mcp.tool("status", json!({"id": started["id"]}));
+    assert_eq!(status["final_message"], Value::Null, "{status}");
     mcp.close();
 }
 

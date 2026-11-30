@@ -691,6 +691,7 @@ pub(super) fn prepare_input(
         error: None,
         diff_stats: DiffStats::default(),
         checks: vec![],
+        final_message: None,
     };
     write_text(&candidate.prompt_path, prompt)?;
     run.attempts.push(AttemptRecord {

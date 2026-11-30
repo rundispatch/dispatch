@@ -156,8 +156,11 @@ fn tools() -> Value {
                 to land them; and left_out, each with its verdict (decision, null when it \
                 cannot be judged now), reasons, and accept. A left_out result judged with \
                 the members has no accept; any other has the command that lands it alone \
-                when it can land on its own now, else null. A lone result that can land \
-                is the member. It lands and accepts nothing and records no \
+                when it can land on its own now, else null. When the only result here \
+                waiting for review can land, it is the member, with its reasons as a \
+                left_out result's: its verdict's, that its own checks did not pass when \
+                they did not, and what accept says before landing it. It lands and \
+                accepts nothing and records no \
                 proposal: only the person lands Work, by typing one of these commands. \
                 While checks or a landing hold the source, it says so at once and \
                 waits for nothing.",
@@ -171,7 +174,7 @@ fn tools() -> Value {
                 the line \"Message from the orchestrating session (<client>):\". \
                 delivered_by says when: next_tool_call (with the result of the session's \
                 next tool call; an idle session with no waiter, such as one started by \
-                `dispatch attach -- claude`, gets it in its next turn), waiter (the \
+                `dispatch attach -- claude`, gets it at its next tool call), waiter (the \
                 Claude Code session is idle, and its waiter wakes it with the message \
                 within about a second) or next_turn (Hermes, before its next turn). The \
                 text holds 8,000 characters less its label line and a newline (7,946 \
@@ -459,7 +462,7 @@ fn shown(text: &str) -> String {
 
 fn work(state: &State, root: &Path) -> Result<Value> {
     let watched = matches!(background::watcher(state, root), Ok(Watcher::Watched(_)));
-    let mut result = json!({"watched": watched, "work": rows(state, root, None)?});
+    let mut result = json!({"watched": watched, "work": rows(state, root, None, &[])?});
     if !watched {
         result["note"] = "Nothing watches this project, so verdicts, needs-you and interactions \
                           are not kept until the person runs `dispatch start` in it."
@@ -468,13 +471,26 @@ fn work(state: &State, root: &Path) -> Result<Value> {
     Ok(result)
 }
 
-/// `work`'s rows (`serve::work_row`): the project view's, or else one for
-/// each Work that `ids` names, wherever it is.
-fn rows(state: &State, root: &Path, ids: Option<&[String]>) -> Result<Vec<Value>> {
+/// `work`'s rows (`serve::work_row`): the project view's, then those of the
+/// Work `given` names that it no longer shows; or else one for each Work
+/// that `ids` names, wherever it is.
+fn rows(
+    state: &State,
+    root: &Path,
+    ids: Option<&[String]>,
+    given: &[String],
+) -> Result<Vec<Value>> {
     let interactions = background::interactions(state, root);
     let runs = state.load_source_runs(root)?;
     let shown = match ids {
-        None => serve::view_rows(&runs),
+        None => {
+            let view = serve::view_rows(&runs);
+            let gone: Vec<&RunRecord> = runs
+                .iter()
+                .filter(|run| given.contains(&run.id) && !view.iter().any(|row| row.id == run.id))
+                .collect();
+            view.into_iter().chain(gone).collect()
+        }
         Some(ids) => {
             let mut named_runs: Vec<&RunRecord> = Vec::new();
             for id in ids {
@@ -572,9 +588,13 @@ async fn wait(
     let started = Instant::now();
     let deadline = tokio::time::sleep(Duration::from_secs_f64(timeout));
     tokio::pin!(deadline);
+    // With no ids, a row given before still wakes it once it leaves the
+    // project view, as a result applied, rejected or closed long after it
+    // finished does.
     let read = |ids: Option<Vec<String>>| {
         let (state, root) = (state.clone(), root.clone());
-        blocking(move || rows(&state, &root, ids.as_deref()))
+        let last: Vec<String> = seen.lock().unwrap().keys().cloned().collect();
+        blocking(move || rows(&state, &root, ids.as_deref(), &last))
     };
     let mut rows = read(ids.clone()).await?;
     // Named Work is read by its full id from here on, and so is a run
@@ -976,6 +996,7 @@ fn propose_landing(state: &State, root: &Path) -> Result<Value> {
                         "id": run.id,
                         "task": run.task,
                         "why": "it is the only result here waiting for review",
+                        "reasons": judged["reasons"],
                     }],
                     "left_out": [],
                     "accept": judged["accept"],

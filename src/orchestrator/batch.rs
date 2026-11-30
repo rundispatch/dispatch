@@ -119,13 +119,11 @@ fn frozen(
 ) -> Result<std::result::Result<(Config, Option<ChecksSkipped>), String>> {
     let run_dir = state.run_dir(&run.id);
     let candidate = sole_candidate(run)?;
-    let why = match run.outcome.verification {
+    let why = match own_checks(run) {
         _ if !matches!(run.source_kind, SourceKind::Git | SourceKind::GitWorktree) => {
             "its source was a plain directory when it began"
         }
-        VerificationState::Failed => "its own checks failed",
-        VerificationState::Inconclusive => "its own checks were inconclusive",
-        VerificationState::NotRun => "its own checks did not run",
+        Some(why) => why,
         _ if !applies(run) => "it cannot be applied",
         _ if fs::metadata(&candidate.diff_path)?.len() == 0 => "it changes nothing",
         _ => match (
@@ -142,6 +140,14 @@ fn frozen(
         },
     };
     Ok(Err(why.to_owned()))
+}
+
+/// What `run`'s own checks did, when they did not pass and were configured.
+fn own_checks(run: &RunRecord) -> Option<&'static str> {
+    match run.outcome.verification {
+        VerificationState::NotRun => Some("its own checks did not run"),
+        _ => apply::own_checks_failed(run),
+    }
 }
 
 /// Whether `run` is a result an accept may apply: completed, unapplied, and
@@ -496,17 +502,38 @@ pub(super) fn proposal(state: &State, eligible: &Eligible) -> Result<serde_json:
 
 /// `run`, waiting for review and not judged with a batch, judged on its own
 /// by its verdict as it is now (`live_validity`, which only reads): with
-/// `dispatch accept <id>` when that verdict is CONTINUE and it can be
-/// applied, else with no command. `why` is why it is not in the batch.
+/// `dispatch accept <id>` when that verdict is CONTINUE, it can be applied,
+/// and accept would not refuse it for its own checks, which it does when
+/// they failed or were inconclusive and the merged result is the Work's own
+/// tree (`apply::refused_for_own_checks`); else with
+/// no command. Its reasons, each given once, are the verdict's; then that its
+/// own checks failed, were inconclusive or did not run, when checks are
+/// configured; that it cannot be applied, which accept refuses; what accept
+/// says before landing Work whose worktree is gone (`last_seen_changes`):
+/// when its changes were last seen, or that nothing was kept; and `why`, why
+/// it is not in the batch.
 pub(super) fn alone(run: &RunRecord, why: Option<&String>) -> serde_json::Value {
     let validity = coherence::live_validity(run);
     let mut reasons: Vec<String> = match &validity {
         Some(validity) => validity.reasons.iter().map(reason_line).collect(),
         None => vec!["its verdict could not be judged against the source now".to_owned()],
     };
-    reasons.extend(why.cloned());
+    let held = [
+        own_checks(run).map(str::to_owned),
+        (!applies(run)).then(|| "it cannot be applied".to_owned()),
+        super::last_seen_changes(run),
+        why.cloned(),
+    ];
+    for reason in held.into_iter().flatten() {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let refused = validity
+        .as_ref()
+        .is_some_and(|validity| apply::refuses_own_checks(run, Some(validity.world_changed)));
     let decision = validity.map(|validity| validity.decision);
-    let accept = (decision == Some(Decision::Continue) && applies(run))
+    let accept = (decision == Some(Decision::Continue) && applies(run) && !refused)
         .then(|| format!("dispatch accept {}", run.id));
     serde_json::json!({"id": run.id, "decision": decision, "reasons": reasons, "accept": accept})
 }
@@ -586,7 +613,7 @@ fn print_proposal(eligible: &Eligible, proposal: &Proposal) {
     for (heading, listed) in [
         ("Left out:", left_out.collect::<Vec<_>>()),
         (
-            "Not in the batch; accept each on its own:",
+            "Not in the batch; decide each on its own:",
             others.collect(),
         ),
     ] {
@@ -1084,6 +1111,42 @@ mod tests {
             change: writer.map(|_| Change::Signature),
             lines: None,
         }
+    }
+
+    /// A result judged alone says each thing accept would stop on or say,
+    /// once each, and carries no command when accept would not land it.
+    #[test]
+    fn alone_gives_each_reason_once() {
+        let mut gone = run("A", "2026-11-10T00:01:00Z");
+        gone.status = RunStatus::Interrupted;
+        gone.outcome.verification = VerificationState::Failed;
+        gone.attachment = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "workspace": "/w", "integration_root": "/s",
+                "repo_key": null, "provenance": {"git_merge_base": {"commit": "c"}},
+                "confidence": "full", "agent": null, "command": null, "owner": null,
+                "agent_process": null, "owner_state": "unknown",
+                "capabilities": {"observe": true, "signal": false, "control": false, "integrate": false},
+                "attached_at": "2026-11-10T00:00:00Z", "finished_at": null, "finish_reason": null,
+                "workspace_removed": {"at": "2026-11-10T00:01:00Z", "exact": false}
+            }))
+            .unwrap(),
+        );
+        let why = "its own checks failed".to_owned();
+        assert_eq!(
+            alone(&gone, Some(&why)),
+            serde_json::json!({
+                "id": "A",
+                "decision": null,
+                "reasons": [
+                    "its verdict could not be judged against the source now",
+                    "its own checks failed",
+                    "it cannot be applied",
+                    "The worktree is gone; nothing was kept.",
+                ],
+                "accept": null,
+            })
+        );
     }
 
     /// A writer comes before what relies on it, whenever each finished; what

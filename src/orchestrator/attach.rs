@@ -424,6 +424,7 @@ pub(crate) fn build(state: &State, prepared: &Prepared, run_id: &str) -> Result<
         error: None,
         diff_stats: DiffStats::default(),
         checks: Vec::new(),
+        final_message: None,
     };
 
     let attempt = AttemptRecord {

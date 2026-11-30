@@ -181,7 +181,9 @@ enum Command {
     },
     /// Serve this project's Work to an orchestrating agent: a local MCP
     /// server on stdin and stdout, which the agent's runtime starts. Its
-    /// tools only read; only you land Work, with `dispatch accept`.
+    /// tools read the project's Work, wait on it, launch what your launch
+    /// consent allows and relay messages; only you land Work, with dispatch
+    /// accept.
     Mcp {
         /// Defaults to the main worktree of the current directory.
         #[arg(long)]

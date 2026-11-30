@@ -2171,6 +2171,7 @@ mod tests {
                 untracked_files: vec!["tests/regression.rs".to_owned()],
             },
             checks: vec![check("test", CheckPhase::Verify)],
+            final_message: None,
         }
     }
 
