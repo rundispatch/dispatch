@@ -526,6 +526,36 @@ fn finish_collects_delta_runs_checks_and_becomes_ready() {
     );
 }
 
+/// Finish commits the finished run with its `attach.finished`, or neither:
+/// when that event is refused, the committed run is still in progress.
+#[test]
+fn finish_commits_the_finished_run_with_its_event_or_not_at_all() {
+    let f = Fixture::new(true);
+    let id = f.attach(&[]);
+    edit_workspace(&f.workspace);
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON events \
+             WHEN NEW.event_type = 'attach.finished' \
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+    f.dispatch(&["finish", &id]).failure();
+    let committed: String = f
+        .db()
+        .query_row(
+            "SELECT json_extract(run_projection_json, '$.outcome.lifecycle') \
+             FROM runs WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(committed, "working");
+    for finished in ["attach.finished", "run.finished"] {
+        assert_eq!(f.event_count(&id, finished), 0, "{finished}");
+    }
+}
+
 /// A build leaves ignored output behind (large files, links out of the
 /// tree); it can never enter Δ, so it must not stop the work from finishing.
 #[test]

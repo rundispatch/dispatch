@@ -26,8 +26,8 @@ use ulid::Ulid;
 
 use super::{
     ApplyOutcome, apply, auto_apply, awaits_review, patch_line, persist_event,
-    print_review_commands, print_standing, ready_heading, refresh_outcome, registration,
-    result_verification,
+    print_review_commands, print_standing, publish_event, ready_heading, refresh_outcome,
+    registration, result_verification,
 };
 use crate::{
     ApplicationState, AttachCapabilities, AttachConfidence, AttachmentRecord, AttemptDetail,
@@ -1827,8 +1827,9 @@ pub(super) async fn finish_locked(
             run.status = RunStatus::Failed;
             run.completed_at = Some(Utc::now());
             finish_attachment(&mut run, reason);
-            db.sync_run(&run)?;
-            persist_event(state, db, run_finished_event(&run), &mut run)?;
+            let finished = run_finished_event(&run);
+            let finished = db.commit_run_transition(&mut run, finished)?;
+            publish_event(state, finished, &run)?;
             return Ok(run);
         }
     };
@@ -1872,20 +1873,19 @@ pub(super) async fn finish_locked(
     }
     finish_attachment(&mut run, reason.clone());
 
-    db.sync_run(&run)?;
-    persist_event(
-        state,
-        db,
-        EventRecord {
-            run_id: run.id.clone(),
-            candidate_label: None,
-            event_type: "attach.finished".into(),
-            timestamp: Utc::now(),
-            payload: serde_json::json!({"reason": reason, "workspace_removed": removal}),
-            ..EventRecord::default()
-        },
-        &mut run,
-    )?;
+    // The finished run and its event are one commit, so neither is ever
+    // committed without the other, and the finish comes with a revision of
+    // its own: a read that sees it repairs `metadata.json` too.
+    let finished = EventRecord {
+        run_id: run.id.clone(),
+        candidate_label: None,
+        event_type: "attach.finished".into(),
+        timestamp: Utc::now(),
+        payload: serde_json::json!({"reason": reason, "workspace_removed": removal}),
+        ..EventRecord::default()
+    };
+    let finished = db.commit_run_transition(&mut run, finished)?;
+    publish_event(state, finished, &run)?;
     persist_event(state, db, run_finished_event(&run), &mut run)?;
 
     Ok(run)
