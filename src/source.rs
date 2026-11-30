@@ -1520,6 +1520,11 @@ pub(crate) fn prepare_check_workspace(
         let mut init = plain_git_command();
         init.args(["init", "--quiet", "--"]).arg(workspace);
         checked_output(init, "failed to initialize the check workspace")?;
+        for (key, value) in NO_BACKGROUND_MAINTENANCE {
+            let mut config = check_git_command(workspace, workspace);
+            config.args(["config", "--local", key, value]);
+            checked_output(config, "failed to configure the check workspace")?;
+        }
     }
     ensure!(
         fs::symlink_metadata(workspace.join(".git"))?.is_dir(),
@@ -2008,6 +2013,14 @@ fn export_commit_tree(repo: &Path, commit: &str, staging: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Git's automatic maintenance, which a commit can start, detaches and packs
+/// loose objects and deletes them while `git clone --no-hardlinks` copies
+/// them, failing the clone or leaving it without some of them, so no private
+/// repository runs it. `gc.auto 0` covers a Git before 2.29, whose commit
+/// runs `git gc --auto` instead.
+const NO_BACKGROUND_MAINTENANCE: [(&str, &str); 2] =
+    [("maintenance.auto", "false"), ("gc.auto", "0")];
+
 /// Initialize the private Git repository that backs a baseline (or a
 /// republished contribution). When `honor_ignore` is true, staging uses the
 /// source's own ignore rules (`.gitignore` files, already copied into `path`
@@ -2036,7 +2049,10 @@ fn initialize_internal_repository(path: &Path, source: &Path, honor_ignore: bool
         ("user.email", "dispatch@localhost"),
         ("commit.gpgSign", "false"),
         ("core.autocrlf", "false"),
-    ] {
+    ]
+    .into_iter()
+    .chain(NO_BACKGROUND_MAINTENANCE)
+    {
         let mut config = git_command(path);
         config.args(["config", "--local", key, value]);
         checked_output(config, "failed to configure internal baseline repository")?;
@@ -2074,9 +2090,14 @@ fn initialize_internal_repository(path: &Path, source: &Path, honor_ignore: bool
 /// The baseline keeps on disk, untracked, what its ignore rules exclude, its
 /// `info/exclude` included; the candidate ignores the same files.
 fn configure_candidate_repository(path: &Path, baseline_path: &Path) -> Result<()> {
-    let mut config = git_command(path);
-    config.args(["config", "--local", "core.autocrlf", "false"]);
-    checked_output(config, "failed to configure candidate repository")?;
+    for (key, value) in [("core.autocrlf", "false")]
+        .into_iter()
+        .chain(NO_BACKGROUND_MAINTENANCE)
+    {
+        let mut config = git_command(path);
+        config.args(["config", "--local", key, value]);
+        checked_output(config, "failed to configure candidate repository")?;
+    }
     install_internal_attributes(path)?;
     copy_source_info_exclude(baseline_path, path)
 }
@@ -3540,6 +3561,40 @@ mod tests {
             fs::read(source.join("line-endings.txt")).unwrap(),
             b"one\r\nchanged\r\n"
         );
+    }
+
+    #[test]
+    fn private_repositories_never_maintain_themselves_in_the_background() {
+        // Git's background maintenance, which a commit can start, packs and
+        // deletes loose objects while Dispatch clones them: a native run
+        // failed to clone its baseline because of it.
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        write(&source.join("tracked.txt"), "committed\n");
+        initialize_user_repository(&source);
+        let head = run_git(&source, &["rev-parse", "HEAD"]);
+        let snapshot = create_snapshot(&source, &temp.path().join("run")).unwrap();
+        let attached =
+            materialize_baseline_from_commit(&source, &head, &temp.path().join("attached"))
+                .unwrap();
+        let candidate = temp.path().join("candidate");
+        create_candidate_workspace(&snapshot.baseline_path, &candidate).unwrap();
+        let check = temp.path().join("check");
+        prepare_check_workspace(&source, &SourceKind::Git, &check, &[]).unwrap();
+
+        let settings = |repository: &Path| {
+            ["maintenance.auto", "gc.auto"]
+                .map(|key| run_git(repository, &["config", "--local", "--get", key]))
+        };
+        for repository in [
+            &snapshot.baseline_path,
+            &attached.baseline_path,
+            &candidate,
+            &check,
+        ] {
+            assert_eq!(settings(repository), ["false", "0"]);
+        }
     }
 
     #[test]
