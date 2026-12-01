@@ -5,9 +5,10 @@
 //!   workspace, `inbox/<sha256 of its canonical path>.json`, with the notes
 //!   still pending. A hook delivers them by renaming that file into
 //!   `inbox/delivered/`: the rename is the claim, so each note reaches the
-//!   agent once however many hooks race for it. The owner then records
-//!   `note.delivered`, as it records `note.written` when it writes an inbox
-//!   and `note.expired` when the Work stops being in progress first.
+//!   agent once however many hooks race for it. Once the hook has read it,
+//!   the owner records `note.delivered`, as it records `note.written` when it
+//!   writes an inbox and `note.expired` when the Work stops being in progress
+//!   first.
 //! - **Messages** from an orchestrating session (`dispatch mcp`'s `send`),
 //!   verbatim under a label line, recorded under `message.*`. They wait in the
 //!   same inbox, after its notes: a delivery gives the notes, then the
@@ -104,17 +105,37 @@ fn path(state: &State, workspace: &Path) -> PathBuf {
 /// `None` when nothing is pending. Notes past `MAX_TEXT` are delivered, as
 /// far as the agent knows, only later: the owner puts them back.
 pub(crate) fn claim(state: &State, workspace: &Path, via: &str) -> Option<String> {
-    let pending = path(state, workspace);
+    let taken = take_unread(&path(state, workspace), via)?;
+    let inbox: Inbox = serde_json::from_slice(&hand_over(&taken)?).ok()?;
+    let notes = &inbox.notes[..fitting(&inbox.notes)];
+    let text: Vec<&str> = notes.iter().map(|note| note.text.as_str()).collect();
+    (!text.is_empty()).then(|| text.join("\n"))
+}
+
+/// A hook's claim of the file at `pending`, an inbox or an ask, for
+/// delivery through `via`: renamed into `delivered/` under a dot-name, which
+/// the owner never lists (`files`), until the hook has read it (`hand_over`).
+/// Its path; `None` when nothing is pending.
+pub(super) fn take_unread(pending: &Path, via: &str) -> Option<PathBuf> {
     // A name of its own, so a claim never replaces one the owner has not
     // recorded yet; its time is the delivery's.
     let taken = pending
         .with_file_name("delivered")
-        .join(format!("{}.{via}.json", Ulid::new()));
-    fs::rename(&pending, &taken).ok()?;
-    let inbox: Inbox = serde_json::from_slice(&fs::read(&taken).ok()?).ok()?;
-    let notes = &inbox.notes[..fitting(&inbox.notes)];
-    let text: Vec<&str> = notes.iter().map(|note| note.text.as_str()).collect();
-    (!text.is_empty()).then(|| text.join("\n"))
+        .join(format!(".{}.{via}.json", Ulid::new()));
+    fs::rename(pending, &taken).ok()?;
+    Some(taken)
+}
+
+/// Read the file a hook took at `taken`, then rename it without its dot,
+/// where the owner records it as delivered: the hook gives what the owner
+/// records, and only once it has read it. A hook stopped in between leaves
+/// the file under its dot-name, neither given nor recorded, and the owner
+/// never reads it.
+pub(super) fn hand_over(taken: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(taken).ok()?;
+    let name = taken.file_name()?.to_str()?.strip_prefix('.')?;
+    fs::rename(taken, taken.with_file_name(name)).ok()?;
+    Some(bytes)
 }
 
 /// How many of `notes`, from the first, one delivery carries: as many as
@@ -671,6 +692,27 @@ mod tests {
         let _busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
         assert!(!write(&state, &run.id, &notes(&[("n4", "four")])).unwrap());
         assert_eq!(claim(&state, &workspace, "PostToolUse"), None);
+    }
+
+    /// The owner's tick between a hook's claim and its read: nothing is
+    /// recorded until the hook has read the note, and then once.
+    #[test]
+    fn a_note_is_recorded_as_delivered_only_once_the_hook_has_read_it() {
+        let (_temp, state, run) = attached();
+        write(&state, &run.id, &notes(&[("n1", "one")])).unwrap();
+        let taken = take_unread(&path(&state, &workspace_of(&run)), "PostToolUse").unwrap();
+        assert!(!tick(&state, &run), "nothing recorded before the read");
+        assert!(events(&state, &run, "note.delivered").is_empty());
+        let read: Inbox = serde_json::from_slice(&hand_over(&taken).unwrap()).unwrap();
+        assert_eq!(read.notes[0].text, "one");
+        assert!(tick(&state, &run));
+        let delivered = events(&state, &run, "note.delivered");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            [&delivered[0]["note"], &delivered[0]["via"]],
+            ["n1", "PostToolUse"]
+        );
+        assert!(!tick(&state, &run));
     }
 
     #[test]
