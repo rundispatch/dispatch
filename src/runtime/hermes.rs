@@ -277,7 +277,7 @@ fn hermes_worktree(cwd: &Path, worktree: &Path) -> Result<Option<(PathBuf, Strin
     }
     let mut head = source::git_command(&worktree);
     head.args(["symbolic-ref", "-q", "HEAD"]);
-    let output = head.output().context("failed to run Git")?;
+    let output = crate::process::output(&mut head).context("failed to run Git")?;
     let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let branch = output.status.success().then_some(branch.as_str());
     Ok(session(&repository.main_worktree, &worktree, branch).map(|name| (worktree, name)))
@@ -302,7 +302,9 @@ fn removes(worktree: &Path) -> bool {
     let printed = |args: &[&str]| {
         let mut git = source::git_command(worktree);
         git.args(args);
-        let output = git.output().ok().filter(|output| output.status.success())?;
+        let output = crate::process::output(&mut git)
+            .ok()
+            .filter(|output| output.status.success())?;
         Some(!output.stdout.trim_ascii().is_empty())
     };
     match printed(&["for-each-ref", "--format=%(refname)", "refs/remotes"]) {

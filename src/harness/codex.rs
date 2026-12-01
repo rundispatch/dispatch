@@ -228,9 +228,8 @@ async fn start_app_server(
     for (name, value) in safe_local_environment() {
         command.env(name, value);
     }
-    let mut child = command
-        .spawn()
-        .context("failed to start Codex app-server")?;
+    let mut child =
+        crate::process::spawning(|| command.spawn()).context("failed to start Codex app-server")?;
     let mut stdin = child.stdin.take().context("probe stdin unavailable")?;
     let stdout = child.stdout.take().context("probe stdout unavailable")?;
     let mut lines = BufReader::new(stdout).lines();

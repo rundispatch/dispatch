@@ -850,7 +850,8 @@ fn launch(
     let task_file = started.join(format!("{id}.task"));
     private(&task_file)?.write_all(task.as_bytes())?;
     let log = started.join(format!("{id}.log"));
-    let mut child = background::detached(state, root, &private(&log)?)?
+    let mut command = background::detached(state, root, &private(&log)?)?;
+    command
         .arg("run")
         .arg(format!("--agent={agent}"))
         .arg("--task-file")
@@ -858,9 +859,9 @@ fn launch(
         .arg("--allow-unsafe-local")
         .arg(format!("--run-id={id}"))
         .args(["--requested-by", "mcp"])
-        .arg(format!("--client={client}"))
-        .spawn()
-        .context("failed to start dispatch run")?;
+        .arg(format!("--client={client}"));
+    let mut child =
+        crate::process::spawning(|| command.spawn()).context("failed to start dispatch run")?;
     let launch = Launch {
         agent: agent.to_owned(),
         task: task.to_owned(),

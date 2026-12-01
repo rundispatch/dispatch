@@ -1761,23 +1761,23 @@ const AUTO_APPLY_ON_LINE: &str = "Auto-apply on: eligible results will be applie
 const AUTO_APPLY_OFF_LINE: &str = "Auto-apply off: results wait for your review.";
 
 async fn session_git_context(source: &std::path::Path) -> io::Result<String> {
-    let inside = tokio::process::Command::from(crate::source::plain_git_command())
-        .arg("-C")
-        .arg(source)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .kill_on_drop(true)
-        .output()
-        .await?;
+    let git = |args: &[&str]| {
+        let mut command = tokio::process::Command::from(crate::source::plain_git_command());
+        command
+            .arg("-C")
+            .arg(source)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        crate::process::spawning(|| command.spawn()).map(tokio::process::Child::wait_with_output)
+    };
+    let inside = git(&["rev-parse", "--is-inside-work-tree"])?.await?;
     if !inside.status.success() {
         return Ok("Plain directory · local source".to_owned());
     }
-    let branch = tokio::process::Command::from(crate::source::plain_git_command())
-        .arg("-C")
-        .arg(source)
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .kill_on_drop(true)
-        .output()
-        .await?;
+    let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?.await?;
     Ok(if branch.status.success() {
         format!(
             "Git checkout · branch {}",

@@ -3975,7 +3975,7 @@ fn format_duration(ms: u64) -> String {
 
 fn command_version(program: &str, args: &[&str]) -> Option<String> {
     let executable = trusted_host_executable(program).ok()?;
-    let output = Command::new(executable).args(args).output().ok()?;
+    let output = crate::process::output(Command::new(executable).args(args)).ok()?;
     if !output.status.success() {
         return None;
     }

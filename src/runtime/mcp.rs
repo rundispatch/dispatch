@@ -20,7 +20,7 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use anyhow::{Context, Result};
@@ -408,10 +408,7 @@ fn names(text: &str) -> bool {
 /// read so.
 fn claude(cli: &Path, path: &Path, argv: Option<&[String]>) -> Result<()> {
     let run = |args: &[&str]| -> Result<()> {
-        let output = Command::new(cli)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
+        let output = crate::process::output(Command::new(cli).args(args))
             .with_context(|| format!("failed to run {}", cli.display()))?;
         anyhow::ensure!(
             output.status.success(),

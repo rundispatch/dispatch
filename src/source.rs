@@ -19,6 +19,7 @@ use walkdir::{DirEntry, WalkDir};
 use crate::{
     DiffStats, RunRecord, SourceKind,
     executor::{trusted_host_executable, trusted_host_path},
+    process,
     state::write_atomically,
 };
 
@@ -113,8 +114,7 @@ pub fn inspect_source(source: &Path) -> Result<(SourceKind, Option<String>)> {
 
     let mut head_command = git_command(&source);
     head_command.args(["rev-parse", "--verify", "HEAD"]);
-    let head_output = head_command
-        .output()
+    let head_output = process::output(&mut head_command)
         .with_context(|| "failed to query the source repository's HEAD")?;
     let head = if head_output.status.success() {
         Some(
@@ -2205,7 +2205,7 @@ fn ensure_repository_clean(path: &Path, description: &str) -> Result<()> {
 fn git_head_at(path: &Path) -> Result<Option<String>> {
     let mut command = git_command(path);
     command.args(["rev-parse", "--verify", "HEAD"]);
-    let output = command.output().context("failed to query Git HEAD")?;
+    let output = process::output(&mut command).context("failed to query Git HEAD")?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2462,7 +2462,7 @@ fn run_git_within(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().with_context(|| context.to_owned())?;
+    let mut child = process::spawning(|| command.spawn()).with_context(|| context.to_owned())?;
     let child_id = child.id();
     let stdin_writer = match input {
         Some(bytes) => {

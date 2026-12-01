@@ -1014,8 +1014,7 @@ pub async fn run_wrapped(state: &State, request: AttachRequest) -> Result<i32> {
             });
         }
     }
-    let spawned = command
-        .spawn()
+    let spawned = process::spawning(|| command.spawn())
         .with_context(|| format!("failed to start {}", argv.join(" ")));
     let mut child = match spawned {
         Ok(child) => child,

@@ -960,11 +960,10 @@ pub fn liveness(lock: &Lock) -> Liveness {
 
 /// `pid`'s start time as Claude Code writes it in a lock: `ps -o lstart=` in UTC.
 pub(super) fn process_start_utc(pid: u32) -> Option<String> {
-    let output = std::process::Command::new("ps")
-        .env("TZ", "UTC0")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let mut ps = std::process::Command::new("ps");
+    ps.env("TZ", "UTC0")
+        .args(["-o", "lstart=", "-p", &pid.to_string()]);
+    let output = crate::process::output(&mut ps).ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
     let start = one_spaced(text.trim());
     (output.status.success() && !start.is_empty()).then_some(start)

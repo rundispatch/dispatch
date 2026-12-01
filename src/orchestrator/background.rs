@@ -475,8 +475,8 @@ fn spawn_owner(
     (file, log): (fs::File, PathBuf),
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<Ready> {
-    let mut child = command(state, root, verbose, &file, environment)?
-        .spawn()
+    let mut command = command(state, root, verbose, &file, environment)?;
+    let mut child = crate::process::spawning(|| command.spawn())
         .context("failed to start the background owner")?;
     let deadline = std::time::Instant::now() + OWNER_WAIT;
     loop {
@@ -656,8 +656,7 @@ pub(crate) fn revive_in_background(state: &State, root: &Path) -> bool {
     let spawned = Config::discover(root, None)
         .and_then(|_| command(state, root, 0, &file, record.environment.as_ref()))
         .and_then(|mut command| {
-            command
-                .spawn()
+            crate::process::spawning(|| command.spawn())
                 .context("failed to start the background owner")
         });
     let line = match &spawned {
