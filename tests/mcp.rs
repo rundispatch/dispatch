@@ -2703,6 +2703,67 @@ fn send_reaches_hermes_at_its_next_turn() {
     mcp.close();
 }
 
+/// Work whose lock is held a moment, as the owner holds it to record new
+/// Work's first observation and verdict: `send` waits for it, as a typed
+/// command does, and sends once.
+#[test]
+fn send_waits_a_moment_for_busy_work_and_sends_once() {
+    let p = Project::new(&[]);
+    let _watched = hold(&p.lock("serve"));
+    let worktree = p.claude_worktree("x", false);
+    let id = p.session_start(&worktree);
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.initialize();
+    let busy = hold(&p.state.join("runs").join(&id).join(".operation.lock")).unwrap();
+    let send = json!({"name": "send", "arguments": {"id": id, "text": MESSAGE}});
+    let call = mcp.request("tools/call", send);
+    // Well within the wait: whatever answered now answered a busy Work.
+    let answered = mcp.next(Duration::from_secs(1));
+    assert!(answered.is_none(), "answered while busy: {answered:?}");
+    drop(busy);
+    let sent = result(&mcp.answer(&call).1);
+    assert_eq!(sent["delivered_by"], "next_tool_call", "{sent}");
+    assert_eq!(p.of("message.written"), 1);
+    assert_eq!(
+        context(&p.tool_use(&worktree, false), "PostToolUse"),
+        format!("{LABEL}\n{MESSAGE}")
+    );
+    mcp.close();
+}
+
+/// A send that waits for its Work's lock answers as the Work is once it has
+/// the lock: here an idle session whose waiter started while it waited.
+#[test]
+fn a_send_that_waits_for_the_lock_is_judged_again_under_it() {
+    let mut p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree("x", false);
+    let id = p.session_start(&worktree);
+    let key = hex::encode(Sha256::digest(worktree.as_os_str().as_encoded_bytes()));
+    let record = p.state.join(format!("catchup/work/{key}.json"));
+    until("the owner's record", || record.exists());
+    assert_eq!(p.hook(&p.stop(SESSION, &worktree)), "");
+    p.until(&id, "the turn's end", |run| {
+        run["attachment"]["needs_you"]["kind"] == "turn_ended"
+    });
+    p.quiet();
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.initialize();
+    let busy = hold(&p.state.join("runs").join(&id).join(".operation.lock")).unwrap();
+    let send = json!({"name": "send", "arguments": {"id": id, "text": MESSAGE}});
+    let call = mcp.request("tools/call", send);
+    // Idle with no waiter when it looked: it waits for the lock.
+    let answered = mcp.next(Duration::from_secs(1));
+    assert!(answered.is_none(), "answered while busy: {answered:?}");
+    let waiter = p.waiter(SESSION, &worktree);
+    drop(busy);
+    let sent = result(&mcp.answer(&call).1);
+    assert_eq!(sent["delivered_by"], "waiter", "{sent}");
+    let woke = waiter.left();
+    assert_eq!(woke.status.code(), Some(2), "{woke:?}");
+    mcp.close();
+}
+
 #[test]
 fn send_is_refused_where_no_hook_carries_a_message_or_while_the_work_is_busy() {
     let p = Project::new(&[]);
@@ -2751,12 +2812,18 @@ fn send_is_refused_where_no_hook_carries_a_message_or_while_the_work_is_busy() {
         refused(&mut mcp, &live, " \n\t"),
         "text is blank; give the message to send."
     );
+    // Busy for longer than a typed command waits for it: refused once that
+    // passed, with nothing written.
     let lock = p.state.join("runs").join(&live).join(".operation.lock");
     let busy = hold(&lock).unwrap();
+    let asked = Instant::now();
     assert_eq!(
         refused(&mut mcp, &live, "x"),
         format!("Work {live} is busy; call again shortly.")
     );
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_secs(5), "{waited:?}");
+    assert_eq!(p.of("message.written"), 0);
     drop(busy);
     sent(&mut mcp, &live, "x", "next_tool_call");
     assert_eq!(p.of("message.written"), 1, "only the message sent");

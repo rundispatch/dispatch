@@ -54,6 +54,11 @@ pub(crate) fn length(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+/// How long `send` waits for its Work's lock: as long as a typed command
+/// does (`attach::typed_run_lock`). The owner holds it only a moment, to
+/// record something, such as a new Work's first observation and verdict.
+pub(crate) const SEND_WAIT: Duration = Duration::from_secs(5);
+
 /// Under the state root.
 const INBOX: &str = "inbox";
 const MARKS: &str = "marks";
@@ -171,6 +176,7 @@ pub fn write(state: &State, run_id: &str, notes: &[(String, String)]) -> Result<
         notes,
         |note| serde_json::json!({"note": note.id, "text": note.text}),
         |_| Ok(()),
+        Duration::ZERO,
     )
 }
 
@@ -178,7 +184,7 @@ pub fn write(state: &State, run_id: &str, notes: &[(String, String)]) -> Result<
 /// inbox of Work `run_id`'s workspace: verbatim under the line that says whose
 /// it is, and never cut. `live` refuses Work no longer live, judged again
 /// under the run's lock. `message.written` records the text as sent. Its id;
-/// `None` while the Work is busy, with nothing written.
+/// `None` when the Work stays busy for `SEND_WAIT`, with nothing written.
 pub(crate) fn send(
     state: &State,
     run_id: &str,
@@ -210,19 +216,22 @@ pub(crate) fn send(
         vec![message],
         |_| serde_json::json!({"message": id, "text": text, "client": client}),
         live,
+        SEND_WAIT,
     )?;
     Ok(written.then_some(id))
 }
 
 /// `write` and `send`: add `notes` to Work `run_id`'s inbox, unless `check`
 /// refuses the run as loaded under its lock, and record each one not pending
-/// already with the payload `written` gives it.
+/// already with the payload `written` gives it. `false`: the lock stayed
+/// held for `wait`.
 fn add(
     state: &State,
     run_id: &str,
     notes: Vec<Note>,
     written: impl Fn(&Note) -> serde_json::Value,
     check: impl FnOnce(&RunRecord) -> Result<()>,
+    wait: Duration,
 ) -> Result<bool> {
     for note in &notes {
         anyhow::ensure!(
@@ -231,8 +240,7 @@ fn add(
             note.id
         );
     }
-    let Ok(_lock) = OperationLock::acquire(&run_lock(state, run_id), "run has a foreground owner")
-    else {
+    let Some(_lock) = OperationLock::acquire_within(&run_lock(state, run_id), wait)? else {
         return Ok(false);
     };
     let mut run = state.load_run(run_id)?;
@@ -688,9 +696,15 @@ mod tests {
         assert!(delivered.iter().all(|event| event["via"] == "PostToolUse"));
         assert!(files(&state.root.join("inbox/delivered"), "json").is_empty());
         assert!(!tick(&state, &run), "nothing more to record");
-        // Busy Work is written later: nothing now.
+        // Busy Work is written later: nothing now, and the owner never waits.
         let _busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
+        let started = std::time::Instant::now();
         assert!(!write(&state, &run.id, &notes(&[("n4", "four")])).unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the owner waited {:?} for a busy run",
+            started.elapsed()
+        );
         assert_eq!(claim(&state, &workspace, "PostToolUse"), None);
     }
 
@@ -891,12 +905,14 @@ mod tests {
         );
         tick(&state, &run);
 
-        // Busy Work: nothing written.
+        // Busy for longer than a typed command waits: nothing written.
         let busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
+        let started = std::time::Instant::now();
         assert_eq!(
             send(&state, &run.id, "claude-code", "x", live).unwrap(),
             None
         );
+        assert!(started.elapsed() >= SEND_WAIT, "{:?}", started.elapsed());
         drop(busy);
         assert_eq!(events(&state, &run, "message.written").len(), 4);
 
@@ -910,6 +926,25 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0]["message"], late.as_str());
         assert!(events(&state, &run, "note.expired").is_empty());
+    }
+
+    /// A run's lock that is a symlink is an error, never busy Work: neither
+    /// notes nor a message are written, and nothing is recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_run_lock_is_an_error_and_nothing_is_written() {
+        let (_temp, state, run) = attached();
+        let lock = run_lock(&state, &run.id);
+        let _ = fs::remove_file(&lock);
+        std::os::unix::fs::symlink(state.root.join("elsewhere"), &lock).unwrap();
+        let refused = "refusing operation lock symlink";
+        let written = write(&state, &run.id, &notes(&[("n1", "one")]));
+        assert!(written.unwrap_err().to_string().contains(refused));
+        let sent = send(&state, &run.id, "claude-code", "x", live);
+        assert!(sent.unwrap_err().to_string().contains(refused));
+        assert!(files(&state.root.join(INBOX), "json").is_empty());
+        assert!(events(&state, &run, WRITTEN).is_empty());
+        assert!(events(&state, &run, "message.written").is_empty());
     }
 
     /// A finish or a close between `send`'s look at the Work and its lock:

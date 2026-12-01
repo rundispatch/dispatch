@@ -273,10 +273,12 @@ pub async fn serve(state: &State, root: Option<PathBuf>) -> Result<()> {
             call.abort();
         }
     }
-    // The writer ends once every call still running has answered.
+    // The writer ends once every call still running has answered, a `send`
+    // after waiting up to `SEND_WAIT` for its Work's lock.
     drop(out);
     if !gone {
-        let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+        let drain = inbox::SEND_WAIT + Duration::from_secs(5);
+        let _ = tokio::time::timeout(drain, writer).await;
     }
     Ok(())
 }
@@ -1045,9 +1047,14 @@ fn send(state: &State, root: &Path, client: &str, arguments: &Map<String, Value>
     }
     let runs = state.load_source_runs(root)?;
     let run = named(&runs, id)?;
-    let delivered_by = carrier(state, run)?;
-    // A finish or a close may come before the lock: judged again under it.
-    let Some(message) = inbox::send(state, &run.id, client, text, in_progress)? else {
+    let mut delivered_by = carrier(state, run)?;
+    // A finish, a close, a session's end or a subagent's stop may come, and
+    // a waiter may start, before `send` has the lock: judged again under it.
+    let Some(message) = inbox::send(state, &run.id, client, text, |locked| {
+        delivered_by = carrier(state, locked)?;
+        Ok(())
+    })?
+    else {
         bail!("Work {} is busy; call again shortly.", run.id);
     };
     Ok(json!({"id": run.id, "message": message, "delivered_by": delivered_by}))
