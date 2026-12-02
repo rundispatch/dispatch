@@ -308,3 +308,35 @@ all three Works finished and landed. Its findings, from its `record.md`:
 Stand-in subagents, sending the probe's recorded payloads, go through each of
 these steps in `tests/subagents.rs`. That tests Dispatch, not a harness, and is
 not a conformance result.
+
+## MCP cells (0.6.0)
+
+0.6.0 adds `dispatch mcp`, a server an orchestrating agent's runtime starts
+([orchestrating.md](orchestrating.md)). These cells check it from each harness that can
+start an MCP server: an orchestrator in that harness drives two workers through
+`dispatch mcp`, from task to proposal, on the same fixture and tasks, while `dispatch
+start` watches the project, on the release build. In Claude Code, an orchestrator also
+drives them as worktree subagents. The trials are run by hand, not by
+`scripts/harness-trial.sh`.
+
+| Cell | Pass when |
+|---|---|
+| connect | `dispatch setup` connected the server in the harness's own configuration, and the orchestrator lists its six tools: `work`, `status`, `wait`, `start`, `send`, `propose_landing` |
+| start | each worker launched by `start` under the project's launch consent, with one `launch.requested {by: "mcp", client}`; a launch above the consent's cap, or of an agent it does not name, refused and not retried |
+| wait | `work` lists both workers, and `wait` returns `finished` for each without the orchestrator reading a screen |
+| send | Claude Code, Hermes: a message to a live worker delivered once, verbatim under its label, with one `message.written` and one `message.delivered`. Codex, Cursor Agent, and native runs: refused, "none, no hook" |
+| proposal | `propose_landing` gives both results, their order, the digest and `dispatch accept --expect <digest>`; nothing landed until the person typed it |
+
+"none, no hook" is not a fail, as for the coordination cells. None of these trials has
+run yet: the release's conformance trial runs them on the release build and fills the table.
+
+| Harness | Connect | Start | Wait | Send | Proposal | Harness version | Evidence |
+|---|---|---|---|---|---|---|---|
+| claude | not yet measured | not yet measured | not yet measured | not yet measured | not yet measured | | |
+| claude (subagents) | not yet measured | not offered: subagents are started by the Agent tool | not yet measured | not yet measured | not yet measured | | |
+| codex | not yet measured | not yet measured | not yet measured | not yet measured | not yet measured | | |
+| cursor | not yet measured | not yet measured | not yet measured | not yet measured | not yet measured | | |
+| hermes | not yet measured | not yet measured | not yet measured | not yet measured | not yet measured | | |
+
+Stand-in agents and a scripted MCP client go through each tool in `tests/mcp.rs`. That
+tests Dispatch, not a harness, and is not a conformance result.

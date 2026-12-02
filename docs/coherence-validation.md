@@ -34,6 +34,8 @@ of the product. The technical reference is [coherence.md](coherence.md).
 | When Work lands, a live Claude Code or Hermes agent whose Work uses a declaration the landing changed the signature of or removed, or changes a declaration the landing changed, is asked once, in fixed text, through its runtime's hooks, to merge the recorded commit. Claude Code: as a turn ends (`Stop`), or by waking an idle session within 8 hours of its last turn. Hermes: as an edit turn ends (`pre_verify`) or with the next turn. Never from a whole-file or textual interaction, never a relaunch, a merge on the agent's behalf or a second ask | Shipped in 0.5.0; `src/orchestrator/catchup.rs`, `tests/catchup.rs`, `tests/hook_delivery.rs`. On 0.5.0's own build (Claude Code only), `catchup-measured.sql` counted 2 asks naming 3 landings, 0 repeated, 0 file-level targets; 1 delivered by a wake, 1 by `Stop`; both followed by an S0 move (271 s and 96 s after delivery) and then CONTINUE. In the coordination trials on the release build (`96fd98c`, 2026-11-15; [harness-conformance.md](harness-conformance.md), "Coordination cells"), Claude Code 2.1.296's idle session was woken with the ask 0.7 s after it was written, and Hermes 0.18.2's got it with its next turn (`pre_verify` was not exercised). Each was asked once, and each ask was followed by the agent's merge, an S0 move and CONTINUE; Claude Code's agent asked the person before it merged. Codex and Cursor Agent: none, no hook |
 | `dispatch accept` without an ID lands the ready results of a Git project that can land together, a change before what uses it, behind one approval; the merged checks run once on the combined tree, and if they fail, only the results before the first failing one land, as one patch | Shipped in 0.5.0; `tests/batch_landing.rs`. On 0.5.0's own build, `batches-measured.sql` counted 3 batches landed (7, 3 and 2 results), each with one merged-check run and no bisection; 20 Works landed behind 11 approvals; 29 suite runs, 1.45 per landed Work. In the coordination trials on the release build, batch landing passed for all four harnesses |
 | A Δ that no longer applies as it is, but merges 3-way from S0 without conflict, is CONTINUE `merged_three_way`, and lands only as the tree the merged checks passed on; an overlapping edit stays REFRESH | Shipped in 0.5.0; `tests/coherence_three_way.rs`, the `coherence::` and `source::` unit tests, on Git 2.39.5 (CI's Linux image) and macOS's Git. On 0.5.0's own build no landing needed it: no event carries `merged_three_way` and no `result.applied` a landed patch. That is read from the run events; no documented query counts it. Nothing is claimed about how often real work needs it |
+| An orchestrating agent connected through `dispatch mcp` reads the project's Work, waits on it and gets the landing proposal with the exact `dispatch accept` command; it launches native runs only of the agents the person's launch consent for the project names, while fewer of the project's native runs are running than that consent allows; no tool lands, accepts, rejects, closes, refreshes or retries | Shipped in 0.6.0; `tests/mcp.rs` (`no_tool_can_land_and_stdout_is_the_protocol_only`, the `start_` and `wait_` tests), the `consent::` unit tests, `tests/first_use.rs` for setup's steps. Not yet measured with real orchestrators ([harness-conformance.md](harness-conformance.md), "MCP cells") |
+| An orchestrating session's messages reach a live Claude Code session or subagent, or a Hermes session, once and verbatim under one label line, through the hooks that carry notes, and are recorded as messages, never as notes; Codex, Cursor and native runs are refused, since no hook carries messages to them | Shipped in 0.6.0; `tests/mcp.rs` (the `send_` tests), `tests/catchup.rs`, `tests/hook_delivery.rs`, the `inbox::` unit tests, and `tests/measurement_queries.rs` (`the_note_queries_count_no_message`). No documented query counts messages, and nothing is claimed about whether an agent acts on one. Not yet measured with real agents ([harness-conformance.md](harness-conformance.md), "MCP cells") |
 
 Every public statement must fit this table. When a row changes, change the
 README and the website in the same release.
@@ -187,7 +189,8 @@ sqlite3 -header -column <state>/dispatch.db < docs/queries/notes-measured.sql
 later changed its target, whether S0 moved after it, and the Work's next verdict. It
 counts them by that verdict; a note "agrees" when the verdict is REFRESH or STOP. Counts
 only: what followed a note, not what it caused. `notes_unsettled` must be 0 for
-finished Work.
+finished Work, except for a note whose hook stopped between taking and reading it. That
+file stays in `delivered/` under a dot-name and is never counted as delivered.
 
 1. `notes_delivered`: one row per note delivered, with `touched`, `s0_moved` and
    `next_verdict` (`none` when there is no later verdict yet).
@@ -235,7 +238,9 @@ and the next verdict is Dispatch's own.
 3. `catchup_unsettled`: each write whose landings no delivery or expiry has settled yet,
    with those landings. A landing written twice for one Work needs two settlements, so a
    repeated ask shows here too. Work still in progress may have a pending ask; finished
-   Work should have none.
+   Work should have none, except an ask whose hook stopped between taking and reading it.
+   That file stays in `catchup/delivered/` under a dot-name and is never counted as
+   delivered.
 
 `docs/queries/batches-measured.sql` gives three sets:
 

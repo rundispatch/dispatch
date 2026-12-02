@@ -334,9 +334,11 @@ merged result is the Work's own tree`.
     up to five reasons;
   - `At accept`, the same line `check` prints, saying whether merged checks will run, would
     not run and why, or that accept would refuse it now;
-  - the next commands, each with the full ID: accept/reject for CONTINUE; for STOP, close it
-    as already present; for REFRESH, one step, which `check`, `watch` and accept's refusal
-    give too:
+  - the next commands, each with the full ID: accept/reject for CONTINUE, or, when accept
+    would refuse it because its own checks failed or were inconclusive and the merged
+    result is its own tree (0.6.0), `dispatch show <id> for its checks' output, then
+    dispatch reject <id>`; for STOP, close it as already present; for REFRESH, one step,
+    which `check`, `watch` and accept's refusal give too:
     - when its session can be resumed in its worktree (registered by its runtime's hook,
       every session ended, its worktree still there) and a source was recorded since its
       S0: `resume its session in <worktree>, then commit there and run git merge <commit>;
@@ -767,11 +769,17 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
   On a TTY the block is redrawn in place; otherwise lines are appended. It **renders
   every tick but prints only what changed** since the last redraw — the whole block is
   only ever redrawn if at least one line in it differs from what is already on screen.
-  `--json` instead emits one `{"type":"work", "run_id", "agent", "verdict", "state",
-  "reason", "origin", "s0", "verification", "review", "applied_by", "needs_you"}` object
-  per run whose displayed fields changed (`origin` to `applied_by` since 0.4.3,
-  `needs_you` since 0.4.17), and one
-  `{"type":"world", "digest"}` object whenever the observed world moved.
+  `--json` instead emits one `{"type":"work", "run_id", "task", "agent", "verdict",
+  "state", "reason", "origin", "subagent", "workspace", "s0", "files_changed",
+  "verification", "ready_for_review", "review", "applied_by", "overridden",
+  "interactions", "needs_you", "asked_to_catch_up"}` object per run whose fields changed
+  (`origin` to `applied_by` since 0.4.3, `needs_you` since 0.4.17, and `task`,
+  `subagent`, `workspace`, `files_changed`, `ready_for_review` and `asked_to_catch_up`
+  since 0.6.0), and one `{"type":"world", "digest"}` object whenever the observed world
+  moved. These are the rows `dispatch mcp`'s `work` gives. `subagent` is `{"agent_id",
+  "agent_type"}` for a Claude Code subagent's Work, else null; `files_changed` is null
+  until the Work finished with a Δ; `interactions` is null while nothing watches the
+  project.
 
 ## Workspaces Dispatch makes
 
@@ -834,7 +842,8 @@ Agent", below).
 
 With Claude Code's hooks installed, the runtime tells Dispatch about its sessions
 (`dispatch hook claude`, which reads the runtime's event on stdin). `dispatch setup`
-offers them when `claude` is on `PATH`, showing the exact additions, with focus on Skip.
+offers them when `claude` is on `PATH`, asking `Claude Code: track its sessions as Work?`;
+its *Show exactly what changes* row prints the exact additions, and focus is on Skip.
 There are ten, each a `command` hook running `'<dispatch>' --state-dir '<state>' hook
 claude`, except the waiter, which runs `… hook claude-wait` with `asyncRewake: true`:
 
@@ -853,18 +862,26 @@ claude`, except the waiter, which runs `… hook claude-wait` with `asyncRewake:
 
 `PostToolUse` runs after every tool call and only delivers notes ("Notes to live agents",
 below). The two `Stop` hooks deliver asks to catch up ("Catch-up in place", below); the
-consent screen says of the second: `The second Stop hook waits in the background after each
+Show text says of the second: `The second Stop hook waits in the background after each
 turn, for at most 8 hours, to wake the session when its Work is asked to catch up with a
 landing.` `SubagentStart` and `SubagentStop` make each subagent in its own worktree Work of
-its own ("Subagents", below), and the consent screen adds: `With SubagentStart and
+its own ("Subagents", below), and the Show text adds: `With SubagentStart and
 SubagentStop, each subagent in its own worktree is Work of its own.` A settings file holding
 exactly the hooks an earlier Dispatch installed, 0.4.6 to 0.4.16's four, 0.4.17's six,
-0.4.18's seven or 0.5.0's eight, is offered as an Update, showing the hooks it becomes, for
-the same executable (`Hook command, unchanged: …`) or another. The two `Stop`
+0.4.18's seven or 0.5.0's eight, is offered as an Update, `Claude Code: update Dispatch's
+hooks?`, whose Show text gives the hooks it becomes, for the same executable (`Hook
+command, unchanged: …`) or another. The two `Stop`
 entries are Dispatch's in either order. Hooks of Dispatch's edited by hand are left alone and reported as `changed
 by hand`; the "Agents Dispatch launches…" → Runtime integrations menu removes them (`Only
-Dispatch's own hooks are removed, hook by hook`), then installs them again. A person's own
+Dispatch's own hooks are removed from <file>, hook by hook; a backup is kept.`), then
+installs them again. A person's own
 hooks, in the same file or the same entry, are kept on install, update and removal.
+Since 0.6.0 the same menu lists Dispatch's MCP server in each agent (`connected`, `not
+connected`, `a dispatch server of your own`, or `unknown, its configuration is
+unreadable`) and offers `Remove Dispatch's MCP server from <Agent>` for each connected one,
+as the connect screen's `· Remove…` row does ([reference.md](reference.md#setup-your-agents-and-launches)).
+When Hermes has rewritten its `config.yaml` (`hermes config set` drops Dispatch's marker),
+the menu says to remove `dispatch:` under `mcp_servers:` by hand and offers no Remove.
 
 - **Only in a watched project.** Only a project watched with `dispatch start` is
   followed. The integration root is always derived from the workspace's own Git
@@ -895,11 +912,21 @@ hooks, in the same file or the same entry, are kept on install, update and remov
     and `via` (`hook`, `owner`, or `discovery` for Work found without a hook,
     whose `registration_ms` is counted from the session's process start). The
     plan with the full rules is `docs/plan-0.4.10.md` §3.
-  - later sessions in that worktree (resume, clear, compact, a fork into it, a
-    replayed event) are recorded on the same Work. A `SessionStart` that finds its
-    Work held (the owner recording a verdict, a typed `dispatch finish` running its
-    checks) waits for it within the hook's 40 s budget; if the Work finished
-    meanwhile, the session goes on from that result;
+  - later sessions in that worktree (resume, clear, a fork into it, a replayed event)
+    are recorded on the same Work. A `SessionStart` that finds its Work held (the owner
+    recording a verdict, a typed `dispatch finish` running its checks) waits for it
+    within the hook's 40 s budget; if the Work finished meanwhile, the session goes on
+    from that result. A compaction (`SessionStart` with `source: compact`) is the same
+    session going on in the same process. Since 0.6.0 it registers, joins and reopens
+    nothing, wherever it reports from:
+    - A `cd` in a session's shell moves the directory its hooks report, into another
+      Work's worktree too. Before 0.6.0, a compaction there registered the session
+      there: it closed that Work's ready result as superseded, or joined that Work in
+      progress.
+    - So since 0.6.0, a session that goes on after its Work was finished by hand (`f` in
+      watch, `dispatch finish`), or after its result landed, no longer becomes Work again
+      at its next compaction. Its later edits become Work at its next resume or `/clear`
+      in that worktree;
   - the watching owner observes the source at the start once, after the Work is
     published (see "The source at the start"); registration and the hook reply say
     nothing about it;
@@ -1042,6 +1069,25 @@ session resumed while the owner merely holds the Work's lock for a moment (a tic
 verdict) joins that Work, as `/clear` does. Attribution follows the worktree, never the
 session ID, since `/resume` can carry a conversation into another worktree.
 
+What decides a session's Work:
+- a start in a worktree: `SessionStart` with `startup`, `resume`, `clear` or `fork`;
+- a subagent's `SubagentStart` in its own worktree;
+- discovery: a worktree a runtime made after watching began, found by its session's lock,
+  or locked again by a session that resumed there.
+
+Since 0.6.0 a compaction is not one of them. Tool calls, turn ends and notifications have
+never registered, joined or reopened Work. The one tool call that acts on the Work in its
+directory is `ExitWorktree` with `action: remove`: Dispatch keeps that Work's Δ before
+Claude Code deletes the worktree (see "Known limits").
+
+A session that Work does not record, such as one discovery found by its lock
+(`lock:<name>@<pid>`), or one whose start's registration ran out of time, is recorded
+there only at its next start. Meanwhile, in the interactive Claude Code CLI, a worktree
+that carries Claude Code's own lock naming the session's process lets it take what waits
+for that Work: notes, messages and asks to catch up. The owner writes asks, and `send`
+writes messages, only while the Work has an open session ("Delivery by session", in "Notes
+to live agents", below).
+
 When the earlier Work's S0 can no longer be read (Git prunes unreferenced objects in time),
 the session starts Work of its own from the worktree as it is, the earlier Work stays for
 its own review, and the new Work records `work.not_reopened {reopens, reason}`.
@@ -1167,17 +1213,111 @@ may also ask the agent to catch up ("Catch-up in place", below).
   tool's result, or before the first prompt. Hermes's `pre_llm_call` hook
   prints `{"context": …}`, which Hermes adds to that turn's message. The hook walks up from
   its directory (Claude Code's `cwd`, Hermes's `TERMINAL_CWD`) to the first directory with a
-  `.git`, takes that workspace's inbox by renaming it, and prints it. A rename happens once,
-  so each note reaches the agent once. The hook runs no Git command, opens no database and
-  takes no lock. With no inbox, it prints nothing.
+  `.git`, takes that workspace's inbox by renaming it into `inbox/delivered/` under a
+  dot-name, reads it, renames it to `<ULID>.<via>.json` for the owner, and prints it. The
+  first rename happens once, so each note reaches the agent once, and the owner records a
+  note only from a file the hook has read. The hook runs no Git command, opens no database
+  and takes no lock. With no inbox, it prints nothing.
+- **Delivery by session (0.6.0).** Notes, an orchestrating session's messages and asks to
+  catch up go only to a session of the Work they are for.
+  - **Who takes them.** A Claude Code hook takes them when that Work's record
+    (`runs/<id>/metadata.json`) lists the hook's session as open (a subagent's session is
+    its own, `<parent>_agent-<id>`). Or, in the interactive Claude Code CLI, when the
+    workspace's own Claude Code lock names it: a `claude session` lock naming the Claude
+    Code process the hook runs under, or a subagent's agent lock by that subagent's id.
+    The CLI is identified by that process, the hook's direct parent. An agent lock never
+    vouches for its parent's process. Other hosts, such as `claude --bg`, the desktop app
+    or an SDK host, are not verified yet, and nothing is claimed for them.
+  - **When no hook recorded the session.** So in the interactive CLI, a session the Work
+    doesn't record still takes them in its own worktree, when that worktree carries Claude
+    Code's own lock. That covers `claude --resume` launched from the main checkout, which
+    reports the checkout at its start, a typed `dispatch attach --workspace` of a running
+    session's worktree (though typed-attach Work with no session has nothing written to
+    take; see "Who gets notes"), and a start whose registration ran out of time, each only
+    in a worktree that carries Claude Code's lock.
+  - **Asks need an open session.** The owner writes an ask to catch up only for live Work,
+    with at least one open session, and `send` accepts a message only then. Work whose
+    sessions all ended, such as Work a session resumed from the main checkout goes on in,
+    still gets notes, and that session takes them by the lock, with any message or ask
+    written before its sessions ended; it gets no new ask, and `send` refuses it.
+    Typed-attach Work with no session gets no notes or asks, and `send` refuses it ("Who
+    gets notes", above). Work that discovery reopened with an open `claude session` lock
+    does get asks.
+  - **A shell in another Work's worktree.** A session whose shell is there takes none of
+    that Work's: not at a tool call, a compaction or the end of its turn, and not by its
+    waiter.
+  - **At a start.** The session is recorded on its Work first, then takes that Work's
+    notes. A session that starts or joins Work hears them in its start's reply, as before,
+    unless the start's registration fails outside a worktree whose own Claude Code lock
+    names its process. A reopen starts new Work, and the old Work's
+    notes don't carry over: they expire once that Work finishes.
+  - **Waits and ends.** A session's waits on the person (`Notification`, `Stop`) are
+    recorded on the Work it is open on, wherever it reports from. If no Work records it,
+    in the interactive CLI they are recorded on the Work in a workspace whose own Claude
+    Code lock names it, and never on another Work in that directory. Its end
+    (`SessionEnd`) is recorded on the Work it is open on.
+  - **Hermes.** Its hook names no session, so Hermes still hears what waits for its
+    worktree (`TERMINAL_CWD`).
 - **Recorded:** `note.written {note, text}` when the owner puts a note in the inbox;
-  `note.delivered {note, via}` when the owner sees the hook took it, timed when the hook took
-  it; `note.expired {note, lifecycle}` when the Work stopped being in progress before a hook
-  took it. `note.touched {note, key}` records the first change the Work's Δ made, after a
-  note, at a target the note named ("Measuring notes" in
+  `note.delivered {note, via}` when the owner sees the hook took and read it, timed when
+  the hook took it; `note.expired {note, lifecycle}` when the Work stopped being in
+  progress before a hook took it. `note.touched {note, key}` records the first change the
+  Work's Δ made, after a note, at a target the note named ("Measuring notes" in
   [coherence-validation.md](coherence-validation.md)).
 
 Notes need nothing else from the agent. Since 0.5.0 one thing does ask: catch-up, below.
+
+### Messages from an orchestrating session
+
+Since 0.6.0 an orchestrating agent connected through `dispatch mcp` can send a live agent
+a message, with `send` ([orchestrating.md](orchestrating.md)). Dispatch relays it and
+never writes one. Dispatch's own notes and asks stay its own fixed text.
+
+- **What arrives:** one label line, then the message exactly as sent:
+
+  ```text
+  Message from the orchestrating session (<client>):
+  <the message>
+  ```
+
+  `<client>` is the name the orchestrator's runtime gave when it connected (Claude Code
+  gives `claude-code`, Codex `codex-mcp-client`, Cursor `Cursor`), or `unknown`. Nothing
+  is trimmed, wrapped or cut. A delivery holds at most 8,000 characters, counted as Claude
+  Code counts them, in UTF-16 code units, so a message longer than 8,000 less its label
+  line and a newline (7,946 for `claude-code`) is refused, as is a blank one.
+- **Where it is delivered:** Work in progress whose Claude Code session or subagent, or
+  Hermes session, is still open, and whose workspace is still there. A Claude Code hook
+  takes it as it takes notes: for a session the Work records, or, in the interactive CLI,
+  one its worktree's own Claude Code lock names ("Delivery by session", above). For Work
+  whose open session is only discovery's (`lock:…`), `send` answers `next_tool_call`; an
+  idle session's waiter can still wake it with the message sooner.
+- **Where it is refused,** in one sentence that says why: Codex, Cursor and native runs
+  (`No hook carries messages to <runtime>.`); Claude Code Work that no hook has reported a
+  session for, such as Work attached with `dispatch attach --agent claude`; Work that is
+  finished or closed, whose session ended, or whose workspace was removed; and a subagent
+  that stopped, which is not woken. Each is judged when `send` is called, and a refusal
+  then comes at once. Each is judged again under the Work's lock once `send` has it, after
+  waiting up to 5 seconds while the Work is busy, as typed commands do, so a Work that
+  finishes or closes, whose session ends, or a subagent that stops in between is refused
+  too. A Work that stays busy longer is refused with `Work <id> is busy; call again
+  shortly.`, and nothing is sent.
+- **Delivery,** through the same inbox and hooks as notes, once, and only to a session of
+  the Work it is for ("Delivery by session", above). A delivery gives the notes waiting
+  there first, then the messages, each in the order written, so each message runs from
+  its label to the next label or the end. `send` answers when it arrives:
+  - `next_tool_call`: Claude Code gives it with the result of the session's next tool call
+    (`PostToolUse`), or at its next start (`SessionStart`); a subagent at its next tool
+    call or start (`SubagentStart`). An idle session with no waiter, such as one wrapped by
+    `dispatch attach -- claude`, gets it at its next tool call or start. A turn with no
+    tool call gets nothing.
+  - `waiter`: the Claude Code session is idle and its waiter waits, so the waiter wakes it
+    with the message within about a second ("Catch-up in place", below).
+  - `next_turn`: Hermes gives it before the session's next turn (`pre_llm_call`).
+- **Recorded:** `message.written {message, text, client}`, with the text as sent and
+  without the label; `message.delivered {message, via}`, timed when the hook took it; and
+  `message.expired {message, lifecycle}` when the Work stopped being in progress first. A
+  message is never a note: no `note.*` event records one, and the note queries count none.
+  Nothing claims that an agent acted on a message.
 
 ### Catch-up in place
 
@@ -1234,7 +1374,13 @@ written by a model, and only through the runtime's hooks.
     keeps a record for, or for a payload with no session or `cwd`.
   - Otherwise it makes itself its session's newest waiter (`<state>/waiters/<session>`),
     waits one second, so that an ask already waiting at this `Stop` is the `Stop` hook's to
-    deliver, then looks for an ask once a second.
+    deliver, then looks once a second for an ask, or, since 0.6.0, for a message from an
+    orchestrating session in the workspace's inbox ("Messages from an orchestrating
+    session", above). It takes either only for Work its session is open on, or, in the
+    interactive CLI, in a worktree whose own Claude Code lock names its process ("Delivery
+    by session", above). Only an ask or a message wakes the session, never notes waiting
+    alone. A message goes with the notes waiting before it; when it does not fit after
+    them, the waiter delivers the notes, and the message goes in the next delivery.
   - When one waits, it takes it, writes it to stderr and exits 2. Claude Code then wakes
     an idle session with it, shown as `Stop hook feedback`, or gives it at the next tool
     call of a busy one (observed with Claude Code 2.1.296).
@@ -1254,9 +1400,11 @@ written by a model, and only through the runtime's hooks.
   …}`. Hermes cannot be woken while idle, so an ask waits for its next turn.
 - **The hook side** opens no database, takes no lock, runs no Git and makes no network
   call. It finds the workspace from its directory (Claude Code's `cwd`, Hermes's
-  `TERMINAL_CWD`) and takes the ask by renaming it into
-  `catchup/delivered/<ULID>.<via>.json`. A rename happens once, so an ask reaches the agent
-  once however many hooks race.
+  `TERMINAL_CWD`) and takes the ask by renaming it to
+  `catchup/delivered/.<ULID>.<via>.json`, reads it, then renames it to
+  `<ULID>.<via>.json`, which the owner records as delivered. The first rename happens
+  once, so an ask reaches the agent once however many hooks race, and the owner never
+  records one before the hook has read it.
 - **What follows.** The agent's merge moves S0, as any merge of a recorded source does
   ("When S0 moves", above), and the owner checks the Work again: since 0.5.0 it does so when
   the Work's Δ, its S0 or the source changes. Dispatch never merges, refreshes or relaunches
@@ -1527,11 +1675,14 @@ its source:
         timeout: 5
   ```
 
-  - The consent screen shows that block and the path, with focus on Cancel. The file is
-    only read (to find a top-level `hooks:` key and to check the block reads back as
-    written), never rewritten: the block is appended after a backup beside the file
+  - The screen asks `Hermes: keep its sessions' changes and deliver Dispatch's notes?`,
+    and says the hooks go at the end of the file with a backup and that Hermes asks you to
+    allow them at its next start. *Show exactly what changes* prints that block and the
+    path, and focus is on Skip. The file is only read (to find a top-level `hooks:` key
+    and to check the block reads back as written), never rewritten: the block is appended after a backup beside the file
     (`config.yaml.dispatch-backup-<time>`), and every other byte is kept. A config that
-    already has `hooks:` is left alone, and setup shows the lines to add under it.
+    already has `hooks:` is left alone: setup says so, and its *Show exactly what to
+    change* row prints the lines to add under it.
   - Dispatch's hooks are recognized by value: every hook entry whose command ends in
     ` hook hermes`, under any event. They are Dispatch's, unedited, when they equal
     exactly the entries above for one command, or 0.4.18's two (`on_session_finalize` and
@@ -1545,9 +1696,11 @@ its source:
     Dispatch wrote it: they replace or take out exactly that block and give the file its
     other bytes back. `hermes config set` rewrites the file with PyYAML, which drops the
     marker and re-quotes the lines. In a file Hermes rewrote, Dispatch still recognizes
-    its hooks, but writes nothing: setup shows the exact lines to set, or the entries to
-    remove, by hand. Dispatch does not re-serialize the file, because its YAML library
-    (YAML 1.2) and Hermes's (PyYAML, YAML 1.1) can read the same text differently.
+    its hooks, but writes nothing: setup says `Hermes: <file> was edited since Dispatch
+    added its hooks.`, and *Show exactly what to change* prints the exact lines to set, or
+    the entries to remove, by hand. Dispatch does not re-serialize the file, because its
+    YAML library (YAML 1.2) and Hermes's (PyYAML, YAML 1.1) can read the same text
+    differently.
   - Setup's status line is `Hermes hook: installed`, `not installed`, or `unknown, its
     config.yaml is unreadable`; hooks added by hand count as installed.
   - Hermes asks the person once for each hook, at its next start in a terminal, and the
@@ -1756,11 +1909,14 @@ In addition to the existing coherence, application and review events (see
 | `work.not_reopened` | it could not, because that S0 can no longer be read (0.4.17) | `{"reopens": <old id>, "reason"}` |
 | `attach.s0_moved` | the owner moved S0 to a recorded source or the root's HEAD the workspace's HEAD descends from, or back (0.4.18; see "When S0 moves") | `{"from", "to", "workspace_head", "proof": "ancestor of workspace HEAD" \| "workspace HEAD no longer descends from S0", "recorded_at", "landed_run": <id> \| null, "delta_before_sha256", "delta_after_sha256"}` |
 | `note.written` | the owner put a note in the Work's inbox (0.4.18; see "Notes to live agents") | `{"note": <16 hex>, "text"}` |
-| `note.delivered` | the owner saw a hook take it; timed when the hook took it | `{"note", "via": "PostToolUse" \| "SessionStart" \| "SubagentStart" \| "pre_llm_call"}`; `SubagentStart` since 0.5.1 |
+| `note.delivered` | the owner saw a hook take and read it; timed when the hook took it | `{"note", "via": "PostToolUse" \| "SessionStart" \| "SubagentStart" \| "pre_llm_call" \| "wake"}`; `SubagentStart` since 0.5.1; `wake` since 0.6.0, when the waiter delivers the notes waiting before a message |
 | `note.expired` | the Work stopped being in progress before a hook took it | `{"note", "lifecycle"}` |
 | `note.touched` | the first change the Work's Δ made, after the note, at a target the note named | `{"note", "key": [kind, other run, path, name, change]}` |
+| `message.written` | an orchestrating session's message was put in the Work's inbox (0.6.0; see "Messages from an orchestrating session") | `{"message": <ULID>, "text", "client"}` |
+| `message.delivered` | the owner saw a hook take and read it; timed when the hook took it | `{"message", "via"}`, `via` as for `note.delivered` |
+| `message.expired` | the Work stopped being in progress before a hook took it | `{"message", "lifecycle"}` |
 | `catchup.written` | the owner wrote or added to an ask to catch up (0.5.0; see "Catch-up in place") | `{"landings": [<run id>], "targets", "text"}`; `landings` new in this write, `text` the whole ask |
-| `catchup.delivered` | the owner saw a hook take the ask; timed when the hook took it | `{"via": "stop" \| "wake" \| "verify" \| "turn" \| "subagent_stop", "landings"}`; `subagent_stop` since 0.5.1 |
+| `catchup.delivered` | the owner saw a hook take and read the ask; timed when the hook took it | `{"via": "stop" \| "wake" \| "verify" \| "turn" \| "subagent_stop", "landings"}`; `subagent_stop` since 0.5.1 |
 | `catchup.expired` | before a hook took it, the Work's S0 moved to a source recorded at or after its landings, or the Work was no longer in progress | `{"why": "s0_moved" \| "left_working", "landings"}` |
 | `subagent.stopped` | a subagent's `SubagentStop` kept its Work's exact Δ (0.5.1; see "Subagents") | `{"agent_id", "sessions": [<session id>], "files_changed"}` |
 | `workspace.removed` | the workspace is gone: kept exactly by a hook (Claude Code's or Hermes's), or seen missing by the owner | `{"exact": true, "files_changed"}` or `{"exact": false, "no_changes", "last_seen_at"}`; `last_seen_at` since 0.4.15 |
@@ -1821,13 +1977,16 @@ that still does, and only for native allocation runs.
   apply is not crash-atomic (a crash between `git apply` and the database update can
   leave a patched source with an unapplied-looking run — pre-existing, not specific to
   attach).
-- **Concurrent projection writers.** An owner loop, `serve`, and every unlocked
-  `load_run` reader that repairs a stale projection can all rewrite the same
-  `metadata.json`. `state::write_atomically` stages each write through a **uniquely
-  named** temporary file before an atomic rename, so two writers can never consume
-  each other's temporary file mid-write; whichever rename lands last leaves a
-  complete, current projection. (Found by the S6 simultaneous-integration scenario,
-  which failed 30-50% of runs with a shared temporary name before this fix.)
+- **Concurrent projection writers.** An owner loop, `serve`, and every `load_run` reader
+  that repairs a stale projection can all rewrite the same `metadata.json` and
+  `events.jsonl`. `state::write_atomically` stages each write through a **uniquely named**
+  temporary file before an atomic rename, so two writers can never consume each other's
+  temporary file mid-write. (Found by the S6 simultaneous-integration scenario, which
+  failed 30-50% of runs with a shared temporary name before this fix.) A complete file is
+  not always a current one: a reader may repair from what it loaded before a writer
+  committed again. So every write and append happens under the run's projection lock
+  (`runs/<id>/.projection.lock`), and no write puts an older `metadata.json` revision, or
+  an `events.jsonl` without a later event, over a newer one.
 
 ## Coexistence with standalone runs
 
@@ -1922,10 +2081,11 @@ directory, exactly as it already refuses any newer schema.
     parent turn). Nothing is lost: its Δ was kept at each stop.
   - **The parent's own hooks in a subagent's worktree.** A parent whose shell enters a
     subagent's worktree (the probe's did, after that subagent finished) sends its hooks from
-    there with no `agent_id`: its `PostToolUse` and `Stop` take that Work's notes and asks,
-    and its `Stop` marks that Work as waiting on you. The isolation guard covers only
-    payloads with an `agent_id`; any session in another Work's worktree has done the same
-    since 0.4.18.
+    there with no `agent_id`. Before 0.6.0 its `PostToolUse` and `Stop` took that Work's
+    notes and asks, and its `Stop` marked that Work as waiting on you, as any session in
+    another Work's worktree did since 0.4.18. Since 0.6.0 they take none of that Work's,
+    and its waits are recorded on its own Work ("Delivery by session", in "Notes to live
+    agents").
   - **No waking.** An ask reaches a subagent only at the end of a response while it runs.
     No waiter starts for a subagent, and one that has stopped is not woken.
   - **A resume within a moment of the stop.** If the parent resumes a subagent with
@@ -1934,6 +2094,29 @@ directory, exactly as it already refuses any newer schema.
     lock. Its session then ends when the lock goes while the run goes on, and a finish by
     consent could read the worktree mid-edit. Not observed.
   - Work discovery registers has no `agent_type`, and no parent session.
+- **`/clear`, or a `/resume` typed in a running session, after a `cd` into another Work's
+  worktree,** starts a new session there in Claude Code's words, and Dispatch follows the
+  directory. It registers that session there. When that Work's result awaits review, it
+  closes the result as superseded by the new Work.
+- **`ExitWorktree` with `action: remove` after a `cd`** names no worktree, so Dispatch takes
+  the shell's directory for the worktree being removed.
+  - If that is another Work's worktree, Dispatch freezes that Work's Δ as removed.
+  - With the project's check consent, it then runs the checks. Without it, a changed Work
+    waits for `dispatch finish` or `dispatch close`, and one with no changes closes.
+  - Meanwhile Claude Code removes the worktree `EnterWorktree` made. That worktree's Work
+    keeps only the Δ the owner last saw.
+- **A Claude Code session in a worktree with no Claude Code lock**, which Claude Code didn't
+  make (a plain `git worktree add`, say), gets none of its Work's notes, messages or asks,
+  and its waits aren't recorded there, while no hook has recorded it on that Work.
+  Examples: a typed `dispatch attach --workspace` of a running session's directory, or a
+  start there whose registration ran out of time. Its next start in that worktree records
+  it. A `claude session` lock counts only for the interactive Claude Code CLI, which runs
+  its hooks as their direct parent: if Claude Code isn't the hook's direct parent, the
+  session is treated as if its worktree had no lock. A subagent's agent lock counts by its
+  id, whatever process holds it.
+- **A subagent resumed with `SendMessage` writes no lock.** So a Work whose only session is
+  discovery's `lock:agent-<id>` gets nothing until that subagent starts again. That is
+  possible only when an earlier Dispatch's hooks missed its `SubagentStart`.
 - Hermes's exact capture covers only the CLI's shutdown. Its TUI (`--tui`) and `/new`
   fall back to the last-seen Δ, which misses changes made after the last pass. Without
   the hook, a tick that falls between Hermes's `git worktree unlock` and its removal

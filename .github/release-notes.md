@@ -1,285 +1,343 @@
-## Dispatch 0.5.1: Subagents are Work
+## Dispatch 0.6.0: Your orchestrator, connected
 
-In 0.5.0 a Claude Code subagent started with `isolation: worktree` was invisible to
-Dispatch. Its worktree was listed as found, not tracked, so it had no S0, heard no note,
-was never asked to catch up and never joined a batch. On a stand-in project where one
-parent session started four such subagents, 0.5.0's `dispatch status` read:
+Many people now tell one coding agent to split a task and hand the parts to others. In
+0.5.1 Dispatch kept each worker's Work coherent, but the orchestrating happened around
+it: you launched the workers, read their screens, typed their follow-ups and asked what
+was ready.
 
-```text
-No Work in ~/project yet.
+In 0.6.0 your orchestrating agent does that through Dispatch's MCP server, `dispatch
+mcp`, from Claude Code, Codex, Cursor or Hermes [[C2: keep Hermes here only if its MCP
+cells pass on the release build; otherwise say it is registered but not yet tried as an
+orchestrator]]:
 
-Project: watched in the background since 09:11 (pid 11634)
+- it sees every Work in the project, with its verdict, what waits on you and what is ready
+  for review (`work`, `status`);
+- it waits for the moment a Work finishes, needs you or changes verdict, instead of
+  polling (`wait`);
+- it launches the agents you allowed, each on a task it gives, as native runs in their own
+  snapshots of the project (`start`);
+- it tells a live Claude Code or Hermes worker something, relayed verbatim through the
+  hooks that already carry Dispatch's notes (`send`);
+- it gets what can land, in order and why, with the exact `dispatch accept` command for
+  you to type (`propose_landing`).
 
-Found, not tracked
-  dispatch attach --workspace ~/project/.claude/worktrees/agent-a85d8d5dd371b34d4
-  dispatch attach --workspace ~/project/.claude/worktrees/agent-a2e9ec256a5f3d587
-  dispatch attach --workspace ~/project/.claude/worktrees/agent-a2f2fb9991cd71185
-  dispatch attach --workspace ~/project/.claude/worktrees/agent-a3af667cafd45715f
-```
+No tool lands anything: landing stays yours. In `dispatch setup` you can connect the
+server to your agents and allow, per project, which agents an orchestrator may launch,
+from two rows of its last screen that someone who orchestrates nothing can pass by.
+Setup's own screens are shorter too, each a question with its full text one row away. The
+new guide is `docs/orchestrating.md`.
 
-In 0.5.1 each of them is Work from its first moment, with no new step: S0 at spawn, notes,
-one ask to catch up at the end of a response, its exact Δ kept at each stop, a finish by
-consent when its session ends, and a place in `dispatch accept`'s batch. Menus also set
-their question, facts and choices apart: a bold question, a blank line before the
-choices, and the focused choice the only colored one.
+### `dispatch mcp`
 
-### Subagents are Work
+- **A local server for one project.** JSON-RPC 2.0 on stdin and stdout, one message per
+  line. Your agent's runtime starts it in the project it works in, and it serves that
+  project: from a subdirectory or a linked worktree, the main worktree. Stdout carries the
+  protocol only. It is not a daemon, a socket or a network listener, and it uploads
+  nothing. `dispatch mcp --help` says what its tools do: "Its tools read the project's
+  Work, wait on it, launch what your launch consent allows and relay messages; only you
+  land Work, with dispatch accept".
+- **`work`** gives one row per Work in progress, result waiting for review, and Work that
+  finished in the last hour: the rows `watch --json` prints, with what each was asked to
+  do, where it works, whether it is a Claude Code subagent, its verdict and reason, whether
+  it waits on you, whether it was asked to catch up, whom it touches, how many files it
+  changes and whether it is ready for review. While nothing watches the project it says
+  so: verdicts, needs-you and interactions are kept only while `dispatch start` watches.
+- **`status`** gives one Work in full, as `dispatch status <id> --json` prints it. For a
+  native run that includes `final_message`, the agent's final message as its adapter parsed
+  it, at most 4,000 characters and ending in `…` when cut, so an orchestrator can read what
+  a launched agent said.
+- **`wait`** answers as soon as a Work changes from the row the server last gave: it needs
+  you, its verdict changed, or it finished. It waits on the Work it is given, or on every
+  Work, Work that appears meanwhile included. Without ids it also wakes when Work this
+  server gave before, by `work` or `wait`, lands, is rejected, closed or superseded, even
+  after that Work has left `work`'s listing. Otherwise it answers `timeout` after
+  `timeout_s`, 50 s by default, below the shortest limit measured on 2026-11-18: Cursor
+  Agent 2026.11.13 returned a 50 s call and timed out a 130 s one (about 60 s), Codex
+  0.170.0 timed out at 300 s, and Claude Code 2.1.296 let 200 s and 650 s calls finish (at
+  least 650 s). Hermes was not measured. A client may ask for up to 900. While nothing
+  changes it only checks files, at most every 500 ms, and reads no database.
+- **`propose_landing`** gives what `dispatch accept` without an ID would land now: the
+  members in order with why, the digest, and `dispatch accept --expect <digest>`; and each
+  result left out, with its verdict and reasons, which say why it cannot simply land: its
+  own checks failed, were inconclusive or did not run, it cannot be applied, or its
+  worktree is gone and Dispatch kept only the changes it last saw, or none. A result left
+  out after being judged with the members has no command. One not judged with them carries
+  its own `dispatch accept <id>` only when that would land it as it is. When the only
+  result waiting for review can land, it is the member, with its reasons. It records
+  nothing and waits for no lock: while checks or a landing hold the source, it says `The
+  source is busy with checks or a landing; call again shortly.`
+- **No tool can land.** No tool lands, accepts, rejects, closes, refreshes or retries
+  anything. `tests/mcp.rs` calls every tool with valid, missing, wrong and unknown
+  arguments over Work in every state, and checks that nothing a landing, a review or a
+  close would change has changed, and that stdout held only protocol lines.
 
-- **Which ones.** A subagent that Claude Code starts with the Agent tool and `isolation:
-  worktree`, in a project watched with `dispatch start`, with the updated hooks. Claude
-  Code 2.1.296 makes its worktree at `.claude/worktrees/agent-<id>`, on the branch
-  `worktree-agent-<id>`, from the checkout's HEAD.
-- **S0 at spawn.** The new `SubagentStart` hook registers it before its first tool call,
-  as `SessionStart` registers a session, and replies, as for a session, `Dispatch is
-  tracking this worktree as Work 01M7WVQ96A2D0VMPX3NT0GA6R3; see it with dispatch watch.`
-  Its Work is named `claude subagent general-purpose in agent-a85d8d5d`, its type and the
-  first 8 characters of its ID.
-- **Its own session.** Every hook inside a subagent carries its parent's session ID, so the
-  Work's session is `<parent session>_agent-<id>`, and its record has a `subagent` field
-  (parent session, agent ID and type).
-- **Notes** reach it at `SubagentStart` and after each tool call. On the stand-in project,
-  the subagent that calls `scale` heard, after its next tool call:
+### Launches, under your consent
+
+- **Allow it once per project,** from *Let an orchestrator start agents here…* on `dispatch
+  setup`'s last screen:
 
   ```text
-  Dispatch: other Work touches this Work (01M7WVQAN), your changes in this workspace.
-  01M7WVQ96 (Claude Code): it changes the signature of scale (src/lib.rs), which this Work uses
+  Let an orchestrator start agents here?
+  With your permissions, not in a sandbox, the same as --allow-unsafe-local.
+  Nothing lands until you run dispatch accept.
   ```
 
-- **Catch-up at the end of a response.** The new `SubagentStop` hook comes at the end of
-  each of the subagent's responses. When an ask waits, it keeps the subagent going with it,
-  once, as `Stop` does for a session. The same subagent, still running when the change to
-  `scale` landed, got this at its next stop:
+  Tick the agents found on PATH an orchestrator may start, each shown with the model the
+  project sets for it; set how many of the project's native runs may run at once (3 unless
+  you change it); then *Allow*. Nothing is ticked at first, and focus starts on *Back*. On
+  a short pane the warning stays whole and the rows scroll. *Show exactly what runs* prints
+  the whole acknowledgement: each agent runs on this machine with your permissions, not in
+  a sandbox, in its own snapshot of the project, and the project's checks run there too;
+  allowing it is the same acknowledgement as `--allow-unsafe-local`, given once for these
+  agents; and each agent's executable and the checks. Only setup at a terminal gives the
+  consent, and it is kept in Dispatch's state, never in the repository.
+- **`start {agent, task}`** launches that agent as `dispatch run --agent <agent>` does,
+  detached, with the task verbatim, and answers with the run's id once the run is created,
+  or within 5 s while it is still being prepared.
+- **What it refuses,** each in one sentence that says what to do:
+  - any launch before you gave a consent: ``Nothing may be launched here until the person
+    allows it, with `dispatch setup` in a terminal.``;
+  - an agent the consent does not name, which the refusal lists;
+  - an agent whose command, or the project's checks, changed since you allowed it: ``This
+    project's command or checks for Claude Code changed since the person allowed
+    launches; ask them to allow it again with `dispatch setup`.``;
+  - a launch above the cap: `2 of this project's native runs are running, and its launch
+    consent allows 2 at once; wait for one to finish, then start again.` The cap counts
+    what is running, your own native runs included. A run waiting on you, for an answer or
+    for your review, holds no place;
+  - a project whose `dispatch.yml` forwards environment variables: only you launch those,
+    at a terminal, with `--allow-forwarded-env`.
+- **Recorded.** Each launch is `launch.requested {by: "mcp", client, agent}` on its run,
+  right after `run.created`, with the name the MCP client gave itself. The task and the
+  run's own output are kept in `<state>/started/`, readable by you alone.
+- **Never again by itself.** A launch that exits before its run is created is reported
+  once, by `start`, `work` or `wait`, with the end of its log, and never launched again.
+- **A limit.** `start` checks the consent, and the run it starts trusts that check. The run
+  reads `dispatch.yml` again milliseconds later, and looks up the agent's executable on PATH
+  again only when the agent starts, after the snapshot and any baseline checks. A change to
+  either in between is not caught.
+
+### Messages to live workers
+
+- **What arrives.** `send {id, text}` relays your orchestrator's words to the live session
+  of a Work, exactly as written, under one label line:
 
   ```text
-  Dispatch: Work 01M7WVQ96 (Claude Code) landed a change this Work relies on.
-  - scale (src/lib.rs), which this Work uses: 01M7WVQ96 changed its signature, pub fn scale(n: i32) -> i32 → pub fn scale(n: i32, by: i32) -> i32
-  These changes are in refs/dispatch/source (commit bf7573a3).
-  To catch up: commit your work, run git merge bf7573a363b69f53c6d4338ba2066440ce207dd2, update what uses them, and run the project's checks. Dispatch asks once per landing.
+  Message from the orchestrating session (claude-code):
+  <the message>
   ```
 
-  The stand-in then merged as the ask says, its S0 followed the merge, and it finished
-  CONTINUE on the new S0. A subagent is asked only while it runs: nothing wakes one that
-  has stopped.
-- **Its exact Δ at each stop.** Every `SubagentStop` that gives no ask keeps the Work's
-  exact Δ, because Claude Code removes an unchanged subagent worktree right after the stop
-  and runs no `WorktreeRemove`. When Claude Code removes it, the Work closes with no
-  changes.
-- **How its session ends.** Claude Code locks a subagent's worktree with a lock that names
-  the parent's process, and removes the lock shortly after the subagent's first stop,
-  unless it resumes the subagent by itself, after a background shell for example. The
-  session ends when that lock goes, or when the parent's process is gone. A run resumed
-  with `SendMessage` has no lock, and its session ends at its stop. Dispatch never records
-  the parent's process as the subagent's agent.
-- **Finish and land.** With the project's check consent, the owner finishes the Work once
-  its session has ended, from the worktree, or, once the worktree is gone, from the Δ kept
-  at the last stop if S0 has not moved since. The result joins `dispatch accept`'s batch,
-  a change before what uses it. On the stand-in project:
+  The name is the one the orchestrator's runtime gave when it connected (Codex gives
+  `codex-mcp-client`, Cursor `Cursor`). Nothing is trimmed, wrapped or cut: a message
+  that does not fit in one delivery of 8,000 characters, as Claude Code counts them, with
+  its label, is refused.
+- **Where.** A Claude Code session or subagent, or a Hermes session, whose Work is in
+  progress and whose session is open. It comes through the inbox and hooks that carry
+  Dispatch's notes, after any notes waiting there, once, and only to a session of that
+  Work: one the Work records or, in the interactive Claude Code CLI, one its worktree's
+  own Claude Code lock names. It comes with the result of the session's next tool call,
+  from its waiter within about a second when an idle Claude Code session has one, or
+  before Hermes's next turn. `send` answers which: `next_tool_call`, `waiter` or
+  `next_turn`. For Work whose one open session is discovery's, found by its lock, `send`
+  answers `next_tool_call`; an idle session's waiter can still bring it sooner.
+- **Refused** for Codex, Cursor and native runs (`No hook carries messages to Codex.`), for
+  Work that is finished or closed, whose session ended or whose workspace was removed, and
+  for a subagent that stopped, which is not woken; and, after waiting up to 5 s as typed
+  commands do, for Work that stays busy (`Work <id> is busy; call again shortly.`), with
+  nothing sent. Each refusal is judged again once `send` has the Work's lock.
+- **Recorded as messages, never as notes:** `message.written {message, text, client}`,
+  `message.delivered {message, via}` and `message.expired {message, lifecycle}`. The note
+  queries count none of them, and nothing is claimed about whether an agent acts on a
+  message. Dispatch's own notes and asks stay its own fixed text.
+
+### Connect your agents
+
+- **From *Connect your agents to Dispatch…*** on `dispatch setup`'s last screen, for each
+  of Claude Code, Codex, Cursor and Hermes found on PATH, for your user, in every project:
 
   ```text
-  2 results can land together, in this order:
-    1. 01M7WVQ9NGSA35Y6CFNET8AZDY  Δ 4e9e94dea885  claude subagent general-purpose in agent-a2e9ec25
-         by finish time
-    2. 01M7WVQ96A2D0VMPX3NT0GA6R3  Δ feb2e6743a98  claude subagent general-purpose in agent-a85d8d5d
-         before 01M7WVQA: this Work changes the signature of scale (src/lib.rs), which it uses
-  Left out:
-    01M7WVQA3MW5J5ZJNBS9AZ8TZQ  claude subagent general-purpose in agent-a2f2fb99
-         REFRESH: fact_broken: pub fn scale(n: i32) -> i32 => pub fn scale(n: i32, by: i32) -> i32
-  Batch 70b484fe4111. The project's checks run once on all of them together; if they fail, only the results before the first one that fails land.
-  error: nothing was decided: to land 2 results together, run dispatch accept --expect 70b484fe4111
+  Connect your agents to Dispatch?
+  A connected agent can see this project's Work and wait on it; its tools land nothing.
+  This is for your user, in every project; each file changed keeps a backup.
   ```
 
-- **What the parent's own end does.** The parent's `Stop` and `SessionEnd` name the
-  parent's session, so they never mark or end a subagent's Work. The parent exiting ends
-  the sessions of its subagents' runs that started under their locks, and with consent
-  those Works are then finished. It does not end a run resumed with `SendMessage` that has
-  not stopped yet: that Work waits for you to finish or close it.
-- **Run again.** When the parent sends a subagent another message, the subagent goes on in
-  the same Work, or, once that Work is a result waiting for review, as new Work from the
-  same S0, and the result closes as superseded.
-- **Going on yourself.** A subagent's REFRESH next step and its "session ended" line say
-  `start Claude Code in <worktree>`, where other Work says `resume its session in
-  <worktree>`: nobody can resume a subagent's session by hand.
-- **Where it began.** When the source differed from a subagent's S0 at its start, the
-  "source at start" lines of `status` and `watch` no longer give it the advice about
-  `worktree.baseRef` and `dispatch attach -- <agent>`, which does not apply to a subagent.
-  After the line that names the differing paths, they say: `Claude Code: a subagent's
-  worktree starts from the checkout's HEAD; uncommitted changes are not copied.`
-- **Found without the new hooks.** Discovery also reads a subagent's lock now. A subagent
-  worktree that appears while the project is watched becomes Work even with 0.5.0's hooks,
-  from its merge base, with no type (`claude subagent in agent-<id prefix>`), notes after
-  its tool calls, and no ask and no Δ kept at its stops.
-- **Not tracked:** a subagent without isolation, and Claude Code's own agents (prompt
-  suggestions, `/btw`). They work in the parent's directory, and their changes belong to
-  whatever holds it. In 0.5.0, when that directory was a Work's worktree, they took that
-  Work's notes after their tool calls; now they take none of its notes or asks.
-- **Recorded** as `subagent.stopped {agent_id, sessions, files_changed}` at each stop that
-  keeps Δ, `catchup.delivered {via: subagent_stop}`, `note.delivered {via:
-  SubagentStart}`, and `runtime.session_ended {reason: subagent_stop}` for a run that ends
-  at its stop. `docs/attach.md` ("Subagents" and "Known limits") has the details, including
-  what happens when the parent merges a subagent's branch: the change lands once, never
-  twice.
+  Each agent's row names the file it changes and starts ticked while the agent lacks the
+  server; focus starts on *Back*, and *Show exactly what changes* prints exactly what is
+  run or written for each. What it writes:
+  - Claude Code: through its own CLI, `claude mcp add --scope user dispatch -- <dispatch>
+    mcp`.
+  - Codex: a marked `[mcp_servers.dispatch]` block at the end of `config.toml`, with
+    `default_tools_approval_mode = "approve"`, without which `codex exec` refuses every
+    call to the server's tools.
+  - Cursor: `mcpServers.dispatch` in `~/.cursor/mcp.json`.
+  - Hermes: a marked `mcp_servers:` block at the end of `config.yaml`, or, when the file
+    has an `mcp_servers:` key of its own, the lines to add under it by hand.
+- **Kept safe.** Every other byte of Codex's and Hermes's files is kept, and Cursor's other
+  settings. A file Dispatch writes is left readable by you alone, with what it held kept
+  beside it. A `dispatch` server of your own, and a file Dispatch cannot read, are left as
+  they are.
+- **Updates and removal.** An agent whose server runs an earlier Dispatch's path, or a
+  release's, shows `(update)` and starts unticked, so Connect replaces it only when you
+  tick it. A connected agent's row reads `connected in <file> · Remove…` and opens the
+  removal confirm, with focus on *Cancel*; Runtime integrations… lists and removes the
+  server too. Only Dispatch's own entry goes.
 
-### Menus
+### Setup, shorter
 
-Menus show their question in bold in the terminal's own foreground color, a blank line
-before the choices, and the focused choice in bold in the focus color, the only colored
-choice. Without color (`--no-color`, `NO_COLOR`), the bold, the blank line and the `›`
-marker remain. Line mode (`--plain`) also gains the blank line before its numbered
-choices:
+- **The steps are 0.5.1's,** then a last screen: the checks, the check consent, Claude
+  Code's hooks and Hermes's hooks, then `This project is set up. Dispatch watches it in the
+  background.`, with `Done` (it starts watching), `Connect your agents to Dispatch…`, `Let
+  an orchestrator start agents here…` and `Agents Dispatch launches…`. Each row but Done
+  comes back to it.
+- **Each screen is a short question** with two or three lines:
 
-```text
-Project checks
-  true
-Work here asks you before running them.
+  ```text
+  Claude Code: track its sessions as Work?
+  Adds Dispatch's hooks to ~/.claude/settings.json.
+  Your other settings stay; a backup is kept.
+  ```
 
-1) Change checks…
-2) Let Work run these checks by themselves…
-3) Back
-[2] >
-```
+  Its *Show exactly what changes* row (*Show what this covers* for the check consent,
+  *Show exactly what runs* for launches) prints the full text the screen sums up (for the
+  hooks and the check consent, the text 0.5.1's screen showed) to the scrollback, then the
+  same screen returns.
+- **Focus** starts on Skip, Back or Cancel, as before, and now stays on a row after a
+  toggle or a count change, in `dispatch setup --checks` too.
+- **Every choice says what it did,** in one line, Skip included: `Skipped: nothing changed
+  in ~/.claude/settings.json.` A step that is not offered says why: `Claude Code hooks:
+  claude not found on PATH.`
+- **Esc on the last screen** starts and stops nothing, and says `Setup stopped; Dispatch is
+  still watching this project.` or `Setup stopped; Dispatch is not watching this project.`,
+  or `Setup stopped; later steps were left unchanged.` when it cannot tell. Esc on an
+  earlier step ends setup with `Setup stopped; later steps were left unchanged.`, as
+  before.
 
-In 0.5.0 a menu drew its question, its facts and its choices in one style, with nothing
-between them; only the `›` marker and the hint row stood apart. The words, the initial
-focus and the keys are unchanged.
+### `watch --json`
+
+Work objects gain `task`, `workspace`, `subagent`, `files_changed`, `ready_for_review` and
+`asked_to_catch_up`: the rows `dispatch mcp`'s `work` gives. Every existing key keeps its
+name and value, and a row is printed again when only a new key changes.
 
 ### Fixed
 
-- A live Claude Code or Hermes agent that merged a landing within ten minutes of its last
-  note was later sent a note about that landing, which its S0 already held. Notes now name
-  only landings after the Work's S0, as catch-up does, and a landing item still waiting
-  for the window is dropped once the Work's S0 holds it. Found in the subagent trial
-  ("Measured, honestly").
-- `docs/queries/batches-measured.sql` counted one merged-check run of a batch more than
-  once when its members' states differed, and now counts each verification once. Its
-  suite runs also left out an attached finish that checked in its workspace whenever a
-  later accept reused that finish's own pass: on 0.5.1's own state, 9 were counted where
-  10 ran. Such a finish now counts, and a reuse of another run's pass is left out as
-  before. 0.5.0's published figures are unaffected by either.
+- `dispatch accept <id>` landed a result whose own checks failed, or were inconclusive,
+  when no merged checks ran because the merged result was the Work's own tree (the source
+  had not moved, or `coherence.accept: strict`). Those checks are that tree's checks, so
+  accept now refuses: `<id> was not applied: its own checks failed, and the merged result
+  is the Work's own tree, so they are its checks. Nothing was applied and no review was
+  recorded. Next: dispatch show <id> for its checks' output, then dispatch reject <id>.`
+  `--despite-refresh` does not get past it, and `finish`, `check` and accept's batch list
+  no longer suggest accept for such a result.
+- A STOP that finds a result's change already in the source names the Work that landed it,
+  now also in the moment just after that landing, before its `metadata.json` is written.
+- A menu taller than its pane hid its lower rows, and the arrow went on to rows nobody
+  could see. The hooks screens, whose full JSON or YAML could be taller than the pane, were
+  the worst: their choices could be off screen, as in 0.5.1. Every menu now keeps its
+  focused row in view at any height: when it does not fit, the blank line before its rows
+  goes first; then a body that leaves room for two rows stays whole and the rows scroll,
+  and a taller body is cut and leaves the rows the room: every row in view when they fit,
+  and always the focused one.
+- A Claude Code session whose shell had `cd`'d into another Work's worktree registered
+  itself there at its next compaction, and closed that Work's ready result as superseded,
+  or joined that Work in progress. A compaction now registers nothing.
+- Notes, messages and asks to catch up now go only to a session of the Work they are for:
+  one the Work records or, in the interactive Claude Code CLI, one its worktree's Claude
+  Code lock names. A session resumed from the main checkout into Work whose sessions ended
+  takes that Work's notes that way, with any message or ask already waiting; that Work gets
+  no new ask, and `send` refuses it, since asks and messages go only to Work with an open
+  session. A session's waits and end are recorded on its own Work, wherever its shell is.
+- A run could fail at launch with `failed to clone the frozen baseline: … failed to copy
+  file`, or start in a workspace missing some of the baseline's Git objects: Git's
+  automatic maintenance, started by the baseline's own commit, packed the baseline while
+  Dispatch copied it (seen on macOS with Apple Git 2.54). Dispatch's private repositories
+  now turn Git's automatic maintenance off.
+- A native run in a Git project whose `.git/info/exclude` ignores files that exist (Claude
+  Code writes such lines) no longer fails with `candidate workspace has unexpected
+  changes`. A run no longer copies other worktrees the project ignores: on Dispatch's own
+  integration clone the baseline went from 60 GB and 21 s to 12 MB and 4.6 s (release
+  builds, load averages 34 to 37 and 28 to 30).
+- A mid-run stop is recorded once: a verdict that arrives while the agent is being stopped
+  is kept as a verdict, not as a second stop.
+- A write that fails to commit no longer makes the run's next write fail as a concurrent
+  change.
+- When discovery cannot track a session yet, the owner's log now names what failed first,
+  then the session, and says it looks again at the next tick. A listing that fails while
+  Git adds another worktree reads as the repository's failure, not the session's.
+- An empty `CLAUDE_CONFIG_DIR` counts as unset. Setup put Claude Code's hooks in
+  `settings.json` in the current directory before.
+- Two backups of Hermes's `config.yaml` made in the same second no longer share a name.
+- A Work's `metadata.json` and `events.jsonl` no longer go back to an older state when a
+  read and a write cross. Finishing Work now commits its finished state and its finish
+  event as one: a failure between them no longer leaves the Work finished with no finish
+  event, and `wait` no longer reports a finish that `metadata.json` doesn't show yet.
+- A note, message or ask to catch up is now recorded as delivered only once the hook that
+  took it has read it. Before, an owner tick between a hook's claim and its read could
+  record one the agent never got. This was seen once, on macOS under load.
+- On macOS, an agent or a check that Dispatch started while it was creating another
+  command's pipes could inherit them, and that command's reader waited until the agent or
+  check exited: a native run's mid-run watcher recorded no verdict until its agent exited,
+  and the owner's ticks waited for a finish's checks. Dispatch now starts its children one
+  at a time, so none can hold another's pipes.
 
 ### Measured, honestly
 
-From this build's own work, in the integrator's record. Every packet ran under the pinned
-0.5.0, which watched the project. Six packets landed, in three of four `dispatch accept`s:
+This release's second wave of work was orchestrated through the candidate's own `dispatch
+mcp`, by one Claude Code session, with the person approving each landing.
 
-- U and A, as one batch, with the merged checks run once on the combined tree (`cargo
-  test` 14 min 28 s).
-- F and R, as one batch: the merged checks failed in
-  `native_runs::phase4_pty_intent_answer_recovery_review_and_restoration`, its hangup
-  scenario, at a load of 25 to 27 while they ran, so F landed alone and R did not.
-- R alone: the merged checks failed in
-  `attach_scenarios::simultaneous_integration_serializes_attached_and_native`, at a load
-  of 22 while they ran, and nothing landed.
-- R, N and G, as one batch, with the merged checks run once (`cargo test` 13 min 2 s).
-
-Both failures were on the Mac that ran the checks, loaded by other work. Packet G found the
-cause of neither in the code. It made both tests say what happened when they fail, so that
-the next failure names its path, and changed no product code. The same tests passed in CI,
-including 10 of 10 runs of the suite on a macOS runner under load, a job this release adds
-to `stability.yml`. Packet A was found by discovery 29 minutes before the project's check
-consent was given, and the consent covers only Work registered while it holds, so the owner
-never finished it: it waited about 28.5 hours, until a typed `dispatch finish`.
-`docs/attach.md` now says so where it describes the consent. Every other packet was
-finished by consent.
-
-Counts from the documented queries on this build's state after those landings
-(`docs/queries/notes-measured.sql`, `catchup-measured.sql`, and `batches-measured.sql` as
-corrected, "Fixed"). Since 0.5.0 watched the project, they count 0.5.0's notes and asks
-on this release's work. "Followed by" means recorded later, not caused by, and agreement is
-only with Dispatch's own later verdict, never a human judgment.
-
-- **Notes:** none delivered, 0 unsettled.
-- **Catch-up:** no asks.
-- **Batches:** 3 landed: 2 results of 2, 1 of 2 and 3 of 3, each with one merged-check run
-  and no bisection. 6 Works landed in all, all 6 in those batches, behind 3 approvals.
-- **Suite runs:** 10 for 6 landed Works, 1.67 per landed Work (0.5.0: 1.45), and 1 reuse
-  of a recorded pass.
-
-The rest was measured on one Mac (arm64, 10 CPUs), with the 1-minute load where it was
-recorded.
-
-- **Subagent conformance** (`docs/harness-conformance.md`, "Subagent cells"), on
-  2026-11-20, on a release build of `f35e1d6`, before packet N's fix. One Claude Code
-  2.1.296 session in the fixture's checkout started B, A and C at once with the Agent tool
-  and `isolation: worktree`. Every cell passed.
-  - All 3 were Work, with S0 the fixture's tree, and 0 were "Found, not tracked". B's Work
-    was made by discovery from its lock 0.46 s before its `SubagentStart` arrived, and the
-    hook joined it.
-  - A note about A and B reached A by `PostToolUse`. B's expired unread, since B had
-    finished.
-  - One ask, naming B's landing, reached A at its next `SubagentStop`, 68 s after it was
-    written, and no second one. A committed and merged, and its S0 followed.
-  - B and C were finished by consent once their locks went, and landed as one batch: one
-    proposal, by finish time, one `--expect`, one merged-check run and one
-    `refs/dispatch/source` commit. A was finished by consent when the parent exited, and
-    landed later on its own.
-  - The parent's `SessionEnd` ended no subagent Work, no waiter ran for the trial's state,
-    and no Work was left lost: all three finished and landed.
-  - Two findings. Claude Code resumed A after each of its background shells, and A kept its
-    lock after its last stop, so its session stayed open until the parent exited 18
-    minutes later, and its finish waited until then ("Not in 0.5.1"). And a note about B's
-    landing was written to A 8 minutes after A's S0 already held it. It was never
-    delivered, as A was done, and packet N fixed the cause after the trial ("Fixed").
-- **Hook cost,** on the release build of `1a331ff`, on 2026-11-21, 1,000 calls each:
-  - `SubagentStart` with a note pending: 6.02 ms at the median, 9.9 ms at the 95th
-    percentile and 17.07 ms at most (load 2.9). Every call delivered the note.
-  - `SubagentStop` with an ask pending: 5.43 ms, 8.77 ms and 24.42 ms (load 2.9). Every
-    call returned the ask as a block.
-  - The bar this release set is for these two paths, where nothing is registered: 15 ms
-    at the 95th percentile. Both are under it. With nothing pending, `SubagentStart` took
-    4.99 ms at the 95th percentile (load 3.0).
-  - Timed call by call in turn, so that each saw the same load (3.7 to 4.4): at the 95th
-    percentile, 0.5.0's `Stop` with an ask took 7.57 ms and this build's 7.49 ms,
-    `SubagentStop` with an ask 7.74 ms and `SubagentStart` with a note 7.91 ms; at most,
-    17.51 ms, 14.2 ms, 200.83 ms and 22.52 ms.
-  - In a watched project, `SubagentStart` for a subagent whose Work is already registered
-    joins that Work, as `SessionStart` does for a session: 57.16 ms at the median, 64.44
-    ms at the 95th percentile and 94.73 ms at most (load 4.0), within its 60 s timeout.
-    `SessionStart` joining a session's Work took 73.89 ms at the 95th percentile with 0.5.0
-    (load 3.2) and 75.85 ms with this build (load 4.0), so a subagent's join costs no more
-    than a session's.
-- **Keeping Δ at a stop:** `SubagentStop` in a watched project, with a file changed before
-  each call, keeping the Work's exact Δ: 71.52 ms at the median, 107.4 ms at the 95th
-  percentile and 125.0 ms at most, over 200 calls (load 4.4), against its 60 s timeout.
+- **Proven on itself:** [[C2: hand steps per landed Work (0.5.0: 5.5), hand-orchestration
+  failures (0.5.0: 8) and screen polls in wave 2, from the integrator's record]].
+- **`wait`:** [[C2: the time from a finish, and from a needs-input, to `wait`'s answer, and
+  an idle `wait`'s CPU, on the release build, with the load]].
+- **MCP conformance** (`docs/harness-conformance.md`, "MCP cells"): [[C2: per harness, the
+  connect, start, wait, send and proposal cells, with an orchestrator driving two workers
+  from task to proposal; Claude Code also through worktree subagents]].
+- **Counts from the documented queries:** [[C2: this build's notes, asks and batches, as
+  0.5.1's notes give them]].
 
 Nothing here says tokens, minutes or money were saved.
 
-### Upgrading to 0.5.1
+### Upgrading to 0.6.0
 
-- No migration; the schema stays at 24. 0.5.0's `history` and `status` read a state
-  directory with subagent Work (checked on the stand-in project); nothing else was tried.
-- `dispatch setup` offers Claude Code's hooks once as an Update. It adds two hooks,
-  `SubagentStart` and `SubagentStop`, 60 s each, and the consent screen gains one sentence:
-  `With SubagentStart and SubagentStop, each subagent in its own worktree is Work of its
-  own.` After it, setup says `Claude Code hooks: already running this Dispatch`. Until
-  then, discovery still finds a subagent's worktree (above).
-- `SubagentStop` keeps a subagent's Δ under its Work's lock in a watched project, within a
-  40 s budget in its 60 s timeout. In a project nobody watches it decides from the files
-  alone, as every hook does there.
-- Nothing else asks again: the check consent, Hermes's hooks and the agent profiles are
-  unchanged.
-- "Upgrading to 0.5.1" in `docs/release-install.md` has the details, including going back
-  to 0.5.0 with the new hooks in place. As since 0.4.17, the next command after an upgrade
-  in place restarts the owner.
+- No migration; the schema stays at 24.
+- `dispatch setup` has the shorter screens and the new last screen ("Setup, shorter"),
+  and a script that reads its `--plain` output sees them. Connecting and launches are
+  rows of the last screen, and passing them by changes nothing. The hooks of Claude Code
+  and Hermes, the check consent, the standing native consent and the agent profiles are
+  unchanged, so nothing asks again.
+- 0.5.1 has no `dispatch mcp`, so an agent still configured to start it with a 0.5.1 binary
+  gets `error: unrecognized subcommand 'mcp'`. Before going back, remove Dispatch's server
+  from each agent with the 0.6.0 binary, from its `· Remove…` row on the connect screen or
+  in Runtime integrations….
+- "Upgrading to 0.6.0" in `docs/release-install.md` has the details. As since 0.4.17, the
+  next command after an upgrade in place restarts the owner.
 
-### Not in 0.5.1
+### Not in 0.6.0
 
-- Subagents of other harnesses. Hermes's `delegate_task` children work in their parent's
-  own directory and are part of its Work.
-- A subagent without isolation as Work of its own.
-- Waking a subagent that has stopped, or a waiter for one.
-- Putting a parent's Work first when it merged a subagent's branch, so that the subagent's
-  is left out as already applied.
-- Ending a run resumed with `SendMessage` whose parent exits before its stop: it has no
-  lock, and its Work waits for you.
-- Ending, before its parent exits, the session of a subagent that Claude Code resumed by
-  itself, after a background shell for example: it can keep its lock until then, and its
-  finish by consent waits. Its Δ was kept at each stop.
-- Keeping a parent's own hooks, sent from inside a subagent's worktree, away from that
-  Work's notes and asks.
-- An orchestrator's own launches and messages: that is `dispatch mcp`, planned for 0.6.0.
+- Task splitting. Your orchestrator splits the task; Dispatch never does.
+- Landing, refresh or retry by an agent, and stopping a run through `dispatch mcp`.
+- Messages to Codex, Cursor or native runs mid-run: no hook carries them.
+- Waking a subagent that stopped, and a waiter for a Claude Code session wrapped by
+  `dispatch attach -- claude`: its message comes at its next tool call or start.
+- Tracking Hermes's `delegate_task` children apart from their parent: they share its
+  directory.
+- Claude Code `--bg` sessions as `start`'s launcher. Native runs are the one path for all
+  four agents.
+- A launch consent that pins an agent profile of yours in `resources.yml`: it pins the
+  project's command and checks.
 
-Production code under `src/`, excluding `#[cfg(test)]` items, grew by 477 non-blank lines
-since 0.5.0 (362 without comment lines): subagents are 424 of them (319), menus 38 (34),
-and the notes fix 15 (9).
+Production code under `src/`, excluding `#[cfg(test)]` items, grew by 2,966 non-blank lines
+since 0.5.1 (2,456 without comment lines), against an estimate of 900 to 1,300 for the
+connector before the work began:
+- the server and its six tools, 1,076 of them (958);
+- setup, with its two new steps, its last screen and its short screens, 603 (540);
+- registration in each agent, 481 (387);
+- the message relay and delivery by session, 286 (194);
+- accept's refusal for a Work's own checks, the landing proposal and a run's final
+  message, 184 (127);
+- the launch consent, 114 (96);
+- wave 2's other fixes (snapshots, projections, one spawn at a time and smaller ones),
+  127 (84);
+- and the rest, the command line, `watch`'s rows, the owner and small changes elsewhere,
+  95 (70).
 
-Site impact: Claude Code subagents started with `isolation: worktree` become Work, with two new Claude Code hooks (`SubagentStart`, `SubagentStop`, 60 s each) that setup offers once as an Update; the Claude Code guide's "Worktrees that were already there when watching began, or that have no session lock yet, are listed as *found, not tracked*" no longer covers a subagent's worktree, which has an agent lock and becomes Work, its "The hooks take a few milliseconds: they open no database and take no lock" no longer holds for `SubagentStop`, which keeps a subagent's Δ under its Work's lock, and its "With them:" list gains subagents (S0 at spawn, notes, an ask at `SubagentStop`, its Δ at each stop, finish by consent, the batch; not tracked: no isolation, Claude Code's own agents), and its "Starting from your current code" (`status` and `watch` "recommend `dispatch attach -- claude`") does not hold for a subagent's Work, whose start line reads `Claude Code: a subagent's worktree starts from the checkout's HEAD; uncommitted changes are not copied.`; limits' "Found by itself: Claude Code, Codex, Cursor Agent and Hermes Agent sessions in their own worktrees" and the agent guide's "Agents in their own worktrees" gain Claude Code subagents; a subagent's REFRESH next step reads `start Claude Code in <worktree>`.
+Site impact: new command `dispatch mcp`, a local MCP server for one project whose six tools (`work`, `status`, `wait`, `start`, `send`, `propose_landing`) see, wait on and launch Work and relay messages, and none of which lands; `dispatch setup`'s screens are shorter, each a question with its full text a Show row away, focus stays on a toggled row and every choice says in one line what it did; its flow is 0.5.1's (checks, check consent, Claude Code's hooks, Hermes's hooks), and a new last screen, `This project is set up. Dispatch watches it in the background.`, replaces "Project setup is ready" with the rows `Done`, `Connect your agents to Dispatch…` (Claude Code, Codex, Cursor and Hermes, for your user), `Let an orchestrator start agents here…` (per project: which agents and how many native runs at once, the `--allow-unsafe-local` acknowledgement for them) and `Agents Dispatch launches…`, and Esc there says whether Dispatch still watches the project; Runtime integrations lists and removes Dispatch's MCP server; `dispatch accept <id>` refuses a result whose own checks failed or were inconclusive when the merged result is the Work's own tree, with a new line (`<id> was not applied: its own checks failed, and the merged result is the Work's own tree, so they are its checks. …`) and the next step `dispatch show <id>`, then `dispatch reject <id>`, which `finish` and `check` now give for such a result in place of `dispatch accept`; `status --json` and `run --json` gain `final_message`; `dispatch mcp --help` ends "…; only you land Work, with dispatch accept"; `watch --json` work objects gain `task`, `workspace`, `subagent`, `files_changed`, `ready_for_review` and `asked_to_catch_up`; the claims gain launches by an orchestrator under that consent and an orchestrator's messages relayed verbatim under a label to live Claude Code and Hermes sessions; notes, messages and asks go only to a session of the Work they are for (one the Work records or, in the interactive Claude Code CLI, one its worktree's Claude Code lock names), and a Claude Code compaction no longer registers a session where its shell is; the limits' "never launches" holds for the watcher, not for `dispatch mcp`'s `start`.

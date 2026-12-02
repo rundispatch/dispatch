@@ -98,9 +98,12 @@ dispatch setup
 ```
 
 One pass: choose the checks, allow them to run by themselves (or not), install Claude Code's
-and Hermes's hooks if they are on `PATH`, and start watching. Then run your agent in its own
-worktree (`claude --worktree`, `hermes chat --worktree`), or `dispatch attach -- <agent>`,
-and `dispatch accept` once the result is ready. See the [README](../README.md#quick-start).
+and Hermes's hooks if they are on `PATH`, then *Done* on the last screen starts watching.
+That screen's other rows connect your agents to Dispatch's MCP server and let an
+orchestrator start agents in the project ([orchestrating.md](orchestrating.md)). Then run
+your agent in its own worktree (`claude --worktree`, `hermes chat --worktree`), or
+`dispatch attach -- <agent>`, and `dispatch accept` once the result is ready. See the
+[README](../README.md#quick-start).
 
 ## Upgrade, restore, uninstall
 
@@ -113,6 +116,57 @@ schemas are refused.
 To roll back, stop every session and restore a complete matching backup into a separate
 directory; point the matching old binary at it with `--state-dir`. Never point an old binary
 at current state or restore only a DB over newer artifacts.
+
+### Upgrading to 0.6.0
+
+No migration; the schema stays at 24. Existing records are not rewritten.
+- **Rollback.** Back up the whole state directory before upgrading, and roll back only by
+  restoring it. 0.5.1 has no `dispatch mcp`: an agent still configured to start it with a
+  0.5.1 binary gets `error: unrecognized subcommand 'mcp'`. Remove Dispatch's server from
+  each agent first with the 0.6.0 binary (`dispatch setup` → *Connect your agents to
+  Dispatch…* → the agent's `· Remove…` row, or Agents Dispatch launches… → Runtime
+  integrations…). 0.5.1 against a 0.6.0 state directory was not tried.
+- **The owner.** After an upgrade in place, the next Dispatch command in a watched project
+  restarts its owner with 0.6.0, as since 0.4.17.
+- **Setup.** The steps are 0.5.1's: checks, check consent, Claude Code's hooks, Hermes's
+  hooks. Each screen is now a short question with two or three lines, and its *Show…* row
+  prints the full text the screen sums up (for the hooks and the check consent, the text
+  0.5.1 showed), then the same screen returns. Focus starts on Skip,
+  Back or Cancel, and stays on a row after a toggle or a count change. Every choice says
+  in one line what it did, Skip included. A new last screen replaces *Project setup is
+  ready*: *Done* starts watching, and its rows *Connect your agents to Dispatch…* and *Let
+  an orchestrator start agents here…* are the two new steps
+  ([reference.md](reference.md#setup-your-agents-and-launches)). Esc there says whether
+  Dispatch still watches the project. A script that reads setup's `--plain` output sees
+  the new screens.
+- **Nothing else asks again.** The hooks of Claude Code and Hermes, the check consent, the
+  standing native consent and the agent profiles are unchanged.
+- **Additive JSON and events.**
+  - New events: `launch.requested {by, client, agent}` on a run `dispatch mcp`'s `start`
+    launched, and `message.written`, `message.delivered` and `message.expired` for an
+    orchestrating session's messages ([reference.md](reference.md#events)).
+  - `note.delivered` gains the `via` `wake`.
+  - `watch --json` work objects gain `task`, `workspace`, `subagent`, `files_changed`,
+    `ready_for_review` and `asked_to_catch_up`. A script that compares a row's whole key
+    set sees six more keys, and a row is printed again when only one of them changes.
+  - `status --json` and `run --json` gain `final_message`: a native run's agent's final
+    message, at most 4,000 characters, or `null`.
+- **New files in the state directory:** `projects/launch-<sha256>.json`, a project's launch
+  consent, and `started/<id>.task` and `started/<id>.log` for each run `start` launched.
+  `dispatch clean` does not remove `started/`. A note or ask whose hook stopped between
+  taking and reading it stays in `inbox/delivered/` or `catchup/delivered/` under a
+  dot-name, and is never counted as delivered.
+- **Changed behaviour.**
+  - **An idle Claude Code session's waiter** also wakes the session for a message from an
+    orchestrating session, as it does for an ask to catch up.
+  - **An empty `CLAUDE_CONFIG_DIR`** counts as unset: setup puts Claude Code's hooks in
+    `~/.claude/settings.json`, where 0.5.1 would have used `settings.json` in the current
+    directory.
+  - **`dispatch accept <id>`** refuses a result whose own checks failed or were
+    inconclusive when the merged result is the Work's own tree, where 0.5.1 landed it
+    ([coherence.md](coherence.md#the-accept-path)).
+  - **Notes, messages and asks** go only to a session of the Work they are for, and a
+    Claude Code compaction registers nothing ([attach.md](attach.md#notes-to-live-agents)).
 
 ### Upgrading to 0.5.1
 
@@ -823,8 +877,9 @@ going forward; no existing run's stored record, outcome or events are rewritten 
 this migration beyond the table rebuild itself. See [attach.md](attach.md) for what
 the new commands do.
 
-Uninstall by running `dispatch stop` in each watched project, removing Dispatch's hooks
-(`dispatch setup` → "Agents Dispatch launches…" → Runtime integrations), then removing only
+Uninstall by running `dispatch stop` in each watched project, removing Dispatch's hooks and
+its MCP server from each agent (`dispatch setup` → "Agents Dispatch launches…" → Runtime
+integrations), then removing only
 the executable you installed (`~/.local/bin/dispatch` for `install.sh`) and any
 archive/extraction directory. An owner left running keeps running after its binary is
 removed, so stop it first. Keep `~/.dispatch` (or your explicit state directory), project files and

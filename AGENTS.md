@@ -133,7 +133,8 @@ Unless explicitly requested, do not add:
 
 - web UI or dashboards;
 - cloud services, authentication, billing, or team features;
-- Kubernetes, queues, Redis, or premature APIs/services;
+- Kubernetes, queues, Redis, or premature APIs/services (`dispatch mcp`, a local stdio
+  server for one project, is the one approved; see "What Dispatch does by itself");
 - generic plugin frameworks;
 - embeddings, ML frameworks, subjective LLM judges, or routing-driven execution beyond explicitly approved experiments;
 - automatic retries or speculative subtask orchestration;
@@ -182,8 +183,11 @@ Each clause is recorded and bounded, and arrives with the release that ships it.
   never stopped is watched again by the next Dispatch command or hook there, after a
   reboot or an in-place upgrade. One line says so; `dispatch stop` ends it.
 - **Notes to live agents** (approved 2026-11-04, arrives with 0.4.18). Dispatch speaks to
-  live agents only through their runtimes' hooks, with fixed text. A note asks nothing of
-  them; the one thing Dispatch asks is catch-up, below (amended 2026-11-09).
+  live agents only through their runtimes' hooks, and its own words are fixed text. A note
+  asks nothing of them; the one thing Dispatch asks is catch-up, below (amended
+  2026-11-09). An orchestrating session's messages go through the same hooks, relayed
+  verbatim under one label line and recorded as messages, never as Dispatch's notes
+  (amended 2026-11-18).
 - **S0 follows integration** (approved 2026-11-04, arrives with 0.4.18). S0 moves only with
   an ancestry proof against a recorded source; every earlier (S0, Δ) stays recomputable.
 - **Catch-up** (approved 2026-11-09, arrives with 0.5.0). When Work lands a change to the
@@ -202,6 +206,17 @@ Each clause is recorded and bounded, and arrives with the release that ships it.
 - **3-way landing** (approved 2026-11-09, arrives with 0.5.0). A Δ that no longer applies
   as it is may be merged 3-way from S0 by Git. It lands only as the tree the merged checks
   passed on, never without them. Δ never changes; what landed is kept beside it.
+- **The connector** (approved 2026-11-18, arrives with 0.6.0). `dispatch mcp` is a local
+  stdio MCP server for one project, started by an orchestrating agent's runtime, which
+  `dispatch setup` registers in each agent with consent. Its tools read the project's
+  Work, wait on it, give the landing proposal, launch native runs and relay messages. It
+  launches only the agents the person's launch consent for the project names, while fewer
+  of the project's native runs are running than that consent allows; the consent is given
+  only in `dispatch setup` at a terminal, and is the unsafe-local acknowledgement for
+  exactly those agents' commands and the project's checks as shown, so a change to either
+  needs it again. Each launch is recorded. Landing, refresh, retries and task splitting
+  stay out: no tool lands, accepts, rejects, closes, refreshes or retries, and the person
+  lands by typing the `dispatch accept` command the proposal gives.
 
 ## Working method
 
