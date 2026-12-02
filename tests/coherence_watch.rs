@@ -88,7 +88,9 @@ impl Fixture {
         let work = if late_write {
             ": > '{root}/started'\nread line < '{root}/gate'\nprintf '// delivered\\n' > src/lib.rs\n: > '{root}/written'\nuntil read line < '{root}/gate'; do :; done"
         } else {
-            "printf '// delivered\\n' > src/lib.rs\n: > '{root}/started'\nread line < '{root}/gate'"
+            // The agent's change lands as one rename, so the watcher never
+            // reads it half-written, as for `edit_source`.
+            "printf '// delivered\\n' > '{root}/delivered'\nmv '{root}/delivered' src/lib.rs\n: > '{root}/started'\nread line < '{root}/gate'"
         };
         let temp = tempfile::tempdir()?;
         let root = temp.path().to_owned();
