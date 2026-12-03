@@ -2,7 +2,9 @@
 //! Agent 0.18.2 and read from its source: `hermes chat --worktree` makes
 //! `<repo>/.worktrees/hermes-<8 hex>` on a new branch `hermes/hermes-<same
 //! 8 hex>`, and locks it at once with `hermes pid=<pid>`, its own process,
-//! with no start time. When the session ends Hermes runs its
+//! with no start time. Hermes 0.23.2's `--worktree` launch adds ` db=<path>`,
+//! its profile's session store: a file, or the profile home. In 0.18.2, when
+//! the session ends Hermes runs its
 //! `on_session_finalize` hooks, then removes the worktree and its branch,
 //! uncommitted changes and all, unless it holds unpushed commits (`removes`).
 //! The hook gets the main checkout as its payload's `cwd` and the worktree
@@ -66,9 +68,16 @@ pub fn made(root: &Path, worktree: &Path) -> bool {
     session(root, worktree, branch).is_some()
 }
 
-/// The pid in a `hermes pid=<pid>` lock reason.
+/// The pid in a `hermes pid=<pid>` lock reason, or a `hermes pid=<pid>
+/// db=<path>` one, whose path, unquoted, is everything after `db=`; an empty
+/// path names no pid.
 pub fn lock_pid(reason: &str) -> Option<u32> {
-    let pid = reason.strip_prefix("hermes pid=")?;
+    let rest = reason.strip_prefix("hermes pid=")?;
+    let pid = match rest.split_once(" db=") {
+        Some((_, "")) => return None,
+        Some((pid, _)) => pid,
+        None => rest,
+    };
     pid.bytes()
         .all(|byte| byte.is_ascii_digit())
         .then(|| pid.parse().ok())?
@@ -625,11 +634,25 @@ mod tests {
     #[test]
     fn a_hermes_lock_names_its_pid_and_anything_else_names_none() {
         assert_eq!(lock_pid("hermes pid=83166"), Some(83166));
+        // Hermes 0.23.2's, as the trial recorded it, and with a path that
+        // holds a space, which Hermes writes unquoted.
+        assert_eq!(
+            lock_pid("hermes pid=69593 db=/Users/jese/.hermes/state.db"),
+            Some(69593)
+        );
+        assert_eq!(lock_pid("hermes pid=1 db=/a b/state.db"), Some(1));
+        assert_eq!(lock_pid("hermes pid=1 db=/a extra"), Some(1));
         for other in [
             "hermes pid=",
             "hermes pid=+1",
             "hermes pid=83166 ",
             "hermes pid=x",
+            "hermes pid= db=/a",
+            "hermes pid=1 db=",
+            "hermes pid=1 dbx=/a",
+            "hermes pid=1  db=/a",
+            // What Hermes relocks a worktree with when its TUI exits.
+            "hermes session=x db=/a",
             "claude session x (pid 1 start y)",
             "moving it",
         ] {
