@@ -836,9 +836,10 @@ A runtime's session in its own worktree, or a Claude Code subagent in its own
 ("Subagents", below), becomes Work in a watched project in two ways: through Claude
 Code's hooks, described here, or without any hook, when the owner finds the worktree
 ("Work that appears without hooks", below). Either way
-there is one Work per worktree. Hermes's hooks register nothing; they keep the
-exact Δ of Work discovery found and deliver notes and asks to catch up ("Hermes
-Agent", below).
+there is one Work per worktree. Hermes's hooks register nothing; with Hermes 0.18.2
+they keep the exact Δ of Work discovery found and deliver notes and asks to catch up
+("Hermes Agent", below). Hermes 0.23.2 runs them in its gateway, where they cannot tell
+which worktree a session works in (also below).
 
 With Claude Code's hooks installed, the runtime tells Dispatch about its sessions
 (`dispatch hook claude`, which reads the runtime's event on stdin). `dispatch setup`
@@ -1202,7 +1203,8 @@ may also ask the agent to catch up ("Catch-up in place", below).
   note, which the last line says: `And <n> more in the next note.`
 - **Who gets notes:** Work in progress whose workspace had a Claude Code or Hermes session
   recorded. Codex and Cursor Work gets none: Dispatch installs no hook in them that can
-  carry context. Neither does Work attached with `dispatch attach` and no session.
+  carry context. Neither does Work attached with `dispatch attach` and no session. A
+  Hermes 0.23.2 session doesn't get them either ("Delivery by session", Hermes, below).
 - **The inbox.** The owner keeps at most one inbox per workspace in Dispatch's state,
   `<state>/inbox/<sha256 of the workspace path>.json`, never in the repository, and what
   each Work was sent in `<state>/inbox/sent/<run id>.json` until the Work finishes or is
@@ -1257,7 +1259,15 @@ may also ask the agent to catch up ("Catch-up in place", below).
     Code lock names it, and never on another Work in that directory. Its end
     (`SessionEnd`) is recorded on the Work it is open on.
   - **Hermes.** Its hook names no session, so Hermes still hears what waits for its
-    worktree (`TERMINAL_CWD`).
+    worktree (`TERMINAL_CWD`). That is Hermes 0.18.2, whose session got notes and asks
+    this way in 0.5.0's conformance trial. Hermes 0.23.2's interactive chat, as `hermes
+    chat --worktree` runs it, is a client of Hermes's gateway, and the session's turns
+    and hooks run in the gateway's process: the hook gets the gateway's environment and
+    working directory, neither of which is the session's worktree. So the hook cannot
+    tell which worktree a turn belongs to, and notes, asks to catch up and messages don't
+    reach Hermes 0.23.2 sessions. In the release's conformance trial a message to one was
+    not delivered, and was recorded `message.expired` when its Work finished. Whether the
+    hook ran for those turns was not observed: Hermes logs no hook run.
 - **Recorded:** `note.written {note, text}` when the owner puts a note in the inbox;
   `note.delivered {note, via}` when the owner sees the hook took and read it, timed when
   the hook took it; `note.expired {note, lifecycle}` when the Work stopped being in
@@ -1286,11 +1296,14 @@ never writes one. Dispatch's own notes and asks stay its own fixed text.
   Code counts them, in UTF-16 code units, so a message longer than 8,000 less its label
   line and a newline (7,946 for `claude-code`) is refused, as is a blank one.
 - **Where it is delivered:** Work in progress whose Claude Code session or subagent, or
-  Hermes session, is still open, and whose workspace is still there. A Claude Code hook
-  takes it as it takes notes: for a session the Work records, or, in the interactive CLI,
-  one its worktree's own Claude Code lock names ("Delivery by session", above). For Work
-  whose open session is only discovery's (`lock:…`), `send` answers `next_tool_call`; an
-  idle session's waiter can still wake it with the message sooner.
+  Hermes session, is still open, and whose workspace is still there. For Hermes that is
+  what the hook is built to do: messages were not tried with a real Hermes 0.18.2, and
+  one for a Hermes 0.23.2 session didn't arrive in the release's conformance trial
+  ("Delivery by session", Hermes, above). A Claude Code hook takes it as it takes notes:
+  for a session the Work records, or, in the interactive CLI, one its worktree's own
+  Claude Code lock names ("Delivery by session", above). For Work whose open session is
+  only discovery's (`lock:…`), `send` answers `next_tool_call`; an idle session's waiter
+  can still wake it with the message sooner.
 - **Where it is refused,** in one sentence that says why: Codex, Cursor and native runs
   (`No hook carries messages to <runtime>.`); Claude Code Work that no hook has reported a
   session for, such as Work attached with `dispatch attach --agent claude`; Work that is
@@ -1312,7 +1325,10 @@ never writes one. Dispatch's own notes and asks stay its own fixed text.
     tool call gets nothing.
   - `waiter`: the Claude Code session is idle and its waiter waits, so the waiter wakes it
     with the message within about a second ("Catch-up in place", below).
-  - `next_turn`: Hermes gives it before the session's next turn (`pre_llm_call`).
+  - `next_turn`: the Hermes hook gives it before the session's next turn
+    (`pre_llm_call`), as it gives Hermes 0.18.2 its notes; messages were not tried with a
+    real Hermes 0.18.2. A Hermes 0.23.2 session doesn't get it: the message waits in the
+    inbox until `message.expired`.
 - **Recorded:** `message.written {message, text, client}`, with the text as sent and
   without the label; `message.delivered {message, via}`, timed when the hook took it; and
   `message.expired {message, lifecycle}` when the Work stopped being in progress first. A
@@ -1337,7 +1353,8 @@ written by a model, and only through the runtime's hooks.
 - **Which Work.** Work in progress whose S0 a merge can move ("When S0 moves", above:
   attached Git Work, its workspace there, no live wrapper), with a live Claude Code or
   Hermes session. Wrapped Work keeps its S0 while its wrapper lives, so it is never asked,
-  and neither is Codex or Cursor Work.
+  and neither is Codex or Cursor Work. An ask for a Hermes 0.23.2 session doesn't reach
+  it ("Delivery by session", Hermes, above).
 - **Once.** Each landing is asked about once per Work. The landing is added to the Work's
   record, `<state>/catchup/work/<key>.json`, before the ask is written, so a crash asks at
   most once. Landings before a hook takes the ask are one ask, `<state>/catchup/<key>.json`,
@@ -1397,7 +1414,10 @@ written by a model, and only through the runtime's hooks.
   ask>}` and Hermes keeps the turn going. Any later attempt gets nothing, so the ask uses
   none of the nudges `agent.max_verify_nudges` allows (3 by default). Otherwise the ask
   comes with the next turn through `pre_llm_call`, after any notes, in the same `{"context":
-  …}`. Hermes cannot be woken while idle, so an ask waits for its next turn.
+  …}`. Hermes cannot be woken while idle, so an ask waits for its next turn. This is
+  Hermes 0.18.2, which got its ask with its next turn in 0.5.0's conformance trial
+  (`pre_verify` not exercised). Hermes 0.23.2 runs both hooks in its gateway, and the ask
+  doesn't reach its session ("Delivery by session", Hermes, above).
 - **The hook side** opens no database, takes no lock, runs no Git and makes no network
   call. It finds the workspace from its directory (Claude Code's `cwd`, Hermes's
   `TERMINAL_CWD`) and takes the ask by renaming it to
@@ -1624,12 +1644,16 @@ the end of a Codex session is not observable — when it is done, finish to free
 end is not observable`. Hooks for these runtimes are not installed or read.
 
 **Hermes Agent** (`runtime::hermes`), observed with Hermes Agent 0.18.2 and read from
-its source:
+its source, and, where it names Hermes 0.23.2, observed with Hermes Agent 0.23.2 in the
+release's conformance trial (2026-12-02 and 03):
 - **The sign.** `hermes chat --worktree` makes `<root>/.worktrees/hermes-<8 hex>` on a
   new branch `refs/heads/hermes/hermes-<same 8 hex>` (lowercase hex), and locks it at
   once with `hermes pid=<pid>`, its own process, with no start time. Both the path Git
   lists and the branch must match. `hermes -z` ignores `--worktree`. Hermes also adds
-  `.worktrees/` to the checkout's `.gitignore`.
+  `.worktrees/` to the checkout's `.gitignore`. Hermes 0.23.2 makes the same place and
+  branch, and adds the same line, but locks the worktree `hermes pid=<pid> db=<path>`,
+  `<path>` being its session store (`~/.hermes/state.db` in the trial). Since 0.6.0
+  Dispatch reads the pid from either form, and nothing else from the lock.
 - **Registration** follows Claude's rules, with that lock in place of `claude session`:
   a worktree there on the first scan is listed, not tracked; a later one locked by a
   running process is registered with that process, one whose process is gone is
@@ -1644,17 +1668,28 @@ its source:
 - **Liveness** ("Liveness from the session lock", below): the pid alone could be
   recycled, so the process counts as running only if it started no later than the
   worktree's `.git` file was written (plus 1 s for `ps`'s resolution). One that started
-  later is gone; an unreadable time is `Unknown`. Hermes removes its worktree as its
-  process exits, and Dispatch usually notes the removal first, by the hook or the fast
+  later is gone; an unreadable time is `Unknown`. Hermes 0.18.2 removes its worktree as
+  its process exits, and Dispatch usually notes the removal first, by the hook or the fast
   loop; the process it recorded is then followed by its exact identity until it is gone,
-  and the session ends `process_gone`, with or without the hook.
-- **It vanishes.** When the session ends, Hermes runs its `on_session_finalize` hooks,
-  then unlocks the worktree, runs `git worktree remove --force` and `git branch -D`,
-  uncommitted changes and all. It keeps the worktree only when it holds commits on no
-  remote-tracking ref; a repository with no remote-tracking refs counts as having none,
-  so even committed work goes. Hermes is the one entry of `VANISHING_WORKTREES`, so the
-  fast loop keeps its Work's `delta-live.patch` fresh, and a removal Dispatch did not
-  hear about leaves the last-seen Δ ("Workspace removal", above).
+  and the session ends `process_gone`, with or without the hook. When Hermes 0.23.2 keeps
+  its worktree (below), the lock still names the exited pid, so the session ends
+  `process_gone` through the lock.
+- **It vanishes** (Hermes 0.18.2). When the session ends, Hermes runs its
+  `on_session_finalize` hooks, then unlocks the worktree, runs `git worktree remove
+  --force` and `git branch -D`, uncommitted changes and all. It keeps the worktree only
+  when it holds commits on no remote-tracking ref; a repository with no remote-tracking
+  refs counts as having none, so even committed work goes. Hermes is the one entry of
+  `VANISHING_WORKTREES`, so the fast loop keeps its Work's `delta-live.patch` fresh, and a
+  removal Dispatch did not hear about leaves the last-seen Δ ("Workspace removal",
+  above).
+- **It may stay** (Hermes 0.23.2). At `/exit` from the interactive chat, with uncommitted
+  changes in the worktree, Hermes 0.23.2 asked "This worktree has uncommitted changes",
+  with Keep the default. Kept, it printed
+  `⚠ Worktree has uncommitted changes, keeping: <path>` and left the worktree, its branch,
+  the changes and its lock, which still names the exited pid. Dispatch saw the session's
+  end through that lock (`runtime.session_ended`, reason `process_gone`, once the pid was
+  gone), and the owner finished the Work by consent and ran its checks: one Work, and no
+  `workspace_removed`. The other answers to the question were not tried.
 - **The hooks.** `dispatch setup` (its Hooks step, or Runtime integrations → `Install
   the Hermes hook`) appends one block to `~/.hermes/config.yaml` (`$HERMES_HOME/config.yaml`
   when that is set). Since 0.5.0 it holds three hooks: `pre_llm_call` delivers notes and
@@ -1677,7 +1712,9 @@ its source:
 
   - The screen asks `Hermes: keep its sessions' changes and deliver Dispatch's notes?`,
     and says the hooks go at the end of the file with a backup and that Hermes asks you to
-    allow them at its next start. *Show exactly what changes* prints that block and the
+    allow them at its next start. With Hermes 0.23.2's interactive chat the hooks do
+    neither, since they run in its gateway, where the hook cannot tell which worktree a
+    session works in (below). *Show exactly what changes* prints that block and the
     path, and focus is on Skip. The file is only read (to find a top-level `hooks:` key
     and to check the block reads back as written), never rewritten: the block is appended after a backup beside the file
     (`config.yaml.dispatch-backup-<time>`), and every other byte is kept. A config that
@@ -1712,7 +1749,12 @@ its source:
     binary moves, Hermes asks again.
   - The timeout is Hermes's most, 300 s, which covers the minute keeping a removed
     worktree's Δ may wait for its registration and the minute it may wait for the Work's
-    lock. Hermes waits for the hook before it removes the worktree.
+    lock. Hermes 0.18.2 waits for the hook before it removes the worktree.
+  - Hermes 0.23.2 runs these hooks in its gateway, which it starts by itself and which
+    runs the interactive chat's turns: in the trial, Hermes's log shows the three hooks
+    registered as the gateway started, in lines that name no process. What they deliver
+    doesn't reach the session ("Delivery by session", Hermes, above), and the session-end
+    hook recorded nothing in the trial (below).
 - **`pre_llm_call`** runs before each model call. `dispatch hook hermes` reads the event's
   name from the start of the payload, which carries the whole conversation and grows past
   the hook's 64 KiB input limit in a long session, and takes the rest of stdin unread. It
@@ -1743,6 +1785,10 @@ its source:
     or removed before a scan, is not kept.
   - It prints nothing. On an error it exits 1 with the reason on stderr; Hermes only logs
     it and removes the worktree anyway, and the last-seen Δ is what remains.
+  - That is Hermes 0.18.2. Hermes 0.23.2 runs the hook in its gateway, not in the process
+    that holds the lock, and its `TERMINAL_CWD` is not the worktree, so the hook's
+    conditions above don't hold. In the trial it recorded no removal and no end: the
+    session's end came through the lock ("It may stay", above).
 
 ### Liveness from the session lock
 
@@ -2038,10 +2084,15 @@ directory, exactly as it already refuses any newer schema.
 - A worktree removed while its finish by consent runs: the runtime's removal waits up
   to 60 s for the finish, then fails, and the worktree stays. Its changes were already
   kept when the finish began.
-- Asks to catch up reach only live Claude Code and Hermes Work whose S0 a merge can
-  move, and only for a declaration-level break. An idle Claude Code session is woken only
-  while its last turn's waiter lives (8 hours); after that, and always for Hermes, the
-  ask waits for the session's next turn. An ask is not delivered when a session starts.
+- Asks to catch up reach only live Claude Code and Hermes 0.18.2 Work whose S0 a merge
+  can move, and only for a declaration-level break. An idle Claude Code session is woken
+  only while its last turn's waiter lives (8 hours); after that, and always for Hermes,
+  the ask waits for the session's next turn. An ask is not delivered when a session
+  starts.
+- Notes, asks to catch up and an orchestrating session's messages don't reach Hermes
+  0.23.2 sessions, whose turns and hooks run in Hermes's gateway, and Hermes 0.23.2 is
+  not an orchestrator ("Delivery by session", Hermes, above, and
+  [orchestrating.md](orchestrating.md)).
 - "Waiting on you" comes only from Claude Code's hooks. A `turn ended` mark clears at
   the first transcript write more than 10 s after it, so a prompt typed within those
   10 s clears it only at the agent's next write; a person's own `Stop` hook slower
@@ -2052,13 +2103,15 @@ directory, exactly as it already refuses any newer schema.
   liveness-only.
 - Discovery recognizes only Claude Code's, Codex's, Cursor Agent's and Hermes Agent's
   worktrees, and liveness reads only a `claude session …`, `claude agent …` or `hermes
-  pid=` lock. Claude's were observed with Claude Code 2.1.296 on macOS: a session's, a
-  background session's (`claude --bg --worktree`, a `claude session` lock) and a
-  subagent's; the format on Linux was not. Codex's marker and
-  Cursor's location were observed with Codex 0.155.1 and Cursor Agent 2026.10.14 on
-  macOS, and Hermes's place, branch, lock and hook with Hermes Agent 0.18.2 on macOS,
-  in one confirming session. The end of a Codex or Cursor session is not observable.
-  There is no process scanning or association by working directory.
+  pid=` lock (with or without Hermes 0.23.2's ` db=<path>`). Claude's were observed with
+  Claude Code 2.1.296 on macOS: a session's, a background session's (`claude --bg
+  --worktree`, a `claude session` lock) and a subagent's; the format on Linux was not.
+  Codex's marker and Cursor's location were observed with Codex 0.155.1 and Cursor Agent
+  2026.10.14 on macOS, and Hermes's place, branch, lock and hook with Hermes Agent 0.18.2
+  on macOS, in one confirming session. Hermes 0.23.2's place, branch, lock, exit and end
+  through the lock were observed on macOS in the release's conformance trial, in one
+  session with `hermes chat --worktree`. The end of a Codex or Cursor session is not
+  observable. There is no process scanning or association by working directory.
 - Subagents ("Subagents", above) are Work only for Claude Code, and only with `isolation:
   worktree`. Further limits:
   - **When the parent merges a subagent's branch,** the change lands once, never twice,
@@ -2117,11 +2170,12 @@ directory, exactly as it already refuses any newer schema.
 - **A subagent resumed with `SendMessage` writes no lock.** So a Work whose only session is
   discovery's `lock:agent-<id>` gets nothing until that subagent starts again. That is
   possible only when an earlier Dispatch's hooks missed its `SubagentStart`.
-- Hermes's exact capture covers only the CLI's shutdown. Its TUI (`--tui`) and `/new`
-  fall back to the last-seen Δ, which misses changes made after the last pass. Without
-  the hook, a tick that falls between Hermes's `git worktree unlock` and its removal
-  ends the session as `lock_released` while Hermes still runs; it is still an end,
-  and the process is let go.
+- Hermes 0.18.2's exact capture covers only the CLI's shutdown. Its TUI (`--tui`) and
+  `/new` fall back to the last-seen Δ, which misses changes made after the last pass.
+  Without the hook, a tick that falls between Hermes's `git worktree unlock` and its
+  removal ends the session as `lock_released` while Hermes still runs; it is still an
+  end, and the process is let go. Hermes 0.23.2's interactive chat runs the hook in its
+  gateway, where its conditions don't hold ("What `on_session_finalize` does", above).
 - `mid_run: stop` does not apply to attached work in this version; a `Stop` verdict on
   attached work is recorded, not enforced.
 - One workspace holds exactly one active attached Work; there is no per-process

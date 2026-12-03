@@ -637,7 +637,7 @@ verdict on attached work is only ever recorded, never enforced against the agent
 ## When your agent orchestrates others
 
 An orchestrating agent connected through `dispatch mcp` sees the project's Work, waits
-on it, launches the agents you allowed on tasks it gives, sends live Claude Code and
-Hermes workers messages, and gets what `dispatch accept` would land, with the exact
-command for you to type. No tool lands anything. [Orchestrating agents](orchestrating.md)
-walks through it.
+on it, launches the agents you allowed on tasks it gives, sends live Claude Code workers
+messages, and gets what `dispatch accept` would land, with the exact command for you to
+type. No tool lands anything. Hermes 0.23.2 is not an orchestrator in 0.6.0, and its
+sessions don't get messages. [Orchestrating agents](orchestrating.md) walks through it.

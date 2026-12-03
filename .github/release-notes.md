@@ -6,9 +6,7 @@ it: you launched the workers, read their screens, typed their follow-ups and ask
 was ready.
 
 In 0.6.0 your orchestrating agent does that through Dispatch's MCP server, `dispatch
-mcp`, from Claude Code, Codex, Cursor or Hermes [[C2: keep Hermes here only if its MCP
-cells pass on the release build; otherwise say it is registered but not yet tried as an
-orchestrator]]:
+mcp`, from Claude Code, Codex or Cursor:
 
 - it sees every Work in the project, with its verdict, what waits on you and what is ready
   for review (`work`, `status`);
@@ -16,10 +14,13 @@ orchestrator]]:
   polling (`wait`);
 - it launches the agents you allowed, each on a task it gives, as native runs in their own
   snapshots of the project (`start`);
-- it tells a live Claude Code or Hermes worker something, relayed verbatim through the
-  hooks that already carry Dispatch's notes (`send`);
+- it tells a live Claude Code worker something, relayed verbatim through the hooks that
+  already carry Dispatch's notes (`send`);
 - it gets what can land, in order and why, with the exact `dispatch accept` command for
   you to type (`propose_landing`).
+
+Setup connects Hermes too, but Hermes 0.23.2 is not an orchestrator in 0.6.0: it starts
+`dispatch mcp` in its gateway, outside the project, so the server serves the wrong folder.
 
 No tool lands anything: landing stays yours. In `dispatch setup` you can connect the
 server to your agents and allow, per project, which agents an orchestrator may launch,
@@ -131,15 +132,21 @@ new guide is `docs/orchestrating.md`.
   `codex-mcp-client`, Cursor `Cursor`). Nothing is trimmed, wrapped or cut: a message
   that does not fit in one delivery of 8,000 characters, as Claude Code counts them, with
   its label, is refused.
-- **Where.** A Claude Code session or subagent, or a Hermes session, whose Work is in
-  progress and whose session is open. It comes through the inbox and hooks that carry
-  Dispatch's notes, after any notes waiting there, once, and only to a session of that
-  Work: one the Work records or, in the interactive Claude Code CLI, one its worktree's
-  own Claude Code lock names. It comes with the result of the session's next tool call,
-  from its waiter within about a second when an idle Claude Code session has one, or
-  before Hermes's next turn. `send` answers which: `next_tool_call`, `waiter` or
-  `next_turn`. For Work whose one open session is discovery's, found by its lock, `send`
+- **Where.** A Claude Code session or subagent whose Work is in progress and whose session
+  is open. It comes through the inbox and hooks that carry Dispatch's notes, after any
+  notes waiting there, once, and only to a session of that Work: one the Work records or,
+  in the interactive Claude Code CLI, one its worktree's own Claude Code lock names. It
+  comes with the result of the session's next tool call, or from its waiter within about a
+  second when an idle Claude Code session has one. `send` answers which: `next_tool_call`
+  or `waiter`. For Work whose one open session is discovery's, found by its lock, `send`
   answers `next_tool_call`; an idle session's waiter can still bring it sooner.
+- **Not to Hermes 0.23.2 sessions.** For a Hermes session's Work, `send` accepts the
+  message and answers `next_turn`, for the hook that runs before the session's next turn.
+  But Hermes 0.23.2 runs a session's turns and hooks in its gateway, where the hook cannot
+  tell which worktree a turn belongs to. So the message waits in Dispatch's inbox and is
+  recorded `message.expired` when the Work ends, and notes and asks to catch up don't reach
+  those sessions either. Hermes 0.18.2 got notes and asks through the same hooks in
+  0.5.0's trials; messages were not tried with it.
 - **Refused** for Codex, Cursor and native runs (`No hook carries messages to Codex.`), for
   Work that is finished or closed, whose session ended or whose workspace was removed, and
   for a subagent that stopped, which is not woken; and, after waiting up to 5 s as typed
@@ -266,6 +273,9 @@ name and value, and a row is printed again when only a new key changes.
 - An empty `CLAUDE_CONFIG_DIR` counts as unset. Setup put Claude Code's hooks in
   `settings.json` in the current directory before.
 - Two backups of Hermes's `config.yaml` made in the same second no longer share a name.
+- Hermes Agent 0.23.2 sessions in their own worktrees were listed, not tracked: Hermes
+  0.23.2 locks the worktree `hermes pid=<pid> db=<path>`, and Dispatch read only
+  `hermes pid=<pid>`. They are now Work, and a session's end is seen through its lock.
 - A Work's `metadata.json` and `events.jsonl` no longer go back to an older state when a
   read and a write cross. Finishing Work now commits its finished state and its finish
   event as one: a failure between them no longer leaves the Work finished with no finish
@@ -284,15 +294,78 @@ name and value, and a row is printed again when only a new key changes.
 This release's second wave of work was orchestrated through the candidate's own `dispatch
 mcp`, by one Claude Code session, with the person approving each landing.
 
-- **Proven on itself:** [[C2: hand steps per landed Work (0.5.0: 5.5), hand-orchestration
-  failures (0.5.0: 8) and screen polls in wave 2, from the integrator's record]].
-- **`wait`:** [[C2: the time from a finish, and from a needs-input, to `wait`'s answer, and
-  an idle `wait`'s CPU, on the release build, with the load]].
-- **MCP conformance** (`docs/harness-conformance.md`, "MCP cells"): [[C2: per harness, the
-  connect, start, wait, send and proposal cells, with an orchestrator driving two workers
-  from task to proposal; Claude Code also through worktree subagents]].
-- **Counts from the documented queries:** [[C2: this build's notes, asks and batches, as
-  0.5.1's notes give them]].
+- **Proven on itself:** in that wave 13 Works landed, each by id once the person approved
+  it, none in a batch.
+  - **Hand steps.** 0.5.0 counted four kinds of hand step done to its workers (launches,
+    prompt deliveries, typed answers and ends): 5.5 per landed Work. In this wave none was
+    done to a worker, 0 per landed Work, or 9 (0.69) if a hand `dispatch finish` counts as
+    an end: nine subagent Works needed one because Claude Code kept their worktree's lock
+    after the subagent's reply ended. Counting the orchestrator as the one session typed
+    into, the same four kinds came to 55, 4.23 per landed Work, or 63 (4.85) with the
+    messages the log left unnumbered.
+  - **Only those figures compare with 0.5.0's 5.5,** which left out landing, CI, rebuilds
+    and the person's decisions. With those, the log numbers 81 hand steps, 6.23 per landed
+    Work, and records 124 to 127 with the unnumbered ones, 9.54 to 9.77.
+  - **Hand-orchestration failures:** 5 (0.5.0: 8), 4 to 9 with the ambiguous cases.
+  - **Screen polls of workers:** 0. The orchestrator's own pane was checked 78 times for a
+    permission prompt.
+  - **After the wave,** the Hermes lock fix above, found by the conformance trial, was
+    orchestrated the same way and landed by id: 2 more messages to the orchestrator, and
+    no hand step to its worker.
+- **`wait`:** timed from the event that ended a wait to the orchestrating harness's record
+  of the answer, so each harness's own overhead is in the figure.
+  - **After a finish:** 0.02 to 0.53 s in Claude Code's five answers; 0.10 s with Codex,
+    in its one answer to a finish during the call (its other finish came 0.93 s before the
+    call, so it measures no wait); and 0.96 and 1.23 s with Cursor Agent, whose record times
+    carry 1.7 to 2.1 s of its own around each call, an unknown part of it in these two
+    figures. On the release build, 10 scripted finishes of stand-in Work, at a random
+    phase, were answered in 0.012 to 0.507 s, median 0.261 s: `wait` looks for a change
+    every 500 ms.
+  - **After a needs-input:** 9.2 and 8.8 s, the two recorded, both with Claude Code. The
+    owner records a hook's needs-you mark only on its main tick, every
+    `coherence.poll_secs` (10 s by default), and `wait` sees it at its next 500 ms look
+    after that. So `wait` misses the aim of answering within 2 s of a needs-input; finishes
+    meet it. Recording hook marks on the owner's 1 s pass is a later change.
+  - **Idle:** a 300 s `wait` in a project with no Work used 0.05 s of CPU in a 270 s
+    window, about 0.02% of one core, with a 1-minute load of 1.8 to 3.1. That is small
+    but measurable, so short of the aim that an idle `wait` use no measurable CPU. With
+    Work in progress it also checks each Work's `events.jsonl`, which was not measured.
+    The owner used 0.57 s in the same window, not counting its `git` children, which were
+    not measured either.
+- **MCP conformance** (`docs/harness-conformance.md`, "MCP cells"), on the release build,
+  each orchestrator in print mode, told to use only Dispatch's tools (Claude Code had no
+  others), driving two workers from task to proposal. Claude Code 2.1.296 passed every
+  cell, with a live session and a native run as workers, and with worktree subagents,
+  which its Agent tool starts: each message came once, by the idle session's waiter within
+  a second of being written, or with the subagent's next tool call. Codex 0.170.0 and
+  Cursor Agent 2026.12.02 passed connect, start, wait and the proposal, and `send` refused
+  them, since no hook carries messages to them. Cursor Agent updated itself as its
+  orchestrator started, and every `start` was refused until `dispatch setup` allowed
+  launches again, as the consent requires. Hermes 0.23.2 connected and listed the six
+  tools, but could not orchestrate: its gateway's `dispatch mcp` served the home folder.
+  As a worker under a Claude Code orchestrator, its session was Work, its end was seen and
+  its result was proposed, but the message sent to it was not delivered. No proposal
+  landed anything.
+- **Counts from the documented queries** (`docs/queries/notes-measured.sql`,
+  `catchup-measured.sql`, `batches-measured.sql` and `interactions-measured.sql`) on the
+  state that orchestrated this release's work, as of 2026-12-03 03:26 UTC: 61 Works
+  recorded since 2026-11-23, every one by a build that reports 0.5.1. "Followed by" means
+  recorded later, not caused by, and agreement is only with Dispatch's own later verdict,
+  never a human judgment.
+  - **Notes:** 21 delivered, all by `PostToolUse`, to 11 Works; 0 unsettled. Dispatch's own
+    next verdict on the Work was REFRESH after 5, the only agreement measured, and CONTINUE
+    after 6; 10 have no later verdict. 10 were followed by a change at the target the note
+    named, and 9 by the Work's S0 moving.
+  - **Catch-up:** 2 asks written, naming 2 landings and 12 symbols, no file; none
+    delivered: both expired when the Work's S0 moved first.
+  - **Batches:** 2 landed: 2 results of 2 and 3 of 3, each with one merged-check run and no
+    bisection. 20 Works landed in all, 5 of them in those batches, behind 17 approvals.
+  - **Suite runs:** 58 for 20 landed Works, 2.9 per landed Work (0.5.1: 1.67), counting the
+    runs of every Work, landed or not, as 0.5.1 did; and 4 reuses of a recorded pass.
+  - **Interactions:** 20 landings listed 26 other Works, and all 26 outcomes are scorable.
+    Dispatch's own next verdict on the other Work was REFRESH or STOP for 2 of the 3 the
+    landing predicted (same declaration 2 of 2, uses 0 of 1), and for 0 of the 23 it did
+    not. That verdict is not a confirmed conflict.
 
 Nothing here says tokens, minutes or money were saved.
 
@@ -316,6 +389,9 @@ Nothing here says tokens, minutes or money were saved.
 - Task splitting. Your orchestrator splits the task; Dispatch never does.
 - Landing, refresh or retry by an agent, and stopping a run through `dispatch mcp`.
 - Messages to Codex, Cursor or native runs mid-run: no hook carries them.
+- Hermes 0.23.2 as an orchestrator, and notes, asks to catch up and messages to its
+  sessions: it runs MCP servers, turns and hooks in its gateway, outside the project and
+  the session's worktree.
 - Waking a subagent that stopped, and a waiter for a Claude Code session wrapped by
   `dispatch attach -- claude`: its message comes at its next tool call or start.
 - Tracking Hermes's `delegate_task` children apart from their parent: they share its
@@ -325,8 +401,8 @@ Nothing here says tokens, minutes or money were saved.
 - A launch consent that pins an agent profile of yours in `resources.yml`: it pins the
   project's command and checks.
 
-Production code under `src/`, excluding `#[cfg(test)]` items, grew by 2,966 non-blank lines
-since 0.5.1 (2,456 without comment lines), against an estimate of 900 to 1,300 for the
+Production code under `src/`, excluding `#[cfg(test)]` items, grew by 2,978 non-blank lines
+since 0.5.1 (2,461 without comment lines), against an estimate of 900 to 1,300 for the
 connector before the work began:
 - the server and its six tools, 1,076 of them (958);
 - setup, with its two new steps, its last screen and its short screens, 603 (540);
@@ -336,8 +412,8 @@ connector before the work began:
   message, 184 (127);
 - the launch consent, 114 (96);
 - wave 2's other fixes (snapshots, projections, one spawn at a time and smaller ones),
-  127 (84);
+  139 (89);
 - and the rest, the command line, `watch`'s rows, the owner and small changes elsewhere,
   95 (70).
 
-Site impact: new command `dispatch mcp`, a local MCP server for one project whose six tools (`work`, `status`, `wait`, `start`, `send`, `propose_landing`) see, wait on and launch Work and relay messages, and none of which lands; `dispatch setup`'s screens are shorter, each a question with its full text a Show row away, focus stays on a toggled row and every choice says in one line what it did; its flow is 0.5.1's (checks, check consent, Claude Code's hooks, Hermes's hooks), and a new last screen, `This project is set up. Dispatch watches it in the background.`, replaces "Project setup is ready" with the rows `Done`, `Connect your agents to Dispatch…` (Claude Code, Codex, Cursor and Hermes, for your user), `Let an orchestrator start agents here…` (per project: which agents and how many native runs at once, the `--allow-unsafe-local` acknowledgement for them) and `Agents Dispatch launches…`, and Esc there says whether Dispatch still watches the project; Runtime integrations lists and removes Dispatch's MCP server; `dispatch accept <id>` refuses a result whose own checks failed or were inconclusive when the merged result is the Work's own tree, with a new line (`<id> was not applied: its own checks failed, and the merged result is the Work's own tree, so they are its checks. …`) and the next step `dispatch show <id>`, then `dispatch reject <id>`, which `finish` and `check` now give for such a result in place of `dispatch accept`; `status --json` and `run --json` gain `final_message`; `dispatch mcp --help` ends "…; only you land Work, with dispatch accept"; `watch --json` work objects gain `task`, `workspace`, `subagent`, `files_changed`, `ready_for_review` and `asked_to_catch_up`; the claims gain launches by an orchestrator under that consent and an orchestrator's messages relayed verbatim under a label to live Claude Code and Hermes sessions; notes, messages and asks go only to a session of the Work they are for (one the Work records or, in the interactive Claude Code CLI, one its worktree's Claude Code lock names), and a Claude Code compaction no longer registers a session where its shell is; the limits' "never launches" holds for the watcher, not for `dispatch mcp`'s `start`.
+Site impact: new command `dispatch mcp`, a local MCP server for one project whose six tools (`work`, `status`, `wait`, `start`, `send`, `propose_landing`) see, wait on and launch Work and relay messages, and none of which lands; `dispatch setup`'s screens are shorter, each a question with its full text a Show row away, focus stays on a toggled row and every choice says in one line what it did; its flow is 0.5.1's (checks, check consent, Claude Code's hooks, Hermes's hooks), and a new last screen, `This project is set up. Dispatch watches it in the background.`, replaces "Project setup is ready" with the rows `Done`, `Connect your agents to Dispatch…` (Claude Code, Codex, Cursor and Hermes, for your user), `Let an orchestrator start agents here…` (per project: which agents and how many native runs at once, the `--allow-unsafe-local` acknowledgement for them) and `Agents Dispatch launches…`, and Esc there says whether Dispatch still watches the project; Runtime integrations lists and removes Dispatch's MCP server; `dispatch accept <id>` refuses a result whose own checks failed or were inconclusive when the merged result is the Work's own tree, with a new line (`<id> was not applied: its own checks failed, and the merged result is the Work's own tree, so they are its checks. …`) and the next step `dispatch show <id>`, then `dispatch reject <id>`, which `finish` and `check` now give for such a result in place of `dispatch accept`; `status --json` and `run --json` gain `final_message`; `dispatch mcp --help` ends "…; only you land Work, with dispatch accept"; `watch --json` work objects gain `task`, `workspace`, `subagent`, `files_changed`, `ready_for_review` and `asked_to_catch_up`; the claims gain launches by an orchestrator under that consent and an orchestrator's messages relayed verbatim under a label to live Claude Code sessions, not to Hermes 0.23.2's; the claims' notes and catch-up asks to live Hermes sessions, the agents page's hooks line ("hooks now also deliver notes", from 0.4.18) and `product.ts`'s `addsLittleWhen` ("tells a live Claude Code or Hermes session"), name Hermes 0.18.2, and don't reach Hermes 0.23.2's, whose hooks run in its gateway; Hermes 0.23.2 is not an orchestrator in 0.6.0; notes, messages and asks go only to a session of the Work they are for (one the Work records or, in the interactive Claude Code CLI, one its worktree's Claude Code lock names), and a Claude Code compaction no longer registers a session where its shell is; the limits' "never launches" holds for the watcher, not for `dispatch mcp`'s `start`.

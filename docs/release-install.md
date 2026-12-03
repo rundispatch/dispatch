@@ -167,6 +167,11 @@ No migration; the schema stays at 24. Existing records are not rewritten.
     ([coherence.md](coherence.md#the-accept-path)).
   - **Notes, messages and asks** go only to a session of the Work they are for, and a
     Claude Code compaction registers nothing ([attach.md](attach.md#notes-to-live-agents)).
+  - **Hermes 0.23.2 sessions** in their own worktrees, locked
+    `hermes pid=<pid> db=<path>`, are now Work, and their end is seen through the lock.
+    Two limits: notes, asks to catch up and messages don't reach them, since Hermes 0.23.2
+    runs their turns and hooks in its gateway, and Hermes 0.23.2 is not an orchestrator
+    ([attach.md](attach.md#work-that-appears-without-hooks)).
 
 ### Upgrading to 0.5.1
 

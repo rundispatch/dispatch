@@ -775,7 +775,7 @@ removed when it exits.
 
 **Notes.** Since 0.4.18 the owner also turns `SameDeclaration`, `Uses` and
 `TextualOverlap` interactions, and landings that had one with a Work, into a note
-for that Work's live Claude Code or Hermes session, in fixed text
+for that Work's live Claude Code or Hermes 0.18.2 session, in fixed text
 (`coherence::notes`; "Notes to live agents" in [attach.md](attach.md)). A
 file-level interaction never makes a note. The note changes no verdict.
 

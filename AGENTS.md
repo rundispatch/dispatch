@@ -33,10 +33,10 @@ elsewhere, weak facts for paths named only in test code or in files without symb
 support (the merged checks decide those at accept), an advisory mid-run watcher on
 native runs, advisory interactions between unintegrated Work while a project is
 watched, notes in fixed text about those interactions and about landings, delivered
-to live Claude Code and Hermes sessions through their hooks, and an S0 for attached
+to live Claude Code and Hermes 0.18.2 sessions through their hooks, and an S0 for attached
 Git Work that follows the agent's merge or rebase of a recorded source, with an
 ancestry proof. Since 0.5.0 it also includes a catch-up ask in fixed text, once per
-landing, through those hooks, to a live Claude Code or Hermes agent whose Work uses a
+landing, through those hooks, to a live Claude Code or Hermes 0.18.2 agent whose Work uses a
 declaration the landing changed the signature of or removed, or changes a declaration
 the landing changed; batch landing, where `dispatch accept` without an ID lands the
 ready results of a Git project that can land together, a change before what uses it,
@@ -191,7 +191,7 @@ Each clause is recorded and bounded, and arrives with the release that ships it.
 - **S0 follows integration** (approved 2026-11-04, arrives with 0.4.18). S0 moves only with
   an ancestry proof against a recorded source; every earlier (S0, Δ) stays recomputable.
 - **Catch-up** (approved 2026-11-09, arrives with 0.5.0). When Work lands a change to the
-  signature of a declaration that live Claude Code or Hermes Work uses, removes such a
+  signature of a declaration that live Claude Code or Hermes 0.18.2 Work uses, removes such a
   declaration, or changes a declaration that Work also changes, Dispatch asks that Work's
   agent once, in fixed text, through its runtime's hooks, to commit its work, merge the
   recorded commit that holds the landing, update what uses it and run the project's

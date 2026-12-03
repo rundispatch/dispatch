@@ -25,8 +25,9 @@ it changes, ticked when the agent lacks Dispatch's server. Choose *Connect*. Foc
 on *Back*, and *Show exactly what changes* prints exactly what is run or written for each
 agent, then the same screen returns.
 
-This is for your user, in every project. An agent starts `dispatch mcp` in the project it
-works in, and the server serves that project.
+This is for your user, in every project. Claude Code, Codex and Cursor Agent start
+`dispatch mcp` in the project they work in, and the server serves that project. Hermes
+0.23.2 does not (below).
 
 - **Claude Code:** setup runs Claude Code's own CLI,
   `claude mcp add --scope user dispatch -- <dispatch> mcp`, which writes `.claude.json`
@@ -39,7 +40,11 @@ works in, and the server serves that project.
 - **Hermes:** a marked `mcp_servers:` block at the end of `config.yaml` (in
   `$HERMES_HOME`, else `~/.hermes`). If the file already has an `mcp_servers:` key,
   Dispatch leaves it alone, and *Show exactly what changes* gives the lines to add under
-  it.
+  it. Hermes 0.23.2 then lists Dispatch's six tools, but it is not an orchestrator in
+  0.6.0: it starts MCP servers in its gateway, whose working directory is not your
+  project, so `dispatch mcp` serves the wrong folder. In the release's conformance trial
+  it served the home folder, `work` said nothing watched it, and every `start` was
+  refused.
 
 `<dispatch>` is the absolute path of the `dispatch` you ran setup with, and `--state-dir
 <dir>` comes before `mcp` when your state is not `~/.dispatch`, so the server reads the
@@ -89,6 +94,19 @@ the consent, change it or remove it: the screen opens with its agents ticked and
 *Remove* row, and names any agent that changed, `Changed since you allowed launches, so
 not launched until you allow them again: <agents>.`
 
+The executable is the file the agent's command resolves to, so an agent that updates
+itself into a new place changes it. Cursor Agent can update itself at launch, as it did
+in the release's conformance trial: its command resolved to
+`~/.local/share/cursor-agent/versions/<version>/cursor-agent`, and once it had updated
+itself, every `start` of it was refused:
+
+```text
+This project's command or checks for Cursor changed since the person allowed launches; ask them to allow it again with `dispatch setup`.
+```
+
+`dispatch setup` then named Cursor on its screen, as above, and once launches were allowed
+again for the new executable, `start` launched it.
+
 The cap counts what is running, your own native runs included. A run waiting on you, for
 an answer or for your review, holds no place.
 
@@ -132,15 +150,24 @@ An orchestrating session's loop is a few calls, each answered with JSON.
      - Hermes was not measured.
 
      A client that allows longer may ask for up to 900.
-4. **`send {id, text}`** tells a live worker something: a Claude Code session or subagent,
-   or a Hermes session. The worker gets it exactly as written, under `Message from the
-   orchestrating session (<client>):`.
-   - **When:** after its next tool call; within about a second when it is an idle Claude
-     Code session whose waiter waits; or before Hermes's next turn. The answer's
-     `delivered_by` says which.
+   - **How soon.** `wait` looks for a change every 500 ms, so a finish comes within about
+     half a second of being recorded (0.012 to 0.507 s in 10 scripted finishes on the
+     release build). A needs-you comes later: the owner records a session's mark only on
+     its main tick, every `coherence.poll_secs` (10 s by default), and in the release's
+     conformance trial `wait` answered 9.2 and 8.8 s after Claude Code's hook made it.
+4. **`send {id, text}`** tells a live worker something: a Claude Code session or
+   subagent. The worker gets it exactly as written, under `Message from the orchestrating
+   session (<client>):`.
+   - **When:** after its next tool call, or within about a second when it is an idle
+     Claude Code session whose waiter waits. The answer's `delivered_by` says which.
    - **Refused** for Codex, Cursor and native runs, which no hook carries messages to, and
      for Work that is finished or closed, a session that ended and a subagent that
      stopped.
+   - **Hermes 0.23.2 sessions don't get messages.** For a Hermes session's Work, `send`
+     accepts the message and answers `next_turn`, for the hook that runs before the
+     session's next turn. But Hermes 0.23.2 runs a session's turns and hooks in its
+     gateway, where the hook cannot tell which worktree a turn belongs to, so the message
+     waits in Dispatch's inbox and is recorded `message.expired` when the Work ends.
    - **Busy Work.** While Dispatch is recording something on the Work, for example for a
      moment just after it appears, `send` waits for it, up to 5 seconds, as typed commands
      do. It then judges the Work again under its lock: a Work that finished or closed,
@@ -165,11 +192,12 @@ An orchestrating session's loop is a few calls, each answered with JSON.
 `status {id}` gives one Work in full, as `dispatch status <id> --json` prints it, when a
 row is not enough.
 
-A verdict is information for your orchestrator, not an order. A Claude Code or Hermes
-worker in a session of its own also hears Dispatch's notes while it runs, and its ask to
-catch up once a landing changes what it relies on. A native run that `start` launched
-hears neither. A REFRESH or STOP on a finished result is yours to act on, with `dispatch
-refresh`, `dispatch close` or `dispatch reject`.
+A verdict is information for your orchestrator, not an order. A Claude Code worker in a
+session of its own also hears Dispatch's notes while it runs, and its ask to catch up
+once a landing changes what it relies on, as Hermes 0.18.2 sessions did in 0.5.0's
+trials. A native run that `start` launched hears neither, and nor does a Hermes 0.23.2
+session, for the reason above. A REFRESH or STOP on a finished result is yours to act
+on, with `dispatch refresh`, `dispatch close` or `dispatch reject`.
 
 ## Landing stays with you
 
@@ -198,6 +226,9 @@ you the exact command, and nothing else does it for you.
   again, and `dispatch refresh` stays a command you type.
 - **Messages to Codex, Cursor or native runs.** No hook carries them. A native run gets
   its task and nothing more.
+- **Hermes 0.23.2 as an orchestrator, and notes, asks and messages to its sessions.** It
+  runs MCP servers, turns and hooks in its gateway, outside the project and the session's
+  worktree.
 - **Waking a subagent that stopped.**
 - **A daemon, a socket or a network listener.** The server is a stdio child of your
   agent's runtime, for one project, and uploads nothing.
