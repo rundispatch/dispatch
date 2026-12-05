@@ -9,9 +9,9 @@
 use std::{
     fs,
     io::Write,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -47,13 +47,58 @@ fn since_written(path: &Path) -> Duration {
         .unwrap()
 }
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     worktree: PathBuf,
     state: PathBuf,
     /// Held, the project counts as watched with no owner running.
-    watched: Option<fs::File>,
+    watched: Option<Held>,
+    reaper: Child,
+}
+
+/// The serve lock `hold_watch` took. Dropped, it unlocks, as Dispatch's
+/// `OperationLock` does, before its descriptor closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -102,6 +147,7 @@ impl Project {
             worktree: fs::canonicalize(root.join(".claude/worktrees/x")).unwrap(),
             state: temp.path().join("state"),
             watched: None,
+            reaper: reaper(temp.path()),
             _temp: temp,
         };
         project.hold_watch();
@@ -111,23 +157,6 @@ impl Project {
     fn serve_lock(&self) -> PathBuf {
         let key = hex::encode(Sha256::digest(self.root.to_string_lossy().as_bytes()));
         self.state.join("locks").join(format!("serve-{key}.lock"))
-    }
-
-    /// Let go of the project's serve lock. A process another test forked
-    /// meanwhile holds it with us until it execs, which a loaded machine
-    /// delays: wait until nobody holds it.
-    fn release_watch(&mut self) {
-        self.watched = None;
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            let probe = fs::File::open(self.serve_lock()).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the serve lock stayed held");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// Hold the project's serve lock, as an owner would.
@@ -145,7 +174,7 @@ impl Project {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        self.watched = Some(file);
+        self.watched = Some(Held(file));
     }
 
     fn dispatch(&self, args: &[&str]) -> Output {
@@ -336,7 +365,7 @@ impl Project {
     /// Run the project owner until `done` holds, then stop it, and return its
     /// log.
     fn owner(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> String {
-        self.release_watch();
+        self.watched = None;
         let output = self.dispatch(&["start"]);
         assert!(
             output.status.success(),
@@ -368,6 +397,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -436,7 +467,7 @@ fn killed_after_the_workspace_lock_nothing_is_captured_and_the_owner_removes_it(
     let (mut p, id) = killed_at("after_lock");
     assert_eq!(p.registrations()[0].1, ["registration.lock"]);
     // Younger than the budget, a registration may still be running.
-    p.release_watch();
+    p.watched = None;
     let output = Command::new(assert_cmd::cargo_bin!("dispatch"))
         .arg("--state-dir")
         .arg(&p.state)

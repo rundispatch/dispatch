@@ -299,7 +299,7 @@ impl Executor {
                 )
                 .await;
         }
-        let mut child = match command.spawn() {
+        let mut child = match crate::process::spawning(|| command.spawn()) {
             Ok(child) => child,
             Err(error) => {
                 if let Some(observer) = &request.observer {
@@ -861,8 +861,9 @@ async fn cleanup_docker_container(name: &str) -> bool {
         command.env(key, value);
     }
     command.env("PATH", trusted_host_path());
+    let status = async { crate::process::spawning(|| command.spawn())?.wait().await };
     matches!(
-        tokio::time::timeout(Duration::from_secs(10), command.status()).await,
+        tokio::time::timeout(Duration::from_secs(10), status).await,
         Ok(Ok(status)) if status.success()
     )
 }
@@ -907,7 +908,7 @@ impl Drop for DockerCleanupGuard {
         command.env("PATH", trusted_host_path());
         // Do not wait in Drop. The detached Docker CLI owns the cleanup even
         // if orchestration is unwinding because persistence failed.
-        let _ = command.spawn();
+        let _ = crate::process::spawning(|| command.spawn());
     }
 }
 

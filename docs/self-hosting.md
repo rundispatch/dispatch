@@ -92,7 +92,10 @@ printf 'dispatch.yml\n.claude/\n' >> .git/info/exclude
 Excluding them through `.git/info/exclude` keeps them out of every baseline
 (S0), every patch (Δ) and every commit, without touching the tracked
 `.gitignore`. `.claude/` also holds Claude Code's local settings and the
-worktrees `claude --worktree` makes.
+worktrees `claude --worktree` makes. Native runs (`dispatch run`, the connector's
+`start`) work in such a clone: the agents' worktrees under `.claude/worktrees/` are
+not copied into a run, and the files you excluded stay on disk in its workspace,
+ignored.
 
 Write `dispatch.yml` with the project's checks:
 

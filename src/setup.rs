@@ -502,6 +502,10 @@ mod tests {
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(1));
             assert!(!written.exists(), "written while the lock was held");
+            // Unlocked before it closes: a child another test's thread is
+            // starting holds a copy of the descriptor until it execs.
+            // SAFETY: unlocks only the descriptor this test locked.
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) };
             drop(held);
         });
         atomic_config(&path, None, b"version: 1\n")?;

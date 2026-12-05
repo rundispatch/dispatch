@@ -375,7 +375,14 @@ pub struct CandidateRecord {
     pub diff_stats: DiffStats,
     #[serde(default)]
     pub checks: Vec<CheckResult>,
+    /// The agent's final message as its adapter parsed it, at most
+    /// `FINAL_MESSAGE_CHARS`, ending in "…" when it was cut; native runs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_message: Option<String>,
 }
+
+/// The most characters of an agent's final message a record keeps.
+pub const FINAL_MESSAGE_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentRecord {
@@ -1071,6 +1078,9 @@ pub struct RunResult {
     pub auto_apply: Option<AutoApplySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_removed: Option<WorkspaceRemoval>,
+    /// What a native run's agent said at the end (`CandidateRecord`).
+    #[serde(default)]
+    pub final_message: Option<String>,
 }
 
 /// Local execution policy and delivery lineage, never part of v1 sync envelopes.

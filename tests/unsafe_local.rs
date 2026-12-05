@@ -17,12 +17,15 @@ fn source(root: &Path) -> PathBuf {
     source
 }
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 #[cfg(unix)]
 fn executable(path: &Path, marker: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let staged = path.with_extension("script");
     fs::write(
-        path,
+        &staged,
         format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--version\" ]; then\n\
@@ -35,6 +38,14 @@ fn executable(path: &Path, marker: &Path) -> anyhow::Result<()> {
             marker.display()
         ),
     )?;
+    anyhow::ensure!(
+        std::process::Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }

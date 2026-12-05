@@ -179,6 +179,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Serve this project's Work to an orchestrating agent: a local MCP
+    /// server on stdin and stdout, which the agent's runtime starts. Its
+    /// tools read the project's Work, wait on it, launch what your launch
+    /// consent allows and relay messages; only you land Work, with dispatch
+    /// accept.
+    Mcp {
+        /// Defaults to the main worktree of the current directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
     /// Stop watching this project in the background.
     Stop {
         /// Defaults to the current directory.
@@ -294,6 +304,19 @@ struct RunArgs {
     /// is coherent with the current source. Records no human review.
     #[arg(long)]
     auto_apply: bool,
+
+    /// The run's id, chosen by `dispatch mcp`'s `start` so that it answers
+    /// with it at once.
+    #[arg(long, hide = true)]
+    run_id: Option<ulid::Ulid>,
+
+    /// Who asked for the run, recorded as `launch.requested`.
+    #[arg(long, hide = true, value_parser = ["mcp"], requires = "client")]
+    requested_by: Option<String>,
+
+    /// The name the MCP client that asked gave itself.
+    #[arg(long, hide = true, requires = "requested_by")]
+    client: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -626,6 +649,8 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_forwarded_env: args.allow_forwarded_env,
                 output: run_output_mode(json, jsonl, auto_apply),
                 refreshed_from: None,
+                run_id: args.run_id.map(|id| id.to_string()),
+                requested_by: args.requested_by.zip(args.client),
             };
             let run = orchestrator::run_dispatch(&state, request).await?;
             finish_run(&state, run, auto_apply, json, jsonl)
@@ -735,6 +760,12 @@ async fn run(cli: Cli) -> Result<()> {
             orchestrator::background::start(&state, root, cli.verbose, options).await
         }
         Command::Stop { root } => orchestrator::background::stop(&state, root),
+        Command::Mcp { root } => {
+            orchestrator::mcp::serve(&state, root).await?;
+            // What was answered is written: a read still running past that
+            // bound has no one to answer.
+            std::process::exit(0)
+        }
         Command::Watch { root, json } => {
             use std::io::IsTerminal;
             keep_watching(&state, root.as_deref())?;

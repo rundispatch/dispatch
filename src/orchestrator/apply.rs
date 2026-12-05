@@ -26,7 +26,7 @@ use crate::{
     VerificationState, WorkResult,
     coherence::{
         AcceptGate, CoherenceBlocked,
-        integration::MergedChecks,
+        integration::{self, ChecksSkipped, MergedChecks},
         measure::{self, Landing, OwnerView, landing},
         run_config, world,
     },
@@ -441,8 +441,9 @@ fn persist_application_failed(
 
 /// The applied run on the same source whose patch is `run`'s patch, when a
 /// STOP finds the work already present: which Work landed it. Reads the other
-/// runs' stored projections only; `index` lines are ignored because they name
-/// blobs, not changes.
+/// runs as `load_source_runs` does, as committed, so a landing whose
+/// `metadata.json` is not written yet still counts; `index` lines are ignored
+/// because they name blobs, not changes.
 pub(super) fn landed_by(state: &State, run: &RunRecord) -> Option<String> {
     let patch = |run: &RunRecord| -> Option<String> {
         let bytes = std::fs::read(&sole_candidate(run).ok()?.diff_path).ok()?;
@@ -456,13 +457,11 @@ pub(super) fn landed_by(state: &State, run: &RunRecord) -> Option<String> {
     };
     let mine = patch(run)?;
     state
-        .list_metadata_paths()
+        .load_source_runs(&run.source_path)
         .ok()?
         .into_iter()
-        .filter_map(|path| serde_json::from_slice::<RunRecord>(&std::fs::read(path).ok()?).ok())
         .find(|other| {
             other.id != run.id
-                && other.source_path == run.source_path
                 && other.outcome.application == ApplicationState::Applied
                 && patch(other).as_ref() == Some(&mine)
         })
@@ -554,6 +553,18 @@ pub(super) fn apply_locked(
             println!("Merged checks: {checks}");
             print_check_lines(&checks);
         }
+        // The merged result is the Work's own tree, so its own checks are
+        // that tree's, and no override sets them aside.
+        if let MergedChecks::Skipped(skipped) = &checks
+            && let Some(why) = refused_for_own_checks(&run, skipped)
+        {
+            return Err(OwnChecksRefused(format!(
+                "{id} was not applied: {why}, and the merged result is the Work's own tree, so they are its checks. Nothing was applied and no review was recorded. Next: {}.",
+                own_checks_step(&run.id),
+                id = run.id
+            ))
+            .into());
+        }
         let landing = observe_landing(state, &run, authority, validity.as_ref());
         let report = land(
             state,
@@ -589,6 +600,7 @@ pub(super) fn apply_locked(
     }
     let (report, validity, overridden, landing, checks) = match applied {
         Ok(applied) => applied,
+        Err(error) if error.is::<OwnChecksRefused>() => return Err(error),
         Err(error) => {
             let message = format!("{error:#}");
             let blocked = error.downcast_ref::<CoherenceBlocked>();
@@ -658,6 +670,61 @@ pub(super) fn apply_locked(
     }
     Ok((overridden, checks))
 }
+
+/// What `run`'s own checks did when accept refuses it for them: failed, or
+/// were inconclusive.
+pub(super) fn own_checks_failed(run: &RunRecord) -> Option<&'static str> {
+    match run.outcome.verification {
+        VerificationState::Failed => Some("its own checks failed"),
+        VerificationState::Inconclusive => Some("its own checks were inconclusive"),
+        _ => None,
+    }
+}
+
+/// Why accept refuses `run` for its own checks when the merged checks do not
+/// run because of `skipped`: its own checks did not pass, and the merged
+/// result is the Work's own tree, as it is on a source that has not moved and
+/// on the only source strict accept, or a frozen configuration that cannot be
+/// read, applies onto.
+pub(super) fn refused_for_own_checks(
+    run: &RunRecord,
+    skipped: &ChecksSkipped,
+) -> Option<&'static str> {
+    match skipped {
+        ChecksSkipped::Unmoved { .. } | ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable => {
+            own_checks_failed(run)
+        }
+        _ => None,
+    }
+}
+
+/// Whether accept would refuse `run` for its own checks as it stands, with
+/// `world_changed` as `integration::checks_skipped` takes it.
+pub(super) fn refuses_own_checks(run: &RunRecord, world_changed: Option<bool>) -> bool {
+    let skipped = crate::coherence::run_directory(run).and_then(|run_dir| {
+        let label = &sole_candidate(run).ok()?.label;
+        integration::checks_skipped(run, label, run_dir, world_changed).ok()?
+    });
+    skipped.is_some_and(|skipped| refused_for_own_checks(run, &skipped).is_some())
+}
+
+/// The next step for a result accept refuses for its own checks.
+pub(super) fn own_checks_step(id: &str) -> String {
+    format!("dispatch show {id} for its checks' output, then dispatch reject {id}")
+}
+
+/// accept's refusal of a result whose merged tree is its own and whose own
+/// checks did not pass: nothing is written for it.
+#[derive(Debug)]
+struct OwnChecksRefused(String);
+
+impl std::fmt::Display for OwnChecksRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OwnChecksRefused {}
 
 /// One line per merged-check command, when they ran.
 fn print_check_lines(checks: &MergedChecks) {

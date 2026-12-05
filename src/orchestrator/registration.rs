@@ -467,7 +467,7 @@ fn s0_commit(workspace: &Path, run: &RunRecord) -> Result<String> {
         "--no-walk",
         commit,
     ]);
-    let output = readable.output()?;
+    let output = crate::process::output(&mut readable)?;
     anyhow::ensure!(
         output.status.success(),
         "its S0 commit {commit} can no longer be read: {}",
@@ -753,10 +753,7 @@ fn settle(
             "-e",
             &format!("{}^{{commit}}", registration.s0_commit),
         ]);
-        if !readable
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
+        if !crate::process::output(&mut readable).is_ok_and(|output| output.status.success()) {
             return Ok(Settled::Failed(format!(
                 "its S0 commit {} can no longer be read",
                 registration.s0_commit

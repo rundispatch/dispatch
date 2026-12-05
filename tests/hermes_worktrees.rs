@@ -4,26 +4,62 @@
 //! `.worktrees/hermes-<8 hex>` on branch `hermes/hermes-<same>`, locked
 //! `hermes pid=<its pid>`; at the session's end it runs its
 //! `on_session_finalize` hook as a child, then removes the worktree and its
-//! branch unless it holds unpushed commits.
+//! branch unless it holds unpushed commits. One test has it do what Hermes
+//! 0.23.2 did in 0.6.0's conformance trial (2026-12-02): locked `hermes
+//! pid=<its pid> db=<path>`, it exits keeping the worktree, change and lock.
 #![cfg(unix)]
 
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const ID: &str = "0a1b2c3d";
+
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
 
 struct Project {
     temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
     home: PathBuf,
+    reaper: Child,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -82,6 +118,7 @@ impl Project {
             root,
             state: temp.path().join("state"),
             home: fs::canonicalize(home).unwrap(),
+            reaper: reaper(temp.path()),
             temp,
         }
     }
@@ -99,7 +136,12 @@ impl Project {
 
     /// `dispatch start`, returning once the owner's first scan is done.
     fn watch(&self) {
-        let output = self.dispatch(&["start"]);
+        self.watch_with(&[]);
+    }
+
+    /// `watch`, with `flags` before `start`: `-vv` logs each owner tick.
+    fn watch_with(&self, flags: &[&str]) {
+        let output = self.dispatch(&[flags, &["start"]].concat());
         assert!(output.status.success(), "{}", text(&output));
         let watchers = self.state.join("watchers");
         wait_until("the first scan", || {
@@ -112,6 +154,23 @@ impl Project {
                 })
             })
         });
+    }
+
+    /// The owner's ticks run from start to end, from the log of a `-vv` watch.
+    fn ticks_ended(&self) -> usize {
+        let key = hex::encode(Sha256::digest(self.root.to_string_lossy().as_bytes()));
+        let log = self.state.join("watchers").join(format!("{key}.log"));
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(" tick: "))
+            .count()
+    }
+
+    /// Wait until several owner ticks have run from start to end since now.
+    fn ticks(&self) {
+        let ended = self.ticks_ended();
+        wait_until("three owner ticks", || self.ticks_ended() > ended + 3);
     }
 
     fn worktree(&self) -> PathBuf {
@@ -131,24 +190,28 @@ impl Project {
 
     /// Whether the watch's inventory lists `worktree`.
     fn listed(&self, worktree: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(self.state.join("watchers")) else {
-            return false;
-        };
-        entries.flatten().any(|entry| {
-            entry
+        self.listing(worktree).is_some()
+    }
+
+    /// The watch's inventory entry for `worktree`, if it lists it.
+    fn listing(&self, worktree: &Path) -> Option<Value> {
+        let entries = fs::read_dir(self.state.join("watchers")).ok()?;
+        entries.flatten().find_map(|entry| {
+            if !entry
                 .file_name()
                 .to_string_lossy()
                 .ends_with(".inventory.json")
-                && fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|inventory| {
-                        inventory["entries"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|entry| entry["path"].as_str() == worktree.to_str())
-                    })
+            {
+                return None;
+            }
+            let bytes = fs::read(entry.path()).ok()?;
+            let inventory = serde_json::from_slice::<Value>(&bytes).ok()?;
+            inventory["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"].as_str() == worktree.to_str())
+                .cloned()
         })
     }
 
@@ -198,6 +261,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -260,10 +325,16 @@ impl Hermes {
 
     /// Make the worktree as Hermes does, in the repository it runs in.
     fn make_worktree(&mut self) {
+        self.make_locked_worktree("hermes pid=$$");
+    }
+
+    /// Make the worktree as Hermes does, locked with `reason` as the shell
+    /// expands it.
+    fn make_locked_worktree(&mut self, reason: &str) {
         self.ok(&format!(
             "grep -qx '.worktrees/' .gitignore 2>/dev/null || echo '.worktrees/' >> .gitignore\n\
              git worktree add --quiet .worktrees/hermes-{ID} -b hermes/hermes-{ID}\n\
-             git worktree lock --reason \"hermes pid=$$\" .worktrees/hermes-{ID}"
+             git worktree lock --reason \"{reason}\" .worktrees/hermes-{ID}"
         ));
     }
 
@@ -644,4 +715,71 @@ fn a_worktree_listed_before_hermes_locked_it_becomes_work() {
     hermes.exit();
     session_ended(&p);
     assert_eq!(p.runs_in(&worktree).len(), 1, "{id}");
+}
+
+/// Hermes Agent 0.23.2's `--worktree` lock, `hermes pid=<pid> db=<path>`,
+/// and its exit as 0.6.0's conformance trial recorded it: the worktree kept
+/// with its uncommitted change, and the lock left naming a pid now gone. It
+/// recorded nothing of a finalize hook, so the test assumes none acts. The
+/// worktree is Work, never listed with that lock; its session ends through
+/// the lock, the Work finishes by consent with the change, and the kept
+/// worktree becomes no second Work.
+#[test]
+fn a_hermes_0_23_worktree_is_work_that_finishes_when_hermes_exits_keeping_it() {
+    let p = Project::new();
+    fs::write(
+        p.root.join("dispatch.yml"),
+        "coherence:\n  poll_secs: 1\nchecks:\n  verify: [\"grep -qx '    2' src/lib.rs\"]\n",
+    )
+    .unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "checks"]);
+    let state = dispatch::state::State::discover(Some(p.state.clone())).unwrap();
+    dispatch::consent::grant(&state, &p.root).unwrap();
+    p.watch_with(&["-vv"]);
+    let mut hermes = Hermes::new(&p, &p.root);
+    let db = p.home.join(".hermes/state.db");
+    let lock = format!("hermes pid={} db={}", hermes.pid(), db.display());
+    hermes.make_locked_worktree(&lock);
+    let worktree = p.worktree();
+    // Read as no session's, this lock would get the worktree listed with it;
+    // listed before Hermes locked it, it is listed without one, for a moment.
+    let listed_locked = || {
+        p.listing(&worktree)
+            .is_some_and(|entry| !entry["lock"].is_null())
+    };
+    wait_until("the worktree tracked, or listed with its lock", || {
+        !p.runs_in(&worktree).is_empty() || listed_locked()
+    });
+    assert!(!listed_locked(), "{:?}", p.listing(&worktree));
+    let id = discovered(&p, &hermes);
+    let run = p.run(&worktree);
+    let session = &run["attachment"]["sessions"][0];
+    assert_eq!(session["provider"], "hermes");
+    assert_eq!(session["session_id"], format!("hermes-{ID}"));
+
+    // Hermes exits without its hook, keeping the worktree, change and lock.
+    fs::write(
+        worktree.join("src/lib.rs"),
+        "pub fn f() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    hermes.exit();
+    session_ended(&p);
+    wait_until("the Work finished", || {
+        p.run(&worktree)["outcome"]["lifecycle"] == "finished"
+    });
+    let run = p.run(&worktree);
+    assert_eq!(run["attachment"]["finish_reason"], "by_consent", "{run}");
+    assert_eq!(run["outcome"]["verification"], "passed", "{run}");
+    assert_eq!(run["attachment"]["workspace_removed"], Value::Null, "{run}");
+    let patch = fs::read_to_string(p.state.join("runs").join(&id).join("delta.patch")).unwrap();
+    assert!(patch.contains("-    1\n+    2\n"), "{patch}");
+    assert_eq!(patch.matches("diff --git").count(), 1, "{patch}");
+    let listed = git(&p.root, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(&format!("locked {lock}")), "{listed}");
+
+    // The kept worktree, its lock naming a pid gone, stays the finished Work's.
+    p.ticks();
+    assert_eq!(p.runs_in(&worktree).len(), 1);
+    assert!(!p.listed(&worktree));
 }

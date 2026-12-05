@@ -4,7 +4,7 @@
 
 **Keep autonomous software work valid while the code moves.**
 
-**Dispatch 0.5.1 — experimental developer preview**
+**Dispatch 0.6.0 — experimental developer preview**
 
 <p align="center"><a href="https://rundispatch.sh/#explainer"><img src="https://rundispatch.sh/media/how-dispatch-works-short.gif" width="720" alt="How Dispatch works, in 30 seconds: two agents start from the same code; Dispatch sees where their changes touch and tells the live agent in a note; once one lands, the other is asked once to catch up, merges the commit it names, and its S0 follows, so its own change is judged again and dispatch accept applies it."></a></p>
 <p align="center"><sub>30 seconds, no sound. The full video and its transcript are at <a href="https://rundispatch.sh/docs/concepts#transcript">rundispatch.sh/docs/concepts</a>.</sub></p>
@@ -38,13 +38,14 @@ service; Dispatch itself needs no account, no network service and no upload.
   current as the code moves. `dispatch watch` shows them, lists Claude Code sessions
   waiting for a permission or your next prompt first, and says, as advice, where two
   pieces of Work already touch.
-- **Live agents hear of each other.** A Claude Code or Hermes session in a watched
-  project gets a short note through its hooks when other Work changes the same
-  declaration, one it uses, or the same lines, and when such Work lands, naming the
-  recorded commit that holds it. A note is information and asks nothing. When a landing
-  changes or removes a declaration the agent's Work relies on, Dispatch asks the agent
-  once, through the same hooks, to merge it. When the agent merges that commit, its S0
-  follows, with proof, so its Δ is its own change again.
+- **Live agents hear of each other.** A Claude Code or Hermes 0.18.2 session in a watched
+  project (not Hermes 0.23.2's, whose hooks run in its gateway) gets a short note through
+  its hooks when other Work changes the same declaration, one it uses, or the same lines,
+  and when such Work lands, naming the recorded commit that holds it. A note is
+  information and asks nothing. When a landing changes or removes a declaration the
+  agent's Work relies on, Dispatch asks the agent once, through the same hooks, to merge
+  it. When the agent merges that commit, its S0 follows, with proof, so its Δ is its own
+  change again.
   [Notes and catch-up →](docs/attach.md#notes-to-live-agents)
 
 ## Install
@@ -90,6 +91,8 @@ still holds against your source. [Safety and source behavior →](docs/reference
   - [coherence](docs/coherence.md): facts, verdicts, merged checks and the fixture
     matrix;
   - [product guide](docs/product-guide.md): setup, checks, review and auto-apply;
+  - [orchestrating agents](docs/orchestrating.md): `dispatch mcp`, for a coding agent
+    that orchestrates others;
   - [install, upgrade, uninstall](docs/release-install.md);
   - [coherence validation](docs/coherence-validation.md): what is claimed and measured,
     and what would show it wrong;

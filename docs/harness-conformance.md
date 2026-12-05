@@ -65,8 +65,8 @@ Then the interaction, the accept of B, and the verdicts on A and C, as above.
 The project's check is also run on each agent's tree, independently of
 Dispatch, so a failing test is the agent's, not a Dispatch defect.
 
-Hermes removes its worktree when the session ends, before the runner can read
-it. On the `hermes worktree` path the runner keeps its own copy of the agent's
+Hermes 0.18.2 removes its worktree when the session ends, before the runner can
+read it. On the `hermes worktree` path the runner keeps its own copy of the agent's
 tree while the agent runs, taken about every half second while Hermes's lock
 stands; a sample counts only if the lock still stood after it was taken. The
 record says where each task's tree came from (`agent.tree_source`): `workspace`,
@@ -200,6 +200,9 @@ contract asks nothing there. The four trials below ran on the release build of
 | cursor | none, no hook | none, no hook | pass | pass | 2026.11.13-eacade1 | `~/dispatch-dev/conformance-0500/cursor-2` |
 | hermes | pass (`pre_llm_call`) | pass (A idle, the ask with its next turn, `via: turn`; `pre_verify` not exercised) | pass | pass | Hermes Agent v0.18.2 (2026.7.7.2) | `~/dispatch-dev/conformance-0500/hermes-2` |
 
+Hermes's notes and catch-up cells passed with Hermes Agent 0.18.2. With Hermes 0.23.2,
+notes and asks don't reach its sessions ("MCP cells", below).
+
 **The first run** was on the release build of `e8067c3`, on 2026-11-13
 (`~/dispatch-dev/conformance-0500/{claude,codex,cursor,hermes}`). Every cell
 passed or read "none, no hook" there too, except one:
@@ -308,3 +311,78 @@ all three Works finished and landed. Its findings, from its `record.md`:
 Stand-in subagents, sending the probe's recorded payloads, go through each of
 these steps in `tests/subagents.rs`. That tests Dispatch, not a harness, and is
 not a conformance result.
+
+## MCP cells (0.6.0)
+
+0.6.0 adds `dispatch mcp`, a server an orchestrating agent's runtime starts
+([orchestrating.md](orchestrating.md)). These cells check it from each harness that can
+start an MCP server: an orchestrator in that harness drives two workers through
+`dispatch mcp`, from task to proposal, on the same fixture and tasks, while `dispatch
+start` watches the project, on the release build. In Claude Code, an orchestrator also
+drives them as worktree subagents. The trials are run by hand, not by
+`scripts/harness-trial.sh`.
+
+| Cell | Pass when |
+|---|---|
+| connect | `dispatch setup` connected the server in the harness's own configuration, and the orchestrator lists its six tools: `work`, `status`, `wait`, `start`, `send`, `propose_landing` |
+| start | each worker launched by `start` under the project's launch consent, with one `launch.requested {by: "mcp", client}`; a launch above the consent's cap, or of an agent it does not name, refused and not retried |
+| wait | `work` lists both workers, and `wait` returns `finished` for each without the orchestrator reading a screen |
+| send | Claude Code, Hermes: a message to a live worker delivered once, verbatim under its label, with one `message.written` and one `message.delivered`. Codex, Cursor Agent, and native runs: refused, "none, no hook" |
+| proposal | `propose_landing` gives both results, their order, the digest and `dispatch accept --expect <digest>`; nothing landed until the person typed it |
+
+"none, no hook" is not a fail, as for the coordination cells. The trials below ran on
+the release build of `c625ad6` (`dispatch 0.6.0`), macOS arm64, on 2026-12-02, each in a
+fresh copy of the fixture with the trial's own state directory. Each orchestrator ran in
+print mode and was told to use only Dispatch's six tools; Claude Code was given no
+others (`--tools ""`), while Codex, Cursor Agent and Hermes kept their own. `dispatch
+setup` connected the server in the harness's real configuration, restored after the
+trial. The Hermes worker cell ran on 2026-12-03, on the release build of `dd66528`, which
+differs from `c625ad6` under `src/` only by the fix for Hermes 0.23.2's lock (below); its
+Claude Code orchestrator got the server from a private `--mcp-config`, also with no other
+tools.
+
+| Harness | Connect | Start | Wait | Send | Proposal | Harness version | Evidence |
+|---|---|---|---|---|---|---|---|
+| claude | pass (`claude mcp add --scope user`; six tools) | pass (a native run, `launch.requested {by: "mcp"}`; a second launch above the cap of 1, and `codex`, which the consent doesn't name, refused) | pass (the native run, then a live session; `needs_you` twice in between) | pass (to the live session, `delivered_by: waiter`; `message.delivered {via: wake}` 0.9 s after `message.written`, once, verbatim under its label) | pass (both, one digest; nothing landed) | 2.1.296 (Claude Code), model claude-opus-5-5 | `~/dispatch-dev/conformance-0600/claude` |
+| claude (subagents) | pass (six tools) | not offered: subagents are started by the Agent tool | pass (both, one after the other) | pass (`delivered_by: next_tool_call`; `message.delivered {via: PostToolUse}` 20 s after `message.written`, once) | pass (both, one digest; nothing landed) | 2.1.296 (Claude Code) | `~/dispatch-dev/conformance-0600/sub` |
+| codex | pass (Connect's block in `~/.codex/config.toml`; six tools) | pass (two native runs; a third above the cap of 2, and `claude`, refused) | pass (finished, three timeouts, finished) | none, no hook (`No hook carries messages to Codex in a native run.`, no `message.written`) | pass (both, one digest; nothing landed) | codex-cli 0.170.0, model gpt-6.2-astra | `~/dispatch-dev/conformance-0600/codex` |
+| cursor | pass (`~/.cursor/mcp.json`, new; six tools) | pass on the second try (two native runs; a third above the cap of 2, and `codex`, refused). On the first, every `start` was refused, correctly, after Cursor Agent updated itself (below) | pass (finished, two timeouts, finished) | none, no hook (`No hook carries messages to Cursor in a native run.`) | pass (both, one digest; nothing landed) | 2026.12.02-5c6ebdc | `~/dispatch-dev/conformance-0600/cursor` |
+| hermes, as orchestrator | pass (setup's block in `~/.hermes/config.yaml`; six tools listed), but its gateway's `dispatch mcp` served the home folder, so `work` gave `watched: false` and no Work | fail (every `start` refused, `Nothing may be launched here until the person allows it…`: the home folder has no consent) | not reached | not reached | not reached | Hermes Agent v0.23.2+1018.gb1db37d (2026.9.24) · stable · local b1db37d2b950, model gpt-6.2-astra | `~/dispatch-dev/conformance-0600/hermes` |
+| hermes, as a worker (Claude Code orchestrating) | n/a | n/a: a live `hermes chat --yolo --worktree` session | pass (Work within 30 s of its start; `wait` timed out 4 times, then `finished` after the session ended) | fail (`delivered_by: next_turn`, `message.written` 03:07:30Z; a turn given at 03:08:16Z; no `message.delivered`, then `message.expired` at 03:11:55Z, when the Work finished) | pass (one member, `dispatch accept <id>`; nothing landed) | Hermes Agent v0.23.2+1018.gb1db37d (2026.9.24) · stable · local b1db37d2b950 (recorded at the trial's start, 2026-12-02 13:13Z; no Hermes update logged before this cell) | `~/dispatch-dev/conformance-0600/hermes/sendcell` |
+
+In the subagents trial, one subagent asked permission for a compound Bash command its
+allow list did not cover, and it was approved once by hand, as staging.
+
+- **Cursor Agent updated itself** as the first try's orchestrator started, from
+  2026.11.17-f532c45 to 2026.12.02-5c6ebdc. A launch consent names the agent's executable
+  as resolved, `~/.local/share/cursor-agent/versions/<version>/cursor-agent`, so every
+  `start` was then refused: ``This project's command or checks for Cursor changed since
+  the person allowed launches; ask them to allow it again with `dispatch setup`.``
+  `dispatch setup` showed `Changed since you allowed launches, so not launched until you
+  allow them again: Cursor.`, launches were allowed again for the new executable, and the
+  second try passed.
+- **Hermes 0.23.2 is not an orchestrator in 0.6.0.** It runs MCP servers in its shared
+  gateway, which it starts by itself, and whose working directory is not the project, so
+  `dispatch mcp` serves the wrong directory. `--root ${workspaceFolder}`, which Hermes
+  renders, rendered to the home folder too. No thin fix was found.
+- **Notes, asks to catch up and messages don't reach Hermes 0.23.2 sessions.** Its
+  interactive chat, as `hermes chat --worktree` runs it, is a client of the gateway, and
+  the session's turns run there: Hermes's log shows each as an inbound message to the
+  gateway, then the turn. The shell hooks run there too, with the gateway's environment and
+  directory, not the session's worktree, so `dispatch hook hermes` cannot tell which
+  worktree a turn belongs to. Whether the hook ran for these turns was not observed: Hermes
+  logs no hook run. The message above is the one observed case; notes and asks go through
+  the same hook.
+- **What works with Hermes 0.23.2.** Its session is Work, found by discovery from its lock,
+  `hermes pid=<pid> db=<path>`. Its end is seen through that lock: `runtime.session_ended`,
+  reason `process_gone`, once the pid in it was gone (03:11:35Z). The owner then finished
+  the Work by consent, the checks passed, and the proposal was right. At `/exit`, Hermes
+  asked about the worktree's uncommitted changes, and kept it
+  (`⚠ Worktree has uncommitted changes, keeping: <path>`), with its lock still naming the
+  exited pid. There was one Work and no `workspace_removed`. Hermes also added
+  `.worktrees/` to the main checkout's `.gitignore`.
+- **Hermes 0.18.2** got notes and asks in 0.5.0's coordination cells, above. No other
+  Hermes version was tried there.
+
+Stand-in agents and a scripted MCP client go through each tool in `tests/mcp.rs`. That
+tests Dispatch, not a harness, and is not a conformance result.

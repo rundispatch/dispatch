@@ -26,6 +26,7 @@ dispatch finish <run-id> [--allow-unsafe-local]
 dispatch start [--root path]
 dispatch watch [--root path] [--json]
 dispatch stop [--root path]
+dispatch mcp [--root path]
 dispatch clean [--dry-run] [--yes]
 dispatch serve [--root path] [--json]
 dispatch history [--limit count]
@@ -164,7 +165,7 @@ From a source directory, open Dispatch. Missing resources lead to guided setup
 and preserve your goal. You can also configure resources first:
 
 ```bash
-dispatch setup                 # checks, consent, hooks and watching; then "Agents Dispatch launches…" for provider login and funding consent
+dispatch setup                 # checks, consent, hooks, then a last screen: Done starts watching; its rows connect your agents, allow launches, or open "Agents Dispatch launches…" for provider login and funding consent
 dispatch setup --checks        # approve a known project check
 dispatch setup --checks --verify 'cargo test'   # or save an exact one, no terminal needed; grants nothing
 dispatch                      # direct goal → work → verification → review
@@ -218,12 +219,20 @@ dispatch diff
 dispatch accept
 ```
 
+When the merged result is the Work's own tree (the source has not moved, or
+`coherence.accept: strict`), no merged checks run, and the Work's own checks are its
+checks. If they failed or were inconclusive, accept refuses, records nothing, and says
+`<id> was not applied: its own checks failed, and the merged result is the Work's own
+tree, so they are its checks. Nothing was applied and no review was recorded. Next:
+dispatch show <id> for its checks' output, then dispatch reject <id>.`
+`--despite-refresh` does not get past it ([coherence.md](coherence.md#the-accept-path)).
+
 When several wait in a Git project, `accept` proposes landing together every one it
 can, behind one approval:
 
 - **Which.** Each is finished, unapplied and waiting for review, its own checks passed
   or none are configured, and it was frozen with the same checks, execution and
-  authority as the others. The rest are listed, each with why, to accept on its own.
+  authority as the others. The rest are listed, each with why, to decide on its own.
 - **Order.** A change comes before what uses it, and the one writer of a file before
   the other side. Otherwise the result that finished first comes first. Each line says
   why: `before <id>: …`, `after <id>: …` or `by finish time`.
@@ -290,6 +299,186 @@ dispatch run "Fix the retry race" --agent claude
 
 `dispatch explain` shows which agent and resource the last task used.
 
+## Orchestrating agents: `dispatch mcp`
+
+`dispatch mcp` is a local MCP server for one project, on stdin and stdout (JSON-RPC 2.0,
+one message per line). An orchestrating agent's runtime starts it: Claude Code, Codex or
+Cursor, once `dispatch setup` has connected it (below). Setup connects Hermes too, but
+Hermes 0.23.2 starts `dispatch mcp` in its gateway, outside the project, so it is not an
+orchestrator in 0.6.0. The server serves the project at
+`--root`, or else the main worktree of the current directory, so a server started in a
+subdirectory or a linked worktree serves the whole project. Stdout carries the protocol
+only, and errors go to stderr. Nothing is uploaded. The guide is
+[Orchestrating agents](orchestrating.md).
+
+| Tool | What it returns |
+|---|---|
+| `work` | `{watched, work}`: one row for each Work in progress, result waiting for review, and Work that finished in the last hour, the rows `watch --json` prints ([attach.md](attach.md#the-project-owner-start-stop-serve-and-watch)). While nothing watches the project, `watched` is false and a `note` says that verdicts, needs-you and interactions are not kept until you run `dispatch start` there. `launch_failed` lists, once, each run `start` launched that exited before it was created |
+| `status` | one Work in full, as `dispatch status <id> --json` prints it |
+| `wait` | `{woke, work}` as soon as a Work changes from the row this server last gave: `woke` is `needs_you`, `verdict` (any change but a first `continue`), `finished`, or `timeout` after `timeout_s` (50 by default, 1 to 900). `ids` names the Work to wait on; without it, `wait` waits on every Work, on Work that appears, and on Work this server gave before, by `work` or `wait`, that lands, is rejected, closed or superseded, even after that Work has left `work`'s listing. With a `progressToken` it sends progress every 10 s |
+| `start` | `{id, agent, log, note}`: a native run of `agent` (`claude`, `codex`, `cursor` or `hermes`) on `task`, detached, as `dispatch run --agent <agent>` starts it, once the run is created, or after at most 5 s while it is still being prepared |
+| `send` | `{id, message, delivered_by}`: `text`, relayed verbatim to the live Claude Code session of Work `id`, and when it arrives: `next_tool_call` or `waiter`. `next_turn` is for a Hermes session, which Hermes 0.23.2 doesn't take: the message waits until the Work ends ([attach.md](attach.md#messages-from-an-orchestrating-session)) |
+| `propose_landing` | `{batch, members, left_out, accept, note}`: what `dispatch accept` would land now, the members in order with why, the results left out with their verdict and reasons, and the exact command for you to type, `dispatch accept --expect <batch digest>`, or `dispatch accept <id>` for a result that lands alone. A left-out result's reasons say why it cannot simply land: its verdict's, that its own checks failed, were inconclusive or did not run, that it cannot be applied, or what accept says before landing Work whose worktree is gone. It carries `accept` only when `dispatch accept <id>` would land it as it is. When the only result waiting for review can land, it is the member, with its reasons as a left-out result's |
+
+Ids are this project's Work, by run ID or a unique prefix. No tool lands, accepts,
+rejects, closes, refreshes or retries anything, and none splits a task. `start` launches
+only what your launch consent allows, and `send` writes only a message. `propose_landing`
+records no proposal and waits for no lock: while checks or a landing hold the source, it
+says so at once. Only you land Work, by typing the command it gives.
+
+While Dispatch is recording something on the Work, for example for a moment just after it
+appears, `send` waits for it, up to 5 seconds, as typed commands do. It then judges the
+Work again under its lock: a Work that finished or closed, whose session ended, or a
+subagent that stopped while `send` waited is refused, as it would be without the wait, and
+`delivered_by` says how the message comes as the Work is then (`waiter` if the idle
+session's waiter started meanwhile). Only when the Work stays busy longer than 5 seconds
+does `send` answer `Work <id> is busy; call again shortly.`, and then nothing was sent.
+Limit: a `send` cancelled while it waits for a busy Work's lock is still written if the
+lock frees within those 5 seconds, and recorded as `message.written`; the cancelled call
+gets no answer.
+
+### Launches
+
+`start` launches only under the project's launch consent, which you give at a terminal in
+`dispatch setup` (below).
+
+- **Which agents.** Only those the consent names, each only while its command and the
+  project's checks are as they were when you allowed it: the agent's executable as found
+  then (on PATH, or where `dispatch.yml` names it), its settings in `dispatch.yml`, and
+  `checks.baseline` and `checks.verify`. After a change to either, the agent is not
+  launched until you allow it again. A profile in your own `resources.yml` is not part of
+  the project's command, so a change to it asks nothing.
+- **How many at once.** Only while fewer of the project's native runs are running than the
+  consent allows (3 unless you chose another number). The cap counts what is running:
+  every native run of the project not yet finished whose `dispatch run` or agent may still
+  run, the ones you start yourself included. A run waiting on you, for an answer or for
+  your review, holds no place. A run this server launched counts from its launch; one
+  started elsewhere counts once it is created, not while it is being prepared.
+- **What it allows.** The consent is the `--allow-unsafe-local` acknowledgement, given once
+  for those agents. Each runs on this machine with your permissions, not in a sandbox, in
+  its own snapshot of the project, and the project's checks run there too. A project whose
+  `dispatch.yml` forwards environment variables is refused: only you can launch one, at a
+  terminal, with `--allow-forwarded-env`.
+- **Recorded.** Each launch is recorded on its run as `launch.requested`, right after
+  `run.created`, with the name the MCP client gave itself (`unknown` when it gave none).
+  The task and the run's own output are kept as `<state>/started/<id>.task` and
+  `<state>/started/<id>.log`, readable by you alone.
+- **Never again by itself.** A launch that exits before its run is created is reported
+  once, by `start`, `work` or `wait`, with the end of its log, and is never launched again.
+  What a launched agent makes lands only when you run `dispatch accept`.
+- **A limit.** `start` checks the launch consent, and the run it starts trusts that check:
+  it is launched with `--allow-unsafe-local` and does not compare again. The run reads
+  `dispatch.yml` again milliseconds later, and looks up the agent's executable on PATH
+  again only when the agent starts, after the snapshot and any baseline checks. A change to
+  either in between is not caught.
+
+### Setup: your agents and launches
+
+On a terminal in a project, `dispatch setup` goes through the checks, the check consent
+and the hooks, then ends on a last screen, `This project is set up. Dispatch watches it in
+the background.`, with the rows `Done` (focused; it starts watching),
+`Connect your agents to Dispatch…`, `Let an orchestrator start agents here…` and
+`Agents Dispatch launches…`. Each row but Done comes back to that screen, so someone who
+orchestrates nothing never sees the two steps below. Each is a short question; its *Show…*
+row prints the full text it sums up to the scrollback, and the same screen returns. Focus
+starts on *Back* and stays on a row after a toggle or a count change, and every choice
+says in one line what it did.
+
+**Connect your agents to Dispatch…**
+
+```text
+Connect your agents to Dispatch?
+A connected agent can see this project's Work and wait on it; its tools land nothing.
+This is for your user, in every project; each file changed keeps a backup.
+```
+
+- **One row per agent found on PATH:**
+  - `[x] <Agent>   <file>`: an agent without Dispatch's server. It starts ticked.
+  - `[ ] <Agent>   <file> (update)`: an agent whose server runs another Dispatch's path, an
+    earlier one or a release's. Connect would replace it, so it starts unticked.
+  - `    <Agent>   connected in <file> · Remove…`: already connected. Choosing it opens the
+    removal confirm, with focus on *Cancel*.
+  - a row that cannot be chosen, the agent's name followed by its reason: a `dispatch`
+    server setup did not write, a Hermes `mcp_servers:` key of the file's own (add it there
+    by hand), a server no longer as Dispatch added it, or a file Dispatch cannot read.
+- **Then** *Connect*, *Show exactly what changes* and *Back*. Show prints, for each agent
+  Connect would change, exactly what it runs or writes and where; for an Update, the
+  existing server command first.
+- **Lines:** `<Agent>: Dispatch's MCP server connected in <file>.`, or `updated`, with
+  `Previous configuration: <backup>.` when a backup was kept; `<Agent>: not connected:
+  <error>`; `Choose at least one agent to connect, or Back.`; `Skipped: no agent was
+  connected.` (Back or Esc); `Connect: no agent found on PATH.`
+
+**What connecting writes.** For each agent ticked, for your user, in every project: the
+agent starts the server in the project it works in.
+
+- Claude Code: its own CLI adds it, `claude mcp add --scope user dispatch -- <dispatch>
+  mcp`, in `.claude.json`. Dispatch only reads that file.
+- Codex: a marked `[mcp_servers.dispatch]` block at the end of `config.toml`, with
+  `default_tools_approval_mode = "approve"`; without that line, `codex exec` refuses every
+  call to the server's tools.
+- Cursor: `mcpServers.dispatch` in `~/.cursor/mcp.json`.
+- Hermes: a marked `mcp_servers:` block at the end of `config.yaml`. A `config.yaml` with
+  an `mcp_servers:` key of its own is left alone, and Show gives the lines to add under it.
+
+The command is the absolute path of the `dispatch` you ran setup with, then `mcp`, with
+`--state-dir <dir>` before `mcp` when the state is not `~/.dispatch`. A file Dispatch
+writes is left readable by you alone, and what it held before is kept beside it as
+`<file>.dispatch-backup-<time>`. A `dispatch` server of your own, and a file Dispatch
+cannot read, are left as they are.
+
+**Removing it.** From the agent's `connected in <file> · Remove…` row, or from *Agents
+Dispatch launches…* → *Runtime integrations…*, which lists Dispatch's server in each agent
+(`connected`, `not connected`, `a dispatch server of your own`, or `unknown, its
+configuration is unreadable`) and offers `Remove Dispatch's MCP server from <Agent>` for
+each connected one. The confirm says what goes, with focus on *Cancel*: Claude Code's own
+CLI runs `claude mcp remove --scope user dispatch`; Cursor loses only
+`mcpServers.dispatch`; Codex and Hermes lose only the block Dispatch added, and only as it
+added it. Each but Claude Code's keeps a backup. A Hermes file that `hermes config set`
+rewrote is listed as `connected, but not as Dispatch added it`, with `dispatch:` under
+`mcp_servers:` to remove by hand. Lines: `<Agent>: Dispatch's MCP server removed from
+<file>.`, with `Previous configuration: <backup>.` when a backup was kept; `Cancelled:
+nothing changed in <file>.`; and, when the removal fails, `<Agent>: not removed: <error>`
+from the connect screen, or `Nothing changed: <error>` from Runtime integrations.
+
+**Let an orchestrator start agents here…**
+
+```text
+Let an orchestrator start agents here?
+With your permissions, not in a sandbox, the same as --allow-unsafe-local.
+Nothing lands until you run dispatch accept.
+```
+
+- **Rows:** one per agent, `[ ] <Agent>`, with the model the project sets for it, if any,
+  or, when it is not on PATH, the reason `not found on PATH`, and it cannot be chosen;
+  `At most 3 running at once`, which opens `How many of this project's native runs may run
+  at once?` (1 to 9); *Allow*; *Remove*, when a consent exists; *Show exactly what runs*;
+  and *Back*, focused.
+- **Nothing is ticked at first.** A consent already given opens with its agents ticked.
+  An agent whose command or checks changed since adds a line, `Changed since you allowed
+  launches, so not launched until you allow them again: <agents>.`
+- **Show** prints the full acknowledgement: that an orchestrator connected through
+  `dispatch mcp` may start the agents you allow, each on a task it gives, with at most N
+  of the project's native runs running at once, counting your own; that each runs on this
+  machine with your permissions, not in a sandbox, in its own snapshot, with the project's
+  checks; that it is the same acknowledgement as `--allow-unsafe-local`; and that nothing
+  they make lands until you run `dispatch accept`, though unsandboxed they can change any
+  file you can. Then each agent's executable, and the baseline and verification checks.
+- **On a short pane** the warning stays whole and the rows scroll, with the focused row in
+  view.
+- **Lines:** `Launch consent saved in Dispatch's state: an orchestrator may start <agents>
+  here, with at most N native runs running at once.`; `Launch consent removed: no
+  orchestrator may launch agents here.`; `Choose at least one agent to allow, or Back.`;
+  `Skipped: launch consent unchanged.`; and `Launches: no agent found on PATH.` when there
+  is no consent and no agent.
+
+**What a launch consent holds.** Which of the agents found on PATH an orchestrator may
+`start` in this project, each with what its launch runs ("Launches", above), and how many
+of the project's native runs may run at once, 3 unless you choose another number. It is
+kept in Dispatch's state, `<state>/projects/launch-<sha256 of the project root>.json`,
+never in the repository. Only `dispatch setup` gives it, changes it or removes it, and
+setup refuses without a terminal, so the consent is given only at one.
+
 ## Configuration and verification
 
 Configuration is optional. Dispatch discovers `dispatch.yml`, `dispatch.yaml`, `.dispatch.yml`, or `.dispatch.yaml` at the source root. `dispatch init` can create a starting file for advanced setup.
@@ -333,13 +522,25 @@ Real agents and project checks run with the permissions of the Dispatch process 
 
 Dispatch freezes the source into an internal Git baseline and gives the selected agent an independent candidate workspace. It does not run the agent directly in the original tree. `dispatch accept` uses the existing safe apply path. If the source moved since the snapshot, [work coherence](coherence.md) decides whether the patch is still valid; a stale result is refused and the source is left unchanged, and the refusal ends with the next step `dispatch check` gives. With `coherence.accept: strict`, any source drift is refused. `dispatch reject` never applies candidate changes.
 
-If verification is configured, the same commands run against the candidate and their output is retained. Without configured checks, Dispatch reports `Verification: Not configured`. Verification is mechanical evidence, not a universal code-quality judgment. A completed harness invocation is reported as `Ready for review` when its patch still holds against the source now, `Finished, but stale (REFRESH)` or `Finished, already in the source (STOP)` when it does not; failed checks are reported as `Verification failed`, never as completed or verified work. The summary shows the patch, the verdict and what accept would verify; a `CONTINUE` there does not mean merged checks have passed.
+If verification is configured, the same commands run against the candidate and their output is retained. Without configured checks, Dispatch reports `Verification: Not configured`. Verification is mechanical evidence, not a universal code-quality judgment. A completed harness invocation is reported as `Ready for review` when its patch still holds against the source now, `Finished, but stale (REFRESH)` or `Finished, already in the source (STOP)` when it does not; failed checks are reported as `Verification failed`, never as completed or verified work, and accept refuses such a result when the merged result is its own tree ("One-shot CLI"). The summary shows the patch, the verdict and what accept would verify; a `CONTINUE` there does not mean merged checks have passed.
 
 The local backend is the supported real-agent path in this candidate. Docker execution is advanced and experimental: users must provide a suitable image containing the agent and project toolchain.
 
 ## Events
 
-Each run's committed events are in the `events` table, and `dispatch events` and `status --jsonl` replay them. Every payload also carries the run's `outcome`. The coherence events are listed in [coherence.md](coherence.md#events), and those of attached Work in [attach.md](attach.md#events). New in 0.5.1:
+Each run's committed events are in the `events` table, and `dispatch events` and `status --jsonl` replay them. Every payload also carries the run's `outcome`. The coherence events are listed in [coherence.md](coherence.md#events), and those of attached Work in [attach.md](attach.md#events). New in 0.6.0:
+
+| Event | When | Payload |
+|---|---|---|
+| `launch.requested` | right after `run.created`, on a run that `dispatch mcp`'s `start` launched ("Launches", above) | `{"by": "mcp", "client", "agent"}`; `client` is the name the MCP client gave itself, or `unknown` |
+| `message.written` | an orchestrating session's message was put in the Work's inbox ([attach.md](attach.md#messages-from-an-orchestrating-session)) | `{"message": <ULID>, "text", "client"}`; `text` as sent, without the label line |
+| `message.delivered` | the owner saw a hook take and read it; timed when the hook took it | `{"message", "via"}`, `via` as for `note.delivered` |
+| `message.expired` | the Work stopped being in progress before a hook took it | `{"message", "lifecycle"}` |
+
+Events that gain values in 0.6.0:
+- `note.delivered` has a new `via`, `wake`: an idle Claude Code session's waiter delivered the notes waiting before a message (in the table below).
+
+New in 0.5.1:
 
 | Event | When | Payload |
 |---|---|---|
@@ -358,7 +559,7 @@ New in 0.5.0:
 | `batch.verified` | `accept --expect <batch>` ran, or skipped, the merged checks; on every member | `{"batch", "tree", "passed": true \| false \| null, "runs", "lands", "failed": <run id> \| null}`; `runs` counts the check runs that ran commands, bisection included, not reuses; `passed` is `null` when the checks were skipped |
 | `batch.landed` | the verified results landed as one patch; on each landed member | `{"batch", "members", "tree", "patch", "patch_digest", "world_before", "world_after", "confirmed", "unconfirmed"}` |
 | `catchup.written` | the owner wrote or added to an ask for live Work to catch up with landings ([attach.md](attach.md#catch-up-in-place)) | `{"landings": [<run id>], "targets", "text"}`; `landings` are the ones new in this write, `text` the whole ask |
-| `catchup.delivered` | the owner saw a hook take the ask; timed when the hook took it | `{"via": "stop" \| "wake" \| "verify" \| "turn" \| "subagent_stop", "landings"}`; `subagent_stop` since 0.5.1 |
+| `catchup.delivered` | the owner saw a hook take and read the ask; timed when the hook took it | `{"via": "stop" \| "wake" \| "verify" \| "turn" \| "subagent_stop", "landings"}`; `subagent_stop` since 0.5.1 |
 | `catchup.expired` | before a hook took the ask, the Work's S0 moved to a source recorded at or after its landings, or the Work was no longer in progress | `{"why": "s0_moved" \| "left_working", "landings"}` |
 
 Events that gain fields in 0.5.0:
@@ -372,7 +573,7 @@ New in 0.4.18:
 |---|---|---|
 | `attach.s0_moved` | the project owner moved attached Git Work's S0 to a recorded source or the root's HEAD that the workspace's HEAD descends from, or back when it no longer does | `{"from", "to", "workspace_head", "proof": "ancestor of workspace HEAD" \| "workspace HEAD no longer descends from S0", "recorded_at", "landed_run": <run id> \| null, "delta_before_sha256", "delta_after_sha256"}` |
 | `note.written` | the owner put a note in the Work's inbox | `{"note": <16 hex characters>, "text"}` |
-| `note.delivered` | the owner saw a hook take the note; the event's time is when the hook took it | `{"note", "via": "PostToolUse" \| "SessionStart" \| "SubagentStart" \| "pre_llm_call"}`; `SubagentStart` since 0.5.1 |
+| `note.delivered` | the owner saw a hook take and read the note; the event's time is when the hook took it | `{"note", "via": "PostToolUse" \| "SessionStart" \| "SubagentStart" \| "pre_llm_call" \| "wake"}`; `SubagentStart` since 0.5.1, `wake` since 0.6.0 |
 | `note.expired` | the Work stopped being in progress before a hook took the note | `{"note", "lifecycle"}` |
 | `note.touched` | the first change the Work's Δ made, after the note was written, at a target the note named: the declaration, compared by its full text, or the file for a textual overlap; once per target | `{"note", "key": [kind, other run, path, name, change]}` |
 
@@ -382,7 +583,7 @@ New in 0.4.18:
 
 Normalized state lives in `~/.dispatch/dispatch.db`; `--state-dir` or `DISPATCH_HOME` overrides that location. Per-run evidence lives under `~/.dispatch/runs/<run-id>/`, including the frozen baseline, candidate workspace, bounded stdout/stderr, structured agent output, checks, patch, events, and inspectable metadata.
 
-After a landing on a Git project, Dispatch records the project's source as a commit and points `refs/dispatch/source` in that repository at it, with a reflog entry `dispatch: Work <id> landed`. A batch makes one commit, `dispatch: <n> results landed together (batch <12 hex>)`, and one `sources.json` entry per result, all naming it. No branch, HEAD, index or file of yours changes. Notes for live agents, and the marks hooks leave for the project owner, are files under `<state>/inbox/` and `<state>/marks/`. Asks to catch up are files under `<state>/catchup/` (`<key>.json` pending, `delivered/<ULID>.<via>.json` taken by a hook, `work/<key>.json` the landings each Work in progress was asked about), and each Claude Code session's newest waiter is named in `<state>/waiters/<session>`. A 3-way landing keeps what it applied as `runs/<id>/delta-landed.patch`, and a batch as `runs/<first member>/batch-<12 hex>.patch`.
+After a landing on a Git project, Dispatch records the project's source as a commit and points `refs/dispatch/source` in that repository at it, with a reflog entry `dispatch: Work <id> landed`. A batch makes one commit, `dispatch: <n> results landed together (batch <12 hex>)`, and one `sources.json` entry per result, all naming it. No branch, HEAD, index or file of yours changes. Notes for live agents, and the marks hooks leave for the project owner, are files under `<state>/inbox/` and `<state>/marks/`; an orchestrating session's messages wait in the same inbox. A project's launch consent is `<state>/projects/launch-<sha256>.json`, beside its check consent, and the task and log of each run `dispatch mcp`'s `start` launched are in `<state>/started/`. Asks to catch up are files under `<state>/catchup/` (`<key>.json` pending, `delivered/<ULID>.<via>.json` taken by a hook (`.<ULID>.<via>.json` while the hook reads it, and left there if the hook stopped before reading it), `work/<key>.json` the landings each Work in progress was asked about), and each Claude Code session's newest waiter is named in `<state>/waiters/<session>`. A 3-way landing keeps what it applied as `runs/<id>/delta-landed.patch`, and a batch as `runs/<first member>/batch-<12 hex>.patch`.
 
 No network service is required to create, execute, inspect, accept, or reject a task, and Dispatch uploads nothing.
 
@@ -391,7 +592,8 @@ No network service is required to create, execute, inspect, accept, or reject a 
 - Experimental developer preview, not a stable 1.0 service.
 - Real-agent testing centers on Codex CLI and Claude Code (see [provider support](provider-support.md)); Cursor Agent and Hermes Agent remain available as an explicit `--agent cursor` or `--agent hermes` choice without a funding contract. Hermes passed attach and native runs in the 0.4.14 conformance trials; its own worktree mode, which 0.4.14 did not recognize, passed with 0.4.15 on 2026-10-16, in one trial without the hook (the last-seen path). Agent installation, authentication, quotas, and provider availability remain external prerequisites.
 - Coherence evidence comes from the fixture matrix and a small number of runs. False-refresh and false-continue rates on real repositories are not measured, no real run has been stopped by the mid-run watcher, and no token, time or cost saving is claimed.
-- One agent per run, no automatic retry, no task decomposition, no agent racing, ML, embeddings, LLM judging, background refresh or network service. The background watcher (`dispatch start`) is one local process per project: it keeps verdicts current, finishes Work whose session ended when you allowed the project's checks, applies only attached work you allowed to integrate, leaves notes for live Claude Code and Hermes sessions that their hooks deliver, asks such an agent once per landing to catch up when a landing broke a declaration its Work relies on, and moves the S0 of attached Git Work whose agent merged a recorded source; it never launches, refreshes or signals agents, and never merges for them. A note asks nothing of an agent; the catch-up ask is the one request Dispatch makes, and only through the runtime's hooks. It recognizes only Claude Code's, Codex's, Cursor Agent's and Hermes Agent's worktrees by itself, sees only Claude Code's and Hermes's sessions end, and scans no processes.
+- One agent per run, no automatic retry, no task decomposition, no agent racing, ML, embeddings, LLM judging, background refresh or network service. The background watcher (`dispatch start`) is one local process per project: it keeps verdicts current, finishes Work whose session ended when you allowed the project's checks, applies only attached work you allowed to integrate, leaves notes for live Claude Code and Hermes 0.18.2 sessions that their hooks deliver, asks such an agent once per landing to catch up when a landing broke a declaration its Work relies on, and moves the S0 of attached Git Work whose agent merged a recorded source; it never launches, refreshes or signals agents, and never merges for them. A note asks nothing of an agent; the catch-up ask is the one request Dispatch makes, and only through the runtime's hooks. It recognizes only Claude Code's, Codex's, Cursor Agent's and Hermes Agent's worktrees by itself, sees only Claude Code's and Hermes's sessions end, and scans no processes.
+- `dispatch mcp` is a stdio child of an orchestrating agent's runtime, never a daemon, socket or network listener. Its `start` launches native runs only under the project's launch consent, and its `send` relays an orchestrator's messages only to live Claude Code sessions: no hook carries messages to Codex, Cursor or native runs, and Hermes 0.23.2's hooks, which run in its gateway, don't take them. No tool lands, refreshes or retries anything, and Dispatch never splits a task.
 
 ## Testing and CI
 

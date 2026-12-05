@@ -25,8 +25,19 @@ struct Fixture {
     state: PathBuf,
 }
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 fn executable(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -77,7 +88,10 @@ impl Fixture {
         let work = if late_write {
             ": > '{root}/started'\nread line < '{root}/gate'\nprintf '// delivered\\n' > src/lib.rs\n: > '{root}/written'\nuntil read line < '{root}/gate'; do :; done"
         } else {
-            "printf '// delivered\\n' > src/lib.rs\n: > '{root}/started'\nread line < '{root}/gate'"
+            // The agent's change lands as one rename, never half-written on
+            // disk, as for `edit_source`; `wait_for_whole_delta` waits out a
+            // check that straddles the rename.
+            "printf '// delivered\\n' > '{root}/delivered'\nmv '{root}/delivered' src/lib.rs\n: > '{root}/started'\nread line < '{root}/gate'"
         };
         let temp = tempfile::tempdir()?;
         let root = temp.path().to_owned();
@@ -188,6 +202,31 @@ printf '{{"type":"result","model":"%s"}}\n' "$model"
             .parse()?)
     }
 
+    /// Wait until the watcher's live Δ (`runs/<run>/attempts/<attempt>/
+    /// delta-live.patch`) holds the agent's whole change: `+// delivered`
+    /// with its newline.
+    fn wait_for_whole_delta(&self) -> Result<()> {
+        let mut seen = None;
+        wait_until(|| {
+            for run in fs::read_dir(self.state.join("runs"))? {
+                let Ok(attempts) = fs::read_dir(run?.path().join("attempts")) else {
+                    continue;
+                };
+                for attempt in attempts {
+                    if let Ok(patch) = fs::read_to_string(attempt?.path().join("delta-live.patch"))
+                    {
+                        seen = Some(patch);
+                    }
+                }
+            }
+            Ok(seen.as_deref().is_some_and(|patch| {
+                patch.contains("\n+// delivered\n")
+                    && !patch.contains("\\ No newline at end of file")
+            }))
+        })
+        .with_context(|| format!("the live delta never held the whole change, last {seen:?}"))
+    }
+
     fn release(&self) -> Result<()> {
         fs::write(self.root.join("gate"), "go\n")?;
         Ok(())
@@ -204,8 +243,15 @@ printf '{{"type":"result","model":"%s"}}\n' "$model"
         wait_until(done)
     }
 
+    /// One edit, made as one change of the source: written outside the source
+    /// and renamed over the file, so the watcher never sees it half-written,
+    /// nor the temporary file. A file written in place is empty for a moment,
+    /// and a watcher that reads it then records that too (see
+    /// `a_file_read_while_it_is_written_is_a_refresh_and_then_the_stop`).
     fn edit_source(&self, path: &str, contents: &str) -> Result<()> {
-        fs::write(self.source.join(path), contents)?;
+        let edit = self.root.join("edit");
+        fs::write(&edit, contents)?;
+        fs::rename(&edit, self.source.join(path))?;
         Ok(())
     }
 
@@ -430,6 +476,11 @@ fn stop_mode_kills_the_agent_when_the_work_is_stale() -> Result<()> {
         let f = Fixture::new(coherence)?;
         let mut child = f.start()?;
         let pid = f.wait_for_agent(&mut child)?;
+        // Git sizes a file with `lstat` before it opens it, so a check that
+        // straddles the agent's rename stages "// delivered" without its
+        // newline: against the second edit, a refresh recorded before the
+        // stop. The source moves only once the watcher has the whole change.
+        f.wait_for_whole_delta()?;
         f.edit_source("src/lib.rs", edit)?;
         // Nothing else ends the agent: it waits on its gate, which only the
         // watcher's stop gets it past. That the stop is not held back is the
@@ -479,6 +530,41 @@ fn stop_mode_kills_the_agent_when_the_work_is_stale() -> Result<()> {
         assert!(!f.accept(id)?.status.success());
         assert_eq!(fs::read_to_string(f.source.join("src/lib.rs"))?, edit);
     }
+    Ok(())
+}
+
+/// A file written in place is empty between its truncation and its write. A
+/// watcher that reads it then records a refresh, which stops nothing without
+/// `stop_on_refresh`; once the write lands, the stop is a second verdict. The
+/// empty file stands for that moment, held open.
+#[test]
+fn a_file_read_while_it_is_written_is_a_refresh_and_then_the_stop() -> Result<()> {
+    let f = Fixture::new("  poll_secs: 1\n  mid_run: stop\n")?;
+    let mut child = f.start()?;
+    let pid = f.wait_for_agent(&mut child)?;
+    f.edit_source("src/lib.rs", "")?;
+    wait_until(|| Ok(f.event_count("coherence.invalidated") == 1))?;
+    assert!(alive(pid));
+    f.edit_source("src/lib.rs", "// delivered\n")?;
+    wait_until(|| Ok(!alive(pid)))?;
+    let result = Fixture::result(&child.output()?)?;
+    assert_eq!(result["execution"]["failure"], "stale_work");
+    let db = rusqlite::Connection::open(f.state.join("dispatch.db"))?;
+    let verdicts = db
+        .prepare(
+            "SELECT event_type, json_extract(payload_json, '$.coherence.decision') FROM events \
+             WHERE event_type LIKE 'coherence.%' ORDER BY id",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    assert_eq!(
+        verdicts,
+        [
+            ("coherence.invalidated".into(), "refresh".into()),
+            ("coherence.invalidated".into(), "stop".into()),
+            ("coherence.stopped".into(), "stop".into()),
+        ]
+    );
     Ok(())
 }
 

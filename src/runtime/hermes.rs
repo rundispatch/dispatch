@@ -2,7 +2,9 @@
 //! Agent 0.18.2 and read from its source: `hermes chat --worktree` makes
 //! `<repo>/.worktrees/hermes-<8 hex>` on a new branch `hermes/hermes-<same
 //! 8 hex>`, and locks it at once with `hermes pid=<pid>`, its own process,
-//! with no start time. When the session ends Hermes runs its
+//! with no start time. Hermes 0.23.2's `--worktree` launch adds ` db=<path>`,
+//! its profile's session store: a file, or the profile home. In 0.18.2, when
+//! the session ends Hermes runs its
 //! `on_session_finalize` hooks, then removes the worktree and its branch,
 //! uncommitted changes and all, unless it holds unpushed commits (`removes`).
 //! The hook gets the main checkout as its payload's `cwd` and the worktree
@@ -66,9 +68,16 @@ pub fn made(root: &Path, worktree: &Path) -> bool {
     session(root, worktree, branch).is_some()
 }
 
-/// The pid in a `hermes pid=<pid>` lock reason.
+/// The pid in a `hermes pid=<pid>` lock reason, or a `hermes pid=<pid>
+/// db=<path>` one, whose path, unquoted, is everything after `db=`; an empty
+/// path names no pid.
 pub fn lock_pid(reason: &str) -> Option<u32> {
-    let pid = reason.strip_prefix("hermes pid=")?;
+    let rest = reason.strip_prefix("hermes pid=")?;
+    let pid = match rest.split_once(" db=") {
+        Some((_, "")) => return None,
+        Some((pid, _)) => pid,
+        None => rest,
+    };
     pid.bytes()
         .all(|byte| byte.is_ascii_digit())
         .then(|| pid.parse().ok())?
@@ -127,17 +136,18 @@ pub fn handle(state: &State, input: &[u8], terminal_cwd: Option<&OsStr>) -> Outp
     // conversation or final response, however long that has grown.
     let event = super::head(input).remove("hook_event_name");
     let worktree = terminal_cwd.map(Path::new);
+    // Its payload names no session, so what waits goes by the worktree.
     let reply = match event.as_ref().and_then(serde_json::Value::as_str) {
         Some("pre_llm_call") => {
             // An ask no edited turn took comes after the notes.
-            let notes = worktree.and_then(|cwd| super::deliver(state, cwd, "pre_llm_call"));
-            let ask = worktree.and_then(|cwd| super::catch_up(state, cwd, "turn"));
+            let notes = worktree.and_then(|cwd| super::deliver(state, cwd, "pre_llm_call", None));
+            let ask = worktree.and_then(|cwd| super::catch_up(state, cwd, "turn", None));
             let context: Vec<String> = notes.into_iter().chain(ask).collect();
             (!context.is_empty()).then(|| serde_json::json!({"context": context.join("\n")}))
         }
         // Only the turn's first verify: the nudges after it are the person's.
         Some("pre_verify") if attempt(input) == Some(0) => worktree
-            .and_then(|cwd| super::catch_up(state, cwd, "verify"))
+            .and_then(|cwd| super::catch_up(state, cwd, "verify", None))
             .map(|ask| serde_json::json!({"action": "continue", "message": ask})),
         Some("pre_verify") => None,
         _ => {
@@ -245,6 +255,8 @@ fn finalize(
         cwd: worktree,
         model: None,
         kind,
+        // Only the end of the process that locked the worktree comes here.
+        locked_here: true,
     };
     super::ingest(state, event).map(|_| ())
 }
@@ -274,7 +286,7 @@ fn hermes_worktree(cwd: &Path, worktree: &Path) -> Result<Option<(PathBuf, Strin
     }
     let mut head = source::git_command(&worktree);
     head.args(["symbolic-ref", "-q", "HEAD"]);
-    let output = head.output().context("failed to run Git")?;
+    let output = crate::process::output(&mut head).context("failed to run Git")?;
     let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let branch = output.status.success().then_some(branch.as_str());
     Ok(session(&repository.main_worktree, &worktree, branch).map(|name| (worktree, name)))
@@ -299,7 +311,9 @@ fn removes(worktree: &Path) -> bool {
     let printed = |args: &[&str]| {
         let mut git = source::git_command(worktree);
         git.args(args);
-        let output = git.output().ok().filter(|output| output.status.success())?;
+        let output = crate::process::output(&mut git)
+            .ok()
+            .filter(|output| output.status.success())?;
         Some(!output.stdout.trim_ascii().is_empty())
     };
     match printed(&["for-each-ref", "--format=%(refname)", "refs/remotes"]) {
@@ -335,7 +349,7 @@ pub fn hook_command(state: &State) -> Result<String> {
 }
 
 /// The first line of the block Dispatch appends, which is how it finds it.
-const MARKER: &str = "# Added by dispatch setup, which removes it unless it is edited.";
+pub(super) const MARKER: &str = "# Added by dispatch setup, which removes it unless it is edited.";
 
 /// The hooks Dispatch installs, each with its timeout. `on_session_finalize`
 /// has Hermes's most, which covers the minute keeping a removed worktree's Δ
@@ -535,7 +549,7 @@ fn ours(text: &str) -> Option<(std::ops::Range<usize>, String)> {
 }
 
 /// The configuration's text, `None` when there is no file.
-fn read(path: &Path) -> Result<Option<String>> {
+pub(super) fn read(path: &Path) -> Result<Option<String>> {
     match fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes)
             .map(Some)
@@ -545,7 +559,7 @@ fn read(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn parse(text: &str, path: &Path) -> Result<serde_yaml::Value> {
+pub(super) fn parse(text: &str, path: &Path) -> Result<serde_yaml::Value> {
     serde_yaml::from_str(text).with_context(|| {
         format!(
             "{} is not valid YAML; it was left untouched",
@@ -554,10 +568,9 @@ fn parse(text: &str, path: &Path) -> Result<serde_yaml::Value> {
     })
 }
 
-/// Write `text` over the configuration at `path`, through a symbolic link if
-/// it is one, after keeping a backup of `existing` beside it. Only if Hermes
-/// will read back exactly Dispatch's hooks running `command`, or none for an
-/// empty `command`.
+/// Write `text` over the configuration at `path`, with a backup of `existing`
+/// beside it (`mcp::save`). Only if Hermes will read back exactly Dispatch's
+/// hooks running `command`, or none for an empty `command`.
 fn write(
     path: &Path,
     existing: Option<&str>,
@@ -573,22 +586,7 @@ fn write(
         "the hooks would not read back as written; {} was left untouched",
         path.display()
     );
-    let backup = match existing {
-        Some(existing) => {
-            let backup = path.with_extension(format!(
-                "yaml.dispatch-backup-{}",
-                Utc::now().format("%Y%m%d%H%M%S")
-            ));
-            // Durably, and readable only by its owner, as Hermes keeps it.
-            crate::state::write_durably(&backup, existing.as_bytes())
-                .with_context(|| format!("failed to keep a backup at {}", backup.display()))?;
-            Some(backup)
-        }
-        None => None,
-    };
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    crate::state::write_durably(&target, text.as_bytes())?;
-    Ok(backup)
+    super::mcp::save(path, existing, text)
 }
 
 #[cfg(test)]
@@ -636,11 +634,25 @@ mod tests {
     #[test]
     fn a_hermes_lock_names_its_pid_and_anything_else_names_none() {
         assert_eq!(lock_pid("hermes pid=83166"), Some(83166));
+        // Hermes 0.23.2's, as the trial recorded it, and with a path that
+        // holds a space, which Hermes writes unquoted.
+        assert_eq!(
+            lock_pid("hermes pid=69593 db=/Users/jese/.hermes/state.db"),
+            Some(69593)
+        );
+        assert_eq!(lock_pid("hermes pid=1 db=/a b/state.db"), Some(1));
+        assert_eq!(lock_pid("hermes pid=1 db=/a extra"), Some(1));
         for other in [
             "hermes pid=",
             "hermes pid=+1",
             "hermes pid=83166 ",
             "hermes pid=x",
+            "hermes pid= db=/a",
+            "hermes pid=1 db=",
+            "hermes pid=1 dbx=/a",
+            "hermes pid=1  db=/a",
+            // What Hermes relocks a worktree with when its TUI exits.
+            "hermes session=x db=/a",
             "claude session x (pid 1 start y)",
             "moving it",
         ] {

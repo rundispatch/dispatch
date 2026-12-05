@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use assert_cmd::cargo_bin_cmd;
 use predicates::prelude::PredicateBooleanExt;
@@ -14,10 +14,14 @@ fn repository(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The stand-in agent `id` at `path`. Only `cp` ever writes it, so no child
+/// another test's thread is forking holds it open for writing, which fails
+/// running it with ETXTBSY.
 fn agent(path: &Path, id: &str, marker: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
+    let staged = path.with_extension("script");
     fs::write(
-        path,
+        &staged,
         format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--version\" ]; then printf '{id} fixture 1.0\\n'; exit 0; fi\n\
@@ -27,6 +31,14 @@ fn agent(path: &Path, id: &str, marker: &Path) -> anyhow::Result<()> {
             marker.display()
         ),
     )?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }

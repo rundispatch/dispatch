@@ -112,8 +112,10 @@ ORDER BY next_verdict IS NULL, next_verdict;
 -- 3. notes_unsettled: notes written that were neither delivered nor
 --    expired. `unsettled` counts those of Work no longer in progress, and
 --    must be 0 once an owner has looked at the project since that Work
---    finished: every note is delivered, or expires. `pending` counts those
---    of Work still in progress, which a hook may still deliver.
+--    finished: every note is delivered, or expires, except one whose hook
+--    stopped between taking and reading it. That file stays in `delivered/`
+--    under a dot-name and is never counted as delivered. `pending` counts
+--    those of Work still in progress, which a hook may still deliver.
 WITH open AS (
     SELECT json_extract(run.outcome_json, '$.lifecycle') = 'working' AS working
     FROM events AS written

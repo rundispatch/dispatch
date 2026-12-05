@@ -449,16 +449,13 @@ def listed_order(watch, candidates):
 
 
 def confirm(watch, question):
-    """Answer a confirmation with its non-Cancel choice."""
+    """Answer with the first choice, the non-Cancel one (focus starts on
+    Cancel, the last). Wait until the frame shows it focused, so the digit
+    is seen to move focus, then Enter."""
     watch.shows(question)
-    for digit in "123":
-        watch.send(digit)
-        watch.settle(0.3)
-        chosen = watch.selected() or ""
-        if "Cancel" not in chosen:
-            watch.send("\r")
-            return
-    raise AssertionError("no choice besides Cancel\n" + watch.screen())
+    watch.send("1")
+    watch.until("the first choice focused", lambda: "Cancel" not in (watch.selected() or "Cancel"))
+    watch.send("\r")
 
 
 # --------------------------------------------------------------- the project
@@ -1535,10 +1532,14 @@ def plain(binary, base):
     watcher = json.loads(records[0])
     assert list(watcher) == ["type", "watcher"] and watcher["type"] == "watcher", records[0]
     assert HEADER.match(watcher["watcher"]), watcher
+    # Added in 0.6.0 for `dispatch mcp`, whose `work` gives these rows too.
+    added = ["asked_to_catch_up", "files_changed", "ready_for_review", "subagent", "task", "workspace"]
     for raw, (_, want) in zip(records[1:], expected):
         record = json.loads(raw)
-        keys = sorted(want) + ["interactions", "needs_you"]
+        keys = sorted(want) + ["interactions", "needs_you"] + added
         assert list(record) == sorted(keys), ("0.4.10 key order (sorted)", list(record))
+        for key in added:
+            record.pop(key)
         assert record["interactions"] in (None, []) or isinstance(record["interactions"], list), record
         record.pop("interactions")
         # No session here waits on anyone (contract D).

@@ -26,8 +26,8 @@ use ulid::Ulid;
 
 use super::{
     ApplyOutcome, apply, auto_apply, awaits_review, patch_line, persist_event,
-    print_review_commands, print_standing, ready_heading, refresh_outcome, registration,
-    result_verification,
+    print_review_commands, print_standing, publish_event, ready_heading, refresh_outcome,
+    registration, result_verification,
 };
 use crate::{
     ApplicationState, AttachCapabilities, AttachConfidence, AttachmentRecord, AttemptDetail,
@@ -424,6 +424,7 @@ pub(crate) fn build(state: &State, prepared: &Prepared, run_id: &str) -> Result<
         error: None,
         diff_stats: DiffStats::default(),
         checks: Vec::new(),
+        final_message: None,
     };
 
     let attempt = AttemptRecord {
@@ -1013,8 +1014,7 @@ pub async fn run_wrapped(state: &State, request: AttachRequest) -> Result<i32> {
             });
         }
     }
-    let spawned = command
-        .spawn()
+    let spawned = process::spawning(|| command.spawn())
         .with_context(|| format!("failed to start {}", argv.join(" ")));
     let mut child = match spawned {
         Ok(child) => child,
@@ -1192,9 +1192,9 @@ fn print_auto_apply_outcome(run: &RunRecord, outcome: &ApplyOutcome) {
 /// A `RunMode::Attached` run whose lifecycle is still `Working` for this
 /// workspace, if one exists (part 14.8's "already attached" refusal and part
 /// 6.9's reattach rule).
-/// Record another runtime session on active Work: a resume, a clear, a
-/// compaction or a fork into the same workspace. The same session reported
-/// twice is recorded once. Waits up to `wait` for the run's lock, which a
+/// Record another runtime session on active Work: a resume, a clear or a
+/// fork into the same workspace. The same session reported twice is
+/// recorded once. Waits up to `wait` for the run's lock, which a
 /// tick holds to record, and a typed command for as long as it runs: a
 /// `finish` through its checks. `false`: the Work finished meanwhile, and a
 /// session never joins finished Work.
@@ -1826,8 +1826,9 @@ pub(super) async fn finish_locked(
             run.status = RunStatus::Failed;
             run.completed_at = Some(Utc::now());
             finish_attachment(&mut run, reason);
-            db.sync_run(&run)?;
-            persist_event(state, db, run_finished_event(&run), &mut run)?;
+            let finished = run_finished_event(&run);
+            let finished = db.commit_run_transition(&mut run, finished)?;
+            publish_event(state, finished, &run)?;
             return Ok(run);
         }
     };
@@ -1871,20 +1872,19 @@ pub(super) async fn finish_locked(
     }
     finish_attachment(&mut run, reason.clone());
 
-    db.sync_run(&run)?;
-    persist_event(
-        state,
-        db,
-        EventRecord {
-            run_id: run.id.clone(),
-            candidate_label: None,
-            event_type: "attach.finished".into(),
-            timestamp: Utc::now(),
-            payload: serde_json::json!({"reason": reason, "workspace_removed": removal}),
-            ..EventRecord::default()
-        },
-        &mut run,
-    )?;
+    // The finished run and its event are one commit, so neither is ever
+    // committed without the other, and the finish comes with a revision of
+    // its own: a read that sees it repairs `metadata.json` too.
+    let finished = EventRecord {
+        run_id: run.id.clone(),
+        candidate_label: None,
+        event_type: "attach.finished".into(),
+        timestamp: Utc::now(),
+        payload: serde_json::json!({"reason": reason, "workspace_removed": removal}),
+        ..EventRecord::default()
+    };
+    let finished = db.commit_run_transition(&mut run, finished)?;
+    publish_event(state, finished, &run)?;
     persist_event(state, db, run_finished_event(&run), &mut run)?;
 
     Ok(run)

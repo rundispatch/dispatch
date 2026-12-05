@@ -6,8 +6,9 @@
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
-    process::{Command, Output, Stdio},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
 };
 
 use dispatch::{
@@ -17,11 +18,43 @@ use dispatch::{
     state::State,
 };
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     state: State,
     root: PathBuf,
     worktree: PathBuf,
+    reaper: Child,
 }
 
 /// A check that says what it looked at, and fails only on a tree holding
@@ -68,6 +101,7 @@ impl Project {
         );
         let state = State::discover(Some(temp.path().join("state"))).unwrap();
         Self {
+            reaper: reaper(temp.path()),
             _temp: temp,
             state,
             root: fs::canonicalize(root).unwrap(),
@@ -140,6 +174,8 @@ impl Drop for Project {
         if self.state.root.join("watchers").exists() {
             let _ = self.dispatch(&["stop"]);
         }
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 

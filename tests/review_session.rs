@@ -1,7 +1,29 @@
 #![cfg(unix)]
 //! Presenter/reviewer integration uses a deterministic executable, never a provider.
 use anyhow::{Context, Result};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) -> Result<()> {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -31,7 +53,7 @@ impl Fixture {
             fs::write(source.join("image.bin"), [0, 1, 2, 3])?;
         }
         let agent = root.join("codex");
-        fs::write(
+        executable(
             &agent,
             r#"#!/usr/bin/env python3
 import pathlib, sys, time
@@ -67,7 +89,6 @@ elif shape == 'huge':
 print('{"type":"result","model":"light-model"}')
 "#,
         )?;
-        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
         fs::write(
             source.join("dispatch.yml"),
             format!(
@@ -125,7 +146,7 @@ print('{"type":"result","model":"light-model"}')
         let root = self.state.parent().unwrap();
         fs::write(root.join("reviewer-scenario"), scenario)?;
         let reviewer = root.join("reviewer fixture λ");
-        fs::write(
+        executable(
             &reviewer,
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, termios, time, tty
@@ -173,7 +194,6 @@ if scenario == 'copy-edit':
 print('fixture reviewer finished', flush=True)
 "#,
         )?;
-        fs::set_permissions(&reviewer, fs::Permissions::from_mode(0o755))?;
         fs::write(
             self.state.join("reviewer.yml"),
             format!(
@@ -211,7 +231,7 @@ fn phase4_plain_review_transition_appears_once_per_delivery() -> Result<()> {
         )?;
         let agent = fixture.source.parent().unwrap().join("codex");
         let script = fs::read_to_string(&agent)?.replace("src/lib.rs", "tests/collision_test.c");
-        fs::write(agent, script)?;
+        executable(&agent, &script)?;
         fixture.exercise(scenario)?;
     }
     Ok(())

@@ -6,6 +6,7 @@ pub(crate) mod catchup;
 pub mod discovery;
 pub mod inbox;
 pub(crate) mod liveness;
+pub mod mcp;
 pub(crate) mod native;
 mod notify;
 pub mod registration;
@@ -125,6 +126,11 @@ pub struct RunRequest {
     pub output: RunOutputMode,
     /// The run this one redoes on the current source (`dispatch refresh`).
     pub refreshed_from: Option<String>,
+    /// The run's id when whoever launched it chose one (`dispatch mcp`).
+    pub run_id: Option<String>,
+    /// Who asked for the run and through which client, recorded as
+    /// `launch.requested` right after `run.created`.
+    pub requested_by: Option<(String, String)>,
 }
 
 pub fn init(state: &State, path: &Path, force: bool) -> Result<()> {
@@ -431,7 +437,7 @@ fn funding_refused_message(profile: &crate::config::ResourceProfile, reason: &st
     )
 }
 
-fn harness_name(id: &str) -> &str {
+pub(crate) fn harness_name(id: &str) -> &str {
     match id {
         "claude" => "Claude Code",
         "codex" => "Codex",
@@ -439,6 +445,24 @@ fn harness_name(id: &str) -> &str {
         "hermes" => "Hermes",
         _ => id,
     }
+}
+
+/// The checks a native launch runs on the host, as consent to it lists them.
+pub(crate) fn listed_checks(baseline: &[String], verify: &[String]) -> String {
+    let mut listed = String::new();
+    for (label, checks) in [
+        ("Baseline checks", baseline),
+        ("Verification checks", verify),
+    ] {
+        listed += &format!("{label}:\n");
+        if checks.is_empty() {
+            listed += "  (none)\n";
+        }
+        for check in checks {
+            listed += &format!("  {check}\n");
+        }
+    }
+    listed
 }
 
 /// What allows a native launch's host commands: the flag, standing consent
@@ -453,42 +477,12 @@ struct NativeAuthority<'a> {
 
 impl NativeAuthority<'_> {
     async fn authorize(&mut self, harness: &str, config: &Config) -> Result<Option<PathBuf>> {
-        if self.allowed_by_flag || config.execution.backend != "local" {
+        if self.allowed_by_flag {
             return Ok(None);
         }
-        if harness.starts_with("fake-")
-            && config.checks.baseline.is_empty()
-            && config.checks.verify.is_empty()
-        {
+        let Some(commands) = crate::consent::native_commands(self.source, harness, config).await?
+        else {
             return Ok(None);
-        }
-        let harness_config = config.harnesses.get(harness);
-        let detection = adapter_for(harness, &config.harnesses)?.detect().await;
-        let executable = detection.executable.with_context(|| {
-            format!(
-                "harness {harness} is unavailable: {}",
-                detection
-                    .detail
-                    .as_deref()
-                    .unwrap_or("executable not found")
-            )
-        })?;
-        let commands = crate::consent::NativeCommands {
-            root: crate::consent::project_root(self.source)?,
-            harness: harness.to_owned(),
-            executable: executable.canonicalize().with_context(|| {
-                format!(
-                    "failed to resolve agent executable {}",
-                    executable.display()
-                )
-            })?,
-            baseline: config.checks.baseline.clone(),
-            verify: config.checks.verify.clone(),
-            model: harness_config.model.clone(),
-            effort: harness_config.effort.clone(),
-            provider: harness_config.provider.clone(),
-            extra_args: harness_config.extra_args.clone(),
-            service_mode: harness_config.allocation_service_mode.clone(),
         };
         if self.this_run.contains(&commands)
             || crate::consent::native_consented(self.state, &commands)?
@@ -505,19 +499,7 @@ impl NativeAuthority<'_> {
             commands.executable.display()
         );
         println!("The agent works in an isolated candidate workspace.");
-        for (label, checks) in [
-            ("Baseline checks", &commands.baseline),
-            ("Verification checks", &commands.verify),
-        ] {
-            println!("{label}:");
-            if checks.is_empty() {
-                println!("  (none)");
-            } else {
-                for check in checks {
-                    println!("  {check}");
-                }
-            }
-        }
+        print!("{}", listed_checks(&commands.baseline, &commands.verify));
         print!("[1] This run only  [2] Allow for this project  [Enter] Cancel: ");
         io::stdout().flush()?;
         let mut answer = String::new();
@@ -632,7 +614,7 @@ pub async fn run_dispatch(state: &State, request: RunRequest) -> Result<RunRecor
 
     state.initialize()?;
     let mut db = Database::open(state.db_path())?;
-    let run_id = Ulid::new().to_string();
+    let run_id = request.run_id.unwrap_or_else(|| Ulid::new().to_string());
     let run_dir = state.run_dir(&run_id);
     fs::create_dir(&run_dir)
         .with_context(|| format!("failed to create run directory {}", run_dir.display()))?;
@@ -771,6 +753,15 @@ pub async fn run_dispatch(state: &State, request: RunRequest) -> Result<RunRecor
     };
     let created = db.commit_run_transition(&mut run, created_event)?;
     publish_event(state, created, &run)?;
+    if let Some((by, client)) = request.requested_by {
+        transition(
+            state,
+            &db,
+            &mut run,
+            "launch.requested",
+            serde_json::json!({"by": by, "client": client, "agent": harness}),
+        )?;
+    }
 
     persist_event(
         state,
@@ -1000,14 +991,28 @@ fn patch_line(candidate: &CandidateRecord) -> String {
 fn print_review_commands(state: &State, run: &RunRecord, validity: Option<&crate::Validity>) {
     println!("Review\n  dispatch diff {}\n", run.id);
     if awaits_review(run) {
-        let decision = validity.map_or(Decision::Continue, |validity| validity.decision);
-        let (step, alternative) =
-            next_step(run, decision, newest_source(state, run).as_ref(), None);
+        let (step, alternative) = review_step(state, run, validity);
         println!("Then\n  {step}");
         if let Some(alternative) = alternative {
             println!("  {alternative}");
         }
     }
+}
+
+/// `next_step` for a result waiting for review as it stands (`validity`;
+/// `None` reads as CONTINUE), unless accept would refuse it for its own
+/// checks (`apply::refused_for_own_checks`): then that refusal's own step.
+fn review_step(
+    state: &State,
+    run: &RunRecord,
+    validity: Option<&crate::Validity>,
+) -> (String, Option<String>) {
+    let decision = validity.map_or(Decision::Continue, |validity| validity.decision);
+    let world_changed = validity.map(|validity| validity.world_changed);
+    if decision == Decision::Continue && apply::refuses_own_checks(run, world_changed) {
+        return (apply::own_checks_step(&run.id), None);
+    }
+    next_step(run, decision, newest_source(state, run).as_ref(), None)
 }
 
 /// What a person can do with a result waiting for review, given its verdict:
@@ -1018,7 +1023,8 @@ fn print_review_commands(state: &State, run: &RunRecord, validity: Option<&crate
 /// attached Work by running its agent again. Work in progress whose agent
 /// was `asked` to catch up waits for its S0 to move, which the project owner
 /// follows and checks. Each names the Work; `watch` and accept's refusal
-/// show the same step.
+/// show the same step. finish and check ask `review_step`, which has no
+/// accept for a CONTINUE that accept refuses for its own checks.
 pub(crate) fn next_step(
     run: &RunRecord,
     decision: Decision,
@@ -1386,6 +1392,15 @@ async fn execute_candidate(
         Ok(result) => {
             usage_categories = result.usage_categories;
             failure = result.failure;
+            if native {
+                let most = crate::FINAL_MESSAGE_CHARS;
+                candidate.final_message = result.final_result.ok().map(|message| {
+                    match message.char_indices().nth(most) {
+                        Some(_) => message.chars().take(most - 1).chain(['…']).collect(),
+                        None => message,
+                    }
+                });
+            }
             if native && result.execution.status == ExecutionStatus::Succeeded && cleanup_confirmed
             {
                 checkpoint = result.checkpoint;
@@ -1782,6 +1797,10 @@ pub fn run_result(run: &RunRecord) -> RunResult {
             .attachment
             .as_ref()
             .and_then(|a| a.workspace_removed.clone()),
+        final_message: run
+            .candidates
+            .first()
+            .and_then(|candidate| candidate.final_message.clone()),
     }
 }
 
@@ -1952,7 +1971,14 @@ pub fn status_json(state: &State, id: Option<&str>, source_path: &Path) -> Resul
             run
         }
     };
-    let run = crate::coherence::with_live_validity(&run);
+    println!("{}", serde_json::to_string(&status_value(state, &run)?)?);
+    Ok(())
+}
+
+/// What `status --json` prints for `run`: its result with the verdict as it
+/// is now, the checks it reused, and how it interacts with other Work.
+pub(crate) fn status_value(state: &State, run: &RunRecord) -> Result<serde_json::Value> {
+    let run = crate::coherence::with_live_validity(run);
     let mut result = serde_json::to_value(run_result(&run))?;
     let reused = Database::open(state.db_path())?
         .events_for_run(&run.id)?
@@ -1970,8 +1996,7 @@ pub fn status_json(state: &State, id: Option<&str>, source_path: &Path) -> Resul
     {
         result["interactions"] = serde_json::Value::Array(projection.json(&run.id));
     }
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+    Ok(result)
 }
 
 pub fn status_jsonl(state: &State, id: Option<&str>, source_path: &Path) -> Result<()> {
@@ -2130,7 +2155,7 @@ pub(crate) fn review_target(
     state: &State,
     command: &ReviewCommand,
 ) -> Result<(RunRecord, OperationLock)> {
-    let (run, lock) = locked_delivery(state, command, true, true)?;
+    let (run, lock) = locked_delivery(state, command, true, true, true)?;
     anyhow::ensure!(
         run.outcome.review == ReviewState::Pending,
         "result has already been reviewed"
@@ -2149,34 +2174,40 @@ pub(crate) fn review_target(
 /// `exact_revision` is for a review of the result as it was shown: the
 /// command line names a run, not a revision, and a verdict the owner records
 /// meanwhile is not a change to the result. Unless `quiet`, a wait is said.
+/// Without `wait`, a held lock is refused at once (`batch::BUSY`).
 fn locked_delivery(
     state: &State,
     command: &ReviewCommand,
     exact_revision: bool,
     quiet: bool,
+    wait: bool,
 ) -> Result<(RunRecord, OperationLock)> {
     let id = state.resolve_run_id(&command.run_id)?;
     anyhow::ensure!(
         id == command.run_id,
         "review requires the complete run identity"
     );
-    let wait = state
-        .load_run(&id)
-        .ok()
-        .filter(|run| {
-            run.outcome.lifecycle == LifecycleState::Finished
-                && run.outcome.work_result == WorkResult::Ready
-        })
-        .map_or(5, |run| run.environment.timeout_secs);
     let path = state.run_dir(&id).join(".operation.lock");
-    if !quiet && OperationLock::is_held(&path)? {
-        eprintln!("Waiting for Work {id}: another process is using it.");
-    }
-    let lock = OperationLock::acquire_wait(
-        &path,
-        "run has a foreground owner",
-        std::time::Duration::from_secs(wait),
-    )?;
+    let lock = if wait {
+        let wait = state
+            .load_run(&id)
+            .ok()
+            .filter(|run| {
+                run.outcome.lifecycle == LifecycleState::Finished
+                    && run.outcome.work_result == WorkResult::Ready
+            })
+            .map_or(5, |run| run.environment.timeout_secs);
+        if !quiet && OperationLock::is_held(&path)? {
+            eprintln!("Waiting for Work {id}: another process is using it.");
+        }
+        OperationLock::acquire_wait(
+            &path,
+            "run has a foreground owner",
+            std::time::Duration::from_secs(wait),
+        )?
+    } else {
+        OperationLock::acquire_within(&path, Duration::ZERO)?.context(batch::BUSY)?
+    };
     let run = state.load_run(&id)?;
     anyhow::ensure!(
         !exact_revision || run.state_revision == command.revision,
@@ -2395,7 +2426,7 @@ pub(crate) fn decide(
     // One lock covers the review and the apply. A result may be reviewed
     // again (the latest revision stands), so this does not require a
     // pending review the way the interactive delivery does.
-    let (run, _lock) = locked_delivery(state, &command, false, quiet)?;
+    let (run, _lock) = locked_delivery(state, &command, false, quiet, true)?;
     if !quiet && let Some(label) = last_seen_changes(&run) {
         println!("{label}");
     }
@@ -2785,12 +2816,7 @@ fn print_check(
         return;
     }
     println!("At accept: {}", accept_scope(state, run, validity));
-    match next_step(
-        run,
-        validity.decision,
-        newest_source(state, run).as_ref(),
-        None,
-    ) {
+    match review_step(state, run, Some(validity)) {
         (step, Some(alternative)) => println!("Next: {step}  (or {alternative})"),
         (step, None) => println!("Next: {step}"),
     }
@@ -2889,6 +2915,8 @@ pub fn refresh_request(
         allow_forwarded_env: options.allow_forwarded_env,
         output: options.output,
         refreshed_from: Some(run.id.clone()),
+        run_id: None,
+        requested_by: None,
     })
 }
 
@@ -3554,7 +3582,8 @@ fn review_locked(
     let reasons = normalize_reasons(reasons)?;
     let mut merged = None;
     // An accept is recorded only once the work has landed. When coherence or
-    // the apply refuses it, the refusal is recorded and the review stays
+    // the apply refuses it, the refusal is recorded, except one for the
+    // Work's own checks, which records nothing; either way the review stays
     // pending: no human acceptance of work that never reached the source.
     if accept && !already_auto_applied {
         let id = run.id.clone();
@@ -3946,7 +3975,7 @@ fn format_duration(ms: u64) -> String {
 
 fn command_version(program: &str, args: &[&str]) -> Option<String> {
     let executable = trusted_host_executable(program).ok()?;
-    let output = Command::new(executable).args(args).output().ok()?;
+    let output = crate::process::output(Command::new(executable).args(args)).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -4080,6 +4109,7 @@ mod tests {
             error: None,
             diff_stats: DiffStats::default(),
             checks: vec![],
+            final_message: None,
         }
     }
 
@@ -4443,6 +4473,54 @@ mod tests {
         );
     }
 
+    /// A STOP names the Work that landed its patch even while that Work's
+    /// `metadata.json` is behind: its landing is committed to SQLite, and the
+    /// file is written only after.
+    #[test]
+    fn a_stop_names_a_landing_whose_metadata_is_not_written_yet() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = State::discover(Some(temp.path().join("state")))?;
+        state.initialize()?;
+        let mut database = Database::open(state.db_path())?;
+        let mut runs = Vec::new();
+        for id in ["01LANDED", "01STOPPED"] {
+            let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+                "id":id, "task":"t", "exact_prompt":"t",
+                "source_path":"/source", "source_kind":"directory", "source_git_head":null,
+                "source_fingerprint":"b", "baseline_path":"/b", "baseline_commit":"abc",
+                "status":"ready_for_evaluation", "created_at":"2026-11-28T10:00:00Z", "completed_at":null,
+                "environment":{"dispatch_version":"t","os":"t","architecture":"t","execution_backend":"local","timeout_secs":30,"cpus":1.0,"memory":"1g","max_parallel":1},
+                "applied_candidate":null
+            }))?;
+            let diff_path = state.run_dir(id).join("delta.patch");
+            write_text(&diff_path, "diff --git a/f.txt b/f.txt\n+f\n")?;
+            run.candidates.push(CandidateRecord {
+                id: format!("{id}-A"),
+                diff_path,
+                ..sample_candidate()
+            });
+            database.sync_run(&run)?;
+            state.save_run(&run)?;
+            runs.push(run);
+        }
+        let (mut landed, stopped) = (runs.remove(0), runs.remove(0));
+        landed.outcome.application = ApplicationState::Applied;
+        landed.status = RunStatus::Applied;
+        let event = EventRecord {
+            run_id: landed.id.clone(),
+            event_type: "result.applied".into(),
+            timestamp: Utc::now(),
+            payload: serde_json::json!({}),
+            ..EventRecord::default()
+        };
+        database.commit_transition(&mut landed, event)?;
+        assert_eq!(
+            apply::landed_by(&state, &stopped),
+            Some("01LANDED".to_owned())
+        );
+        Ok(())
+    }
+
     #[test]
     fn agent_time_after_invalid_uses_only_attempt_timestamps() {
         let mut run: RunRecord = serde_json::from_value(serde_json::json!({
@@ -4512,13 +4590,21 @@ mod tests {
             fs::write(project.join("original.txt"), "original")?;
             let agent = temp.path().join("codex");
             let marker = temp.path().join("spawned");
+            // Only `cp` ever writes the agent, so no child another test's
+            // thread is forking holds it open for writing (ETXTBSY).
+            let staged = agent.with_extension("script");
             fs::write(
-                &agent,
+                &staged,
                 format!(
                     "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fixture; exit 0; fi\nif [ \"$1\" = 'app-server' ]; then\nwhile IFS= read -r line; do\ncase \"$line\" in\n*'\"id\":0'*) printf '%s\\n' '{{\"id\":0,\"result\":{{\"userAgent\":\"fixture\"}}}}' ;;\n*'\"id\":1'*) printf '%s\\n' '{{\"id\":1,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\",\"email\":\"fixture@example.invalid\"}}}}}}' ;;\n*'\"id\":2'*) printf '%s\\n' '{{\"id\":2,\"result\":{{\"rateLimitsByLimitId\":{{}}}}}}'; exit 0 ;;\nesac\ndone\nexit 0\nfi\ntouch '{}'\n",
                     marker.display()
                 ),
             )?;
+            let copied = std::process::Command::new("cp")
+                .arg(&staged)
+                .arg(&agent)
+                .status()?;
+            assert!(copied.success());
             fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
             fs::write(
                 project.join("dispatch.yml"),
@@ -4550,6 +4636,8 @@ mod tests {
                             allow_forwarded_env: false,
                             output: RunOutputMode::Json,
                             refreshed_from: None,
+                            run_id: None,
+                            requested_by: None,
                         },
                     ),
                 )
@@ -4600,6 +4688,7 @@ mod tests {
             error: None,
             diff_stats: DiffStats::default(),
             checks: vec![],
+            final_message: None,
         };
 
         assert_eq!(

@@ -9,9 +9,9 @@
 use std::{
     fs,
     io::Write,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -42,11 +42,56 @@ fn key(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
-    watched: Option<fs::File>,
+    watched: Option<Held>,
+    reaper: Child,
+}
+
+/// The serve lock `hold_watch` took. Dropped, it unlocks, as Dispatch's
+/// `OperationLock` does, before its descriptor closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Project {
@@ -64,6 +109,7 @@ impl Project {
             root: fs::canonicalize(&root).unwrap(),
             state: temp.path().join("state"),
             watched: None,
+            reaper: reaper(temp.path()),
             _temp: temp,
         };
         project.hold_watch();
@@ -87,18 +133,12 @@ impl Project {
         // SAFETY: the descriptor stays open while the lock is held.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(locked, 0);
-        self.watched = Some(file);
+        self.watched = Some(Held(file));
     }
 
-    /// Run the owner: let go of the serve lock, wait until a process
-    /// forked meanwhile no longer holds it with us, and start it.
+    /// Run the owner: let go of the serve lock, and start it.
     fn start_owner(&mut self) {
         self.watched = None;
-        self.until("the serve lock is free", |p| {
-            let probe = fs::File::open(p.serve_lock()).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-        });
         self.ok(&["start"]);
     }
 
@@ -183,10 +223,11 @@ impl Project {
         (worktree, id)
     }
 
-    /// What a `PostToolUse` hook after a tool call in `cwd` gave the agent.
-    fn tool(&self, cwd: &Path) -> Option<String> {
+    /// What a `PostToolUse` hook after a tool call of `session` in `cwd`
+    /// gave the agent: a session takes only its own Work's notes.
+    fn tool(&self, session: &str, cwd: &Path) -> Option<String> {
         let reply = self.claude(&payload(&[
-            ("session_id", "d8e3f50b-7e08-4064-bae3-d75790d0d970".into()),
+            ("session_id", session.into()),
             ("cwd", cwd.to_str().unwrap().into()),
             ("hook_event_name", "PostToolUse".into()),
             ("tool_name", "Bash".into()),
@@ -251,6 +292,8 @@ impl Drop for Project {
             .arg("stop")
             .current_dir(&self.root)
             .output();
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -284,12 +327,12 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
             .iter()
             .all(|id| !p.events(id, "note.written").is_empty())
     });
-    for (worktree, other) in [(&wb, &a), (&wa, &b)] {
-        let heard = p.tool(&worktree.join("src")).expect("one note");
+    for (session, worktree, other) in [("b", &wb, &a), ("a", &wa, &b)] {
+        let heard = p.tool(session, &worktree.join("src")).expect("one note");
         let line = " (Claude Code): both change f (src/lib.rs)";
         assert!(heard.starts_with("Dispatch: other Work touches this Work ("));
         assert!(heard.lines().any(|l| names(l, other, line)), "{heard}");
-        assert_eq!(p.tool(worktree), None, "heard once");
+        assert_eq!(p.tool(session, worktree), None, "heard once");
     }
 
     p.ok(&["finish", &a]);
@@ -328,7 +371,7 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
     .unwrap();
     assert_eq!(sources[0]["landed_run"], a.as_str());
     let commit = sources[0]["commit"].as_str().unwrap();
-    let heard = p.tool(&wb).expect("the landing note");
+    let heard = p.tool("b", &wb).expect("the landing note");
     let lines: Vec<&str> = heard.lines().skip(1).collect();
     assert_eq!(lines.len(), 2, "{heard}");
     let landed = " (Claude Code), landed: both change f (src/lib.rs)";
@@ -337,7 +380,7 @@ fn two_sessions_on_one_declaration_hear_of_each_other_and_of_the_landing() {
         lines[1],
         format!("The source with this change is commit {commit}.")
     );
-    assert_eq!(p.tool(&wa), None, "A, applied, hears nothing more");
+    assert_eq!(p.tool("a", &wa), None, "A, applied, hears nothing more");
 }
 
 /// A real trial's sequence: Work A hears of Work B, which lands a change A
@@ -366,7 +409,7 @@ fn a_landing_merged_before_the_window_reopens_is_not_noted() {
 
     p.start_owner();
     p.until("A has a note", |p| !p.events(&a, "note.written").is_empty());
-    let heard = p.tool(&wa).expect("one note");
+    let heard = p.tool("a", &wa).expect("one note");
     let line =
         " (Claude Code): it changes the signature of validate (src/auth.rs), which this Work uses";
     assert!(heard.lines().any(|l| names(l, &b, line)), "{heard}");
@@ -415,5 +458,5 @@ fn a_landing_merged_before_the_window_reopens_is_not_noted() {
         1,
         "no note of the landing"
     );
-    assert_eq!(p.tool(&wa), None);
+    assert_eq!(p.tool("a", &wa), None);
 }

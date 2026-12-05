@@ -8,9 +8,9 @@
 use std::{
     fs,
     io::Write,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -42,7 +42,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-fn flock(path: &Path) -> fs::File {
+fn flock(path: &Path) -> Held {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let file = fs::OpenOptions::new()
         .create(true)
@@ -55,7 +55,51 @@ fn flock(path: &Path) -> fs::File {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    file
+    Held(file)
+}
+
+/// A lock `flock` took. Dropped, it unlocks, as Dispatch's `OperationLock`
+/// does, before its descriptor closes: a child another test's thread is
+/// starting holds a copy of every descriptor until it execs, and a lock
+/// let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
 }
 
 struct Project {
@@ -63,7 +107,8 @@ struct Project {
     root: PathBuf,
     worktree: PathBuf,
     state: PathBuf,
-    watched: Option<fs::File>,
+    watched: Option<Held>,
+    reaper: Child,
 }
 
 impl Project {
@@ -84,6 +129,7 @@ impl Project {
             worktree: fs::canonicalize(root.join(worktree)).unwrap(),
             state: temp.path().join("state"),
             watched: None,
+            reaper: reaper(temp.path()),
             _temp: temp,
         };
         project.hold_watch();
@@ -98,26 +144,6 @@ impl Project {
     fn hold_watch(&mut self) {
         let lock = format!("serve-{}.lock", Self::key(&self.root));
         self.watched = Some(flock(&self.state.join("locks").join(lock)));
-    }
-
-    /// Let go of the serve lock, and wait until nobody holds it: a process
-    /// forked meanwhile holds it with us until it execs.
-    fn release_watch(&mut self) {
-        self.watched = None;
-        let path = self
-            .state
-            .join("locks")
-            .join(format!("serve-{}.lock", Self::key(&self.root)));
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            let probe = fs::File::open(&path).unwrap();
-            // SAFETY: a non-blocking probe on a descriptor this test owns.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the serve lock stayed held");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn dispatch(&self, args: &[&str]) -> Output {
@@ -199,10 +225,11 @@ impl Project {
     }
 
     /// `PostToolUse` in `cwd` as the probe recorded it, with the tool's
-    /// `stdout`.
+    /// `stdout`, by the session `registered` starts: a session takes only its
+    /// own Work's notes.
     fn tool(cwd: &Path, stdout: &str) -> String {
         payload(&[
-            ("session_id", "d8e3f50b-7e08-4064-bae3-d75790d0d970".into()),
+            ("session_id", "s1".into()),
             (
                 "transcript_path",
                 "/home/u/.claude/projects/p/d8e3f50b.jsonl".into(),
@@ -229,13 +256,32 @@ impl Project {
 
     /// The Work a fresh session in the worktree registered.
     fn registered(&self) -> String {
-        let reply = self.claude(&self.start("s1", "startup"));
+        self.registered_in(&self.worktree, "s1")
+    }
+
+    /// The Work fresh `session` registered in `cwd`.
+    fn registered_in(&self, cwd: &Path, session: &str) -> String {
+        let reply = self.claude(&Self::start_in(cwd, session, "startup"));
         let notice = reply["systemMessage"].as_str().unwrap_or_default();
         let id = notice
             .strip_prefix("Dispatch is tracking this worktree as Work ")
             .and_then(|rest| rest.split(';').next())
             .unwrap_or_else(|| panic!("not registered: {reply}"));
         id.to_owned()
+    }
+
+    /// Session `s9`, Work in a worktree of its own: the session whose shell
+    /// goes into the worktree of `registered`'s, other Work. That worktree,
+    /// and its Work.
+    fn elsewhere(&self) -> (PathBuf, String) {
+        let worktree = ".claude/worktrees/y";
+        git(
+            &self.root,
+            &["worktree", "add", "--quiet", "-b", "y", worktree],
+        );
+        let worktree = fs::canonicalize(self.root.join(worktree)).unwrap();
+        let id = self.registered_in(&worktree, "s9");
+        (worktree, id)
     }
 
     fn run(&self, id: &str) -> Value {
@@ -263,10 +309,20 @@ impl Project {
             .iter()
             .map(|(id, text)| serde_json::json!({"id": id, "text": text}))
             .collect();
+        self.pending(id, notes);
+    }
+
+    /// Leave `notes`, as the inbox holds them, for Work `id`.
+    fn pending(&self, id: &str, notes: Vec<Value>) {
+        self.pending_in(&self.worktree, id, notes);
+    }
+
+    /// `pending`, for Work `id` in `workspace`.
+    fn pending_in(&self, workspace: &Path, id: &str, notes: Vec<Value>) {
         let inbox = serde_json::json!({"version": 1, "run_id": id, "notes": notes});
         let directory = self.state.join("inbox");
         fs::create_dir_all(directory.join("delivered")).unwrap();
-        let path = directory.join(format!("{}.json", Self::key(&self.worktree)));
+        let path = directory.join(format!("{}.json", Self::key(workspace)));
         fs::write(path, inbox.to_string()).unwrap();
     }
 
@@ -282,7 +338,7 @@ impl Project {
 
     /// Run the project owner until `done` holds, then stop it.
     fn owner(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
-        self.release_watch();
+        self.watched = None;
         let output = self.dispatch(&["start"]);
         assert!(output.status.success(), "{output:?}");
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -298,6 +354,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -358,6 +416,29 @@ fn payload(fields: &[(&str, Value)]) -> String {
         .map(|(name, value)| format!("{}: {value}", Value::from(*name)))
         .collect();
     format!("{{{}}}", fields.join(", "))
+}
+
+/// A Claude Code payload of `session` in `cwd`: `event`, then `fields`.
+fn of(session: &str, cwd: &Path, event: &str, fields: Value) -> String {
+    let mut input = serde_json::json!({
+        "session_id": session,
+        "transcript_path": format!("/home/u/.claude/projects/p/{session}.jsonl"),
+        "cwd": cwd, "hook_event_name": event,
+    });
+    for (name, value) in fields.as_object().unwrap() {
+        input[name] = value.clone();
+    }
+    input.to_string()
+}
+
+/// `Stop`'s own fields, of a turn no stop hook kept going.
+fn turn_end() -> Value {
+    serde_json::json!({"stop_hook_active": false, "last_assistant_message": "Done."})
+}
+
+/// Whether the owner took every mark a hook left.
+fn marks_taken(p: &Project) -> bool {
+    !fs::read_dir(p.state.join("marks")).is_ok_and(|mut marks| marks.next().is_some())
 }
 
 /// What a Claude Code hook gave the agent: its `additionalContext`, after
@@ -580,6 +661,61 @@ fn hermes_hears_its_worktrees_notes_before_the_turn_from_a_megabyte_payload() {
     assert_eq!(hermes(Some(&p.worktree)), Value::Null, "delivered once");
 }
 
+/// Two of Dispatch's notes and an orchestrating session's message, as the
+/// inbox keeps them: the notes, then the messages.
+fn notes_then_a_message() -> (Vec<Value>, String) {
+    let message = "Message from the orchestrating session (claude-code):\nRebase on main.";
+    let notes = vec![
+        serde_json::json!({"id": "n1", "text": "Work 01ABC (claude) landed fn f.", "kind": "note"}),
+        serde_json::json!({"id": "n2", "text": "Work 01DEF (hermes) changed fn g."}),
+        serde_json::json!({"id": "01M8MESSAGE0000000000000AA", "text": message, "kind": "message"}),
+    ];
+    let text =
+        format!("Work 01ABC (claude) landed fn f.\nWork 01DEF (hermes) changed fn g.\n{message}");
+    (notes, text)
+}
+
+/// A message and Dispatch's notes share one delivery, in the inbox's order,
+/// and the owner records each under its own kind.
+#[test]
+fn a_message_and_notes_are_delivered_together_in_order_and_recorded_apart() {
+    let mut p = Project::new();
+    let id = p.registered();
+    let (notes, text) = notes_then_a_message();
+    p.pending(&id, notes);
+    let reply = p.claude(&Project::tool(&p.worktree, ""));
+    assert_eq!(context(&reply, "PostToolUse").as_deref(), Some(&text[..]));
+    assert_eq!(p.claude(&Project::tool(&p.worktree, "")), Value::Null);
+    p.owner("recorded the delivery", |p| {
+        p.events(&id, "message.delivered").len() == 1
+    });
+    let notes: Vec<Value> = p
+        .events(&id, "note.delivered")
+        .iter()
+        .map(|event| event["note"].clone())
+        .collect();
+    assert_eq!(notes, ["n1", "n2"]);
+    let message = &p.events(&id, "message.delivered")[0];
+    assert_eq!(message["message"], "01M8MESSAGE0000000000000AA");
+    assert_eq!(message["via"], "PostToolUse");
+}
+
+/// Hermes's `pre_llm_call` carries a message as it carries a note.
+#[test]
+fn hermes_hears_a_message_before_its_next_turn_with_the_notes() {
+    let p = Project::new();
+    let id = p.registered();
+    let (notes, text) = notes_then_a_message();
+    p.pending(&id, notes);
+    let turn = hermes_turn(&p.root, 64 * 1024);
+    let hermes = || {
+        let (output, _) = p.hook("hermes", turn.as_bytes(), &[("TERMINAL_CWD", &p.worktree)]);
+        Project::printed(&output)
+    };
+    assert_eq!(hermes(), serde_json::json!({"context": text}));
+    assert_eq!(hermes(), Value::Null, "once");
+}
+
 /// An ask to catch up that no edited turn took comes with the next turn,
 /// after the turn's notes, and each once.
 #[test]
@@ -707,5 +843,108 @@ fn no_hook_waits_on_the_works_lock_or_the_database_and_the_next_owner_records_it
             .unwrap()
             .next()
             .is_none()
+    );
+}
+
+/// A session whose shell went into another Work's worktree, here from a
+/// worktree that is Work of its own, takes none of that Work's ask to catch
+/// up when its turn ends there. That Work's session takes it at its own.
+#[test]
+fn another_sessions_turn_end_in_a_works_worktree_leaves_its_ask_to_its_session() {
+    let p = Project::new();
+    let theirs = p.registered();
+    p.elsewhere();
+    let ask = "Dispatch: Work 01ABC (Claude Code) landed a change this Work relies on.";
+    p.ask(&theirs, ask);
+    let worktree = &p.worktree;
+    assert_eq!(
+        p.claude(&of("s9", worktree, "Stop", turn_end())),
+        Value::Null
+    );
+    assert_eq!(
+        p.claude(&of("s1", worktree, "Stop", turn_end())),
+        serde_json::json!({"decision": "block", "reason": ask})
+    );
+}
+
+/// Its waits on the person, reported from there, are its own Work's: the
+/// Work whose worktree it is in is never marked as needing you.
+#[test]
+fn another_sessions_waits_in_a_works_worktree_mark_only_its_own_work() {
+    let mut p = Project::new();
+    let theirs = p.registered();
+    let (_, mine) = p.elsewhere();
+    let worktree = p.worktree.clone();
+    let permission = serde_json::json!({
+        "notification_type": "permission_prompt", "message": "Claude needs your permission",
+    });
+    for input in [
+        of("s9", &worktree, "Notification", permission),
+        of("s9", &worktree, "Stop", turn_end()),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.owner("took the marks", marks_taken);
+    assert!(p.events(&theirs, "runtime.needs_you").is_empty());
+    assert!(p.run(&theirs)["attachment"]["needs_you"].is_null());
+    let kinds: Vec<Value> = p
+        .events(&mine, "runtime.needs_you")
+        .iter()
+        .map(|event| event["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["permission", "turn_ended"]);
+}
+
+/// Its end, reported from there, is recorded on its own Work, and the
+/// session of the Work whose worktree it was in goes on.
+#[test]
+fn another_sessions_end_reported_from_a_works_worktree_is_recorded_on_its_own_work() {
+    let mut p = Project::new();
+    let theirs = p.registered();
+    let (_, mine) = p.elsewhere();
+    let end = serde_json::json!({"reason": "prompt_input_exit"});
+    assert_eq!(
+        p.claude(&of("s9", &p.worktree, "SessionEnd", end)),
+        Value::Null
+    );
+    p.owner("took the mark", marks_taken);
+    let run = p.run(&mine);
+    let session = &run["attachment"]["sessions"][0];
+    assert_eq!(session["end_reason"], "prompt_input_exit", "{run}");
+    assert!(p.run(&theirs)["attachment"]["sessions"][0]["ended_at"].is_null());
+    assert!(p.events(&theirs, "runtime.session_ended").is_empty());
+}
+
+/// A compaction brings the session its own Work's notes, as its start
+/// does, and none of the Work whose worktree its shell is in; nor does a
+/// tool call there. That Work's session takes them.
+#[test]
+fn a_compaction_brings_its_own_works_notes_and_none_of_the_work_its_shell_is_in() {
+    let p = Project::new();
+    let theirs = p.registered();
+    let (own, mine) = p.elsewhere();
+    p.inbox(&theirs, &[("n1", "Their note.")]);
+    let yours = serde_json::json!({"id": "n2", "text": "Your note."});
+    p.pending_in(&own, &mine, vec![yours]);
+    let worktree = &p.worktree;
+    let compact = serde_json::json!({"source": "compact", "model": "claude-opus-5-5"});
+    let tool = serde_json::json!({
+        "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""},
+    });
+    for input in [
+        of("s9", worktree, "SessionStart", compact.clone()),
+        of("s9", worktree, "PostToolUse", tool),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    let reply = p.claude(&of("s9", &own, "SessionStart", compact));
+    assert_eq!(
+        context(&reply, "SessionStart").as_deref(),
+        Some("Your note.")
+    );
+    let reply = p.claude(&Project::tool(worktree, ""));
+    assert_eq!(
+        context(&reply, "PostToolUse").as_deref(),
+        Some("Their note.")
     );
 }
