@@ -88,8 +88,9 @@ impl Fixture {
         let work = if late_write {
             ": > '{root}/started'\nread line < '{root}/gate'\nprintf '// delivered\\n' > src/lib.rs\n: > '{root}/written'\nuntil read line < '{root}/gate'; do :; done"
         } else {
-            // The agent's change lands as one rename, so the watcher never
-            // reads it half-written, as for `edit_source`.
+            // The agent's change lands as one rename, never half-written on
+            // disk, as for `edit_source`; `wait_for_whole_delta` waits out a
+            // check that straddles the rename.
             "printf '// delivered\\n' > '{root}/delivered'\nmv '{root}/delivered' src/lib.rs\n: > '{root}/started'\nread line < '{root}/gate'"
         };
         let temp = tempfile::tempdir()?;
@@ -199,6 +200,31 @@ printf '{{"type":"result","model":"%s"}}\n' "$model"
         Ok(fs::read_to_string(self.root.join("agent.pid"))?
             .trim()
             .parse()?)
+    }
+
+    /// Wait until the watcher's live Δ (`runs/<run>/attempts/<attempt>/
+    /// delta-live.patch`) holds the agent's whole change: `+// delivered`
+    /// with its newline.
+    fn wait_for_whole_delta(&self) -> Result<()> {
+        let mut seen = None;
+        wait_until(|| {
+            for run in fs::read_dir(self.state.join("runs"))? {
+                let Ok(attempts) = fs::read_dir(run?.path().join("attempts")) else {
+                    continue;
+                };
+                for attempt in attempts {
+                    if let Ok(patch) = fs::read_to_string(attempt?.path().join("delta-live.patch"))
+                    {
+                        seen = Some(patch);
+                    }
+                }
+            }
+            Ok(seen.as_deref().is_some_and(|patch| {
+                patch.contains("\n+// delivered\n")
+                    && !patch.contains("\\ No newline at end of file")
+            }))
+        })
+        .with_context(|| format!("the live delta never held the whole change, last {seen:?}"))
     }
 
     fn release(&self) -> Result<()> {
@@ -450,6 +476,11 @@ fn stop_mode_kills_the_agent_when_the_work_is_stale() -> Result<()> {
         let f = Fixture::new(coherence)?;
         let mut child = f.start()?;
         let pid = f.wait_for_agent(&mut child)?;
+        // Git sizes a file with `lstat` before it opens it, so a check that
+        // straddles the agent's rename stages "// delivered" without its
+        // newline: against the second edit, a refresh recorded before the
+        // stop. The source moves only once the watcher has the whole change.
+        f.wait_for_whole_delta()?;
         f.edit_source("src/lib.rs", edit)?;
         // Nothing else ends the agent: it waits on its gate, which only the
         // watcher's stop gets it past. That the stop is not held back is the
