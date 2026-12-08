@@ -5,12 +5,15 @@
 //! ran, through the same path a hook's `SessionEnd` takes. The Work then reads
 //! `idle`. Nothing here finishes, applies, closes or signals anything.
 //!
-//! A Hermes worktree's lock, `hermes pid=<pid>`, names its process without a
-//! start time: it is followed the same way, the process told apart from a
-//! recycled pid by having started no later than the worktree was made.
+//! A Hermes worktree's lock, `hermes pid=<pid>`, or Hermes 0.23.2's `hermes
+//! pid=<pid> db=<path>`, names its process without a start time: it is
+//! followed the same way, the process told apart from a recycled pid by
+//! having started no later than the worktree was made. A worktree Hermes
+//! 0.23.2 keeps at exit keeps that lock, naming the exited pid, so its end is
+//! seen through the lock.
 //!
-//! Removal does not stop this. Hermes removes its worktree as its process
-//! exits, and Dispatch notes the removal, by its hook or by seeing the
+//! Removal does not stop this. Hermes 0.18.2 removes its worktree as its
+//! process exits, and Dispatch notes the removal, by its hook or by seeing the
 //! worktree gone, usually before it sees the process gone. The lock went with
 //! the worktree, so the recorded process is followed by its exact identity
 //! alone: once it is gone, its sessions end as for any other gone process.

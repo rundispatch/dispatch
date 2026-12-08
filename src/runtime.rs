@@ -13,13 +13,14 @@
 //!
 //! A hook never waits on Dispatch: a session's end or a wait on the person
 //! is left as a mark for the project owner, and notes and asks to catch up
-//! are delivered to the agent from the files alone (`deliver`, `catch_up`),
-//! before anything else.
+//! are delivered to the agent from the files alone (`deliver`, `catch_up`):
+//! to a session of the Work they are for, wherever its shell is.
 
 pub mod claude;
 pub mod codex;
 pub mod cursor;
 pub mod hermes;
+pub mod mcp;
 
 use std::{
     path::{Path, PathBuf},
@@ -52,6 +53,10 @@ pub struct RuntimeEvent {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub kind: EventKind,
+    /// Whether the workspace's own lock names the session, as its runtime
+    /// reads it: the session works there, though no hook may have recorded
+    /// it on the Work there.
+    pub locked_here: bool,
 }
 
 pub enum EventKind {
@@ -227,6 +232,7 @@ pub fn ingest(state: &State, event: RuntimeEvent) -> Result<Reply> {
                 workspace,
                 event.provider,
                 event.session_id,
+                event.locked_here,
                 what,
             )
         }
@@ -249,6 +255,7 @@ pub fn ingest(state: &State, event: RuntimeEvent) -> Result<Reply> {
                 workspace,
                 event.provider,
                 event.session_id,
+                event.locked_here,
                 what,
             )
         }
@@ -262,6 +269,7 @@ fn leave_mark(
     workspace: PathBuf,
     provider: &str,
     session_id: String,
+    locked_here: bool,
     what: Marked,
 ) -> Result<Reply> {
     let mark = Mark {
@@ -269,6 +277,7 @@ fn leave_mark(
         workspace,
         provider: provider.into(),
         session_id,
+        locked_here,
         at: Utc::now(),
         what,
     };
@@ -276,18 +285,57 @@ fn leave_mark(
     Ok(Reply::Silent)
 }
 
+/// Whether a hook's session takes what waits for the Work whose ID it is
+/// given (`holds`, say); `None` takes it by directory alone.
+pub(crate) type Takes<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
 /// The notes pending for the workspace that holds `cwd`, claimed for
-/// delivery through `via`, the runtime's event. Found from the files alone
-/// (`workspace`): no Git command, database, lock or network is involved.
-pub(crate) fn deliver(state: &State, cwd: &Path, via: &str) -> Option<String> {
-    inbox::claim(state, &workspace(cwd)?, via)
+/// delivery through `via`, the runtime's event, when `takes` accepts the
+/// Work they are for. Found from the files alone (`workspace`): no Git
+/// command, database, lock or network is involved.
+pub(crate) fn deliver(state: &State, cwd: &Path, via: &str, takes: Takes) -> Option<String> {
+    let workspace = accepted(cwd, takes, |w| inbox::recipient(state, w))?;
+    inbox::claim(state, &workspace, via)
 }
 
 /// The ask to catch up pending for the workspace that holds `cwd`, claimed
 /// for delivery through `via` (`stop`, `wake`, `verify` or `turn`), found as
 /// notes are.
-pub(crate) fn catch_up(state: &State, cwd: &Path, via: &str) -> Option<String> {
-    catchup::claim(state, &workspace(cwd)?, via)
+pub(crate) fn catch_up(state: &State, cwd: &Path, via: &str, takes: Takes) -> Option<String> {
+    let workspace = accepted(cwd, takes, |w| catchup::recipient(state, w))?;
+    catchup::claim(state, &workspace, via)
+}
+
+/// The workspace that holds `cwd`, when `takes` accepts the Work that what
+/// waits there is for (`recipient`).
+fn accepted(
+    cwd: &Path,
+    takes: Takes,
+    recipient: impl FnOnce(&Path) -> Option<String>,
+) -> Option<PathBuf> {
+    let workspace = workspace(cwd)?;
+    match takes {
+        Some(takes) => takes(&recipient(&workspace)?).then_some(workspace),
+        None => Some(workspace),
+    }
+}
+
+/// Whether Work `run_id`'s record, its `metadata.json` alone, has the
+/// session `provider` names `id` open: a session takes only its own Work's
+/// notes and asks, though its shell may have gone into another Work's
+/// worktree.
+pub(crate) fn holds(state: &State, run_id: &str, (provider, id): (&str, &str)) -> bool {
+    let run = std::fs::read(state.metadata_path(run_id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::RunRecord>(&bytes).ok());
+    run.and_then(|run| run.attachment)
+        .is_some_and(|attachment| {
+            attachment.sessions.iter().any(|session| {
+                session.provider == provider
+                    && session.session_id == id
+                    && session.ended_at.is_none()
+            })
+        })
 }
 
 /// The workspace that holds `cwd`, from the files alone: the nearest
@@ -607,6 +655,7 @@ mod tests {
                 resumed: false,
                 subagent: None,
             },
+            locked_here: false,
         };
         assert_eq!(ingest(&state, event).unwrap(), Reply::Silent);
         let waiting = RuntimeEvent {
@@ -619,6 +668,7 @@ mod tests {
                 message: "Claude needs your permission".into(),
                 transcript: Some(temp.path().join("s1.jsonl")),
             },
+            locked_here: false,
         };
         assert_eq!(ingest(&state, waiting).unwrap(), Reply::Silent);
         assert!(!state.db_path().exists(), "nothing opened the database");

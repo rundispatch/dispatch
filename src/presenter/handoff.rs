@@ -102,7 +102,7 @@ pub(super) async fn run_named(
     let mut group = ProcessGroupGuard::new(None);
     let mut terminated_group = None;
     let result: Result<_> = async {
-        let mut child = command.spawn()?;
+        let mut child = crate::process::spawning(|| command.spawn())?;
         group = ProcessGroupGuard::new(child.id());
         #[cfg(unix)]
         if launch.terminal {

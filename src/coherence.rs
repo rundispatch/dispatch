@@ -916,6 +916,7 @@ mod tests {
                 error: None,
                 diff_stats: DiffStats::default(),
                 checks: Vec::new(),
+                final_message: None,
             };
             let mut run = old_run_record();
             run.source_path = self.source.clone();

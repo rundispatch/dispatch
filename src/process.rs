@@ -1,7 +1,37 @@
 //! Process identity and liveness: a pid plus its start time and the boot it
 //! belongs to, so a recycled pid is never mistaken for the process Dispatch
 //! recorded. Used by attached work (owner and agent), `serve` adoption, native
-//! crash repair and the executor's process-group cleanup.
+//! crash repair and the executor's process-group cleanup. Every child
+//! Dispatch spawns goes through `spawning` or `output`.
+
+use std::{
+    io,
+    process::{Command, Output, Stdio},
+    sync::{Mutex, PoisonError},
+};
+
+/// Held across each spawn. A spawn creates its child's pipes, and std on
+/// macOS marks them close-on-exec only after creating them, so a child
+/// another thread spawned in between would hold them: a reader of the first
+/// child's output would then wait for EOF until the second child exits.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Run `spawn`, which spawns one child, with no other spawn of this process
+/// in progress.
+pub(crate) fn spawning<T>(spawn: impl FnOnce() -> T) -> T {
+    let _alone = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    spawn()
+}
+
+/// `Command::output`, spawned through `spawning`: stdin null, stdout and
+/// stderr captured.
+pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawning(|| command.spawn())?.wait_with_output()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessIdentity {
@@ -142,10 +172,7 @@ fn process_start(_pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = output(Command::new(program).args(args)).ok()?;
     output
         .status
         .success()
@@ -155,7 +182,14 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{path::Path, time::Duration};
+
     use super::*;
+    use crate::{
+        CheckPhase, CheckStatus,
+        config::ExecutionConfig,
+        executor::{CommandSpec, ExecutionRequest, ExecutionStatus, Executor, run_checks},
+    };
 
     #[test]
     fn a_record_with_the_old_drifting_boot_time_still_names_its_process() {
@@ -177,5 +211,108 @@ mod tests {
         if identity.start.is_some() && identity.boot.is_some() {
             assert_eq!(identity_state(&identity), IdentityState::ExactLive);
         }
+    }
+
+    /// Git (every watcher's and owner's command), an agent, a check and a
+    /// command whose output is captured (`ps`, `sysctl`) spawn nothing while
+    /// another spawn is in progress, and spawn once it ends.
+    #[test]
+    fn git_agents_and_checks_wait_for_a_spawn_in_progress() {
+        const CHILD: &str = "DISPATCH_TEST_HOLD_SPAWN";
+        if std::env::var_os(CHILD).is_none() {
+            // The lock is process-wide: never hold the test runner's.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::git_agents_and_checks_wait_for_a_spawn_in_progress",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // A renamed test would run nothing in the child and still exit 0.
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let operations: [(&str, Operation); 4] = [
+            ("repository", git),
+            ("agent", agent),
+            ("check", check),
+            ("output", captured),
+        ];
+        let (done, finished) = std::sync::mpsc::channel();
+        spawning(|| {
+            for (made, operation) in operations {
+                let (done, workspace) = (done.clone(), temp.path().to_owned());
+                std::thread::spawn(move || done.send((made, operation(&workspace))));
+            }
+            // Without the lock, each is done within milliseconds.
+            if let Ok((made, _)) = finished.recv_timeout(Duration::from_secs(2)) {
+                panic!("{made} was spawned while another spawn was in progress");
+            }
+            for (made, _) in operations {
+                assert!(!temp.path().join(made).exists(), "{made}");
+            }
+        });
+        for _ in operations {
+            let (made, succeeded) = finished.recv_timeout(Duration::from_secs(120)).unwrap();
+            assert!(succeeded && temp.path().join(made).exists(), "{made}");
+        }
+    }
+
+    /// Spawns a child that makes the file it is named for in a workspace;
+    /// whether the child succeeded.
+    type Operation = fn(&Path) -> bool;
+
+    fn git(workspace: &Path) -> bool {
+        let mut init = crate::source::plain_git_command();
+        init.args(["init", "--quiet"])
+            .arg(workspace.join("repository"));
+        crate::source::run_git(init, None, "git init").is_ok_and(|output| output.status.success())
+    }
+
+    fn agent(workspace: &Path) -> bool {
+        let agent = ExecutionRequest::new(
+            CommandSpec::new("/bin/sh").args(["-c", "echo > agent"]),
+            workspace,
+            workspace.join("agent.stdout"),
+            workspace.join("agent.stderr"),
+        );
+        block_on(Executor::new(ExecutionConfig::default()).execute(agent))
+            .is_ok_and(|result| result.status == ExecutionStatus::Succeeded)
+    }
+
+    fn check(workspace: &Path) -> bool {
+        let checks = ["echo > check".to_owned()];
+        let logs = workspace.join("checks");
+        let results = block_on(run_checks(
+            workspace,
+            &checks,
+            CheckPhase::Verify,
+            &logs,
+            60,
+        ));
+        results
+            .iter()
+            .all(|result| result.status == CheckStatus::Passed)
+    }
+
+    fn captured(workspace: &Path) -> bool {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo > output"]).current_dir(workspace);
+        output(&mut command).is_ok_and(|output| output.status.success())
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 }

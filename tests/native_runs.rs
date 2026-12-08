@@ -17,8 +17,19 @@ struct Fixture {
     source: PathBuf,
     state: PathBuf,
 }
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 fn executable(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -539,8 +550,12 @@ fn continuation_rechecks_configuration_and_shared_funding() -> Result<()> {
     Ok(())
 }
 
+/// A missing projection is repaired. One at a higher revision is read past:
+/// loading returns the committed run, and the file is left as it is, since
+/// a projection is never written over a later revision.
 #[test]
-fn reload_repairs_missing_and_higher_stale_projections_without_replaying_work() -> Result<()> {
+fn reload_repairs_a_missing_projection_and_reads_past_a_higher_one_without_replaying_work()
+-> Result<()> {
     for mode in ["success", "clarify"] {
         let f = Fixture::new(mode)?;
         let result = Fixture::result(&f.run(&[])?)?;
@@ -555,17 +570,20 @@ fn reload_repairs_missing_and_higher_stale_projections_without_replaying_work() 
             serde_json::to_value(dispatch::orchestrator::run_result(&repaired))?["attempts"],
             result["attempts"]
         );
+        // Only tampering or a rolled-back dispatch.db puts metadata.json ahead.
         let mut stale = current.clone();
         stale.state_revision += 100;
         stale.outcome.lifecycle = dispatch::LifecycleState::Working;
         stale.execution.as_mut().unwrap().questions.clear();
         stale.attempts.clear();
         state.save_run(&stale)?;
+        let ahead = fs::read(state.metadata_path(id))?;
         let output = f.command().args(["status", id, "--json"]).output()?;
         let status = Fixture::result(&output)?;
         assert_eq!(status["attempts"], result["attempts"]);
         assert_eq!(status["execution"], result["execution"]);
         assert_eq!(status["outcome"], result["outcome"]);
+        assert_eq!(fs::read(state.metadata_path(id))?, ahead);
         assert_eq!(f.count(), if mode == "recovery" { 2 } else { 1 });
         f.no_live_launches()?;
     }

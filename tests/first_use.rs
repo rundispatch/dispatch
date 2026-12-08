@@ -5,8 +5,9 @@
 
 use std::{
     fs,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -15,10 +16,42 @@ use dispatch::{
     state::State,
 };
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
+    reaper: Child,
 }
 
 impl Project {
@@ -38,6 +71,7 @@ impl Project {
         Self {
             root: fs::canonicalize(&root).unwrap(),
             state: temp.path().join("state"),
+            reaper: reaper(temp.path()),
             temp,
         }
     }
@@ -57,6 +91,8 @@ impl Project {
             .current_dir(&self.root)
             .env("HOME", &home)
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("HERMES_HOME", home.join(".hermes"))
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
@@ -69,8 +105,22 @@ impl Project {
         }
     }
 
+    /// Records in `projects/` whose name starts with `prefix`: `""` for
+    /// check consent, beside `native-` and `launch-` consent.
+    fn records(&self, prefix: &str) -> usize {
+        fs::read_dir(self.state.join("projects")).map_or(0, |entries| {
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            names
+                .filter(|name| match prefix {
+                    "" => !name.contains('-'),
+                    prefix => name.starts_with(prefix),
+                })
+                .count()
+        })
+    }
+
     fn consents(&self) -> usize {
-        fs::read_dir(self.state.join("projects")).map_or(0, |entries| entries.count())
+        self.records("")
     }
 
     fn assert_nothing_ran(&self) {
@@ -81,6 +131,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -194,12 +246,18 @@ fn setup_without_a_terminal_cannot_grant_or_install_anything() {
     assert!(text(&output).contains("terminal"), "{}", text(&output));
     assert!(!project.root.join("dispatch.yml").exists());
     assert_eq!(project.consents(), 0);
+    assert_eq!(project.records("launch-"), 0);
     assert!(
         !project
             .temp
             .path()
             .join("home/.claude/settings.json")
             .exists()
+    );
+    // No agent's configuration either: hooks, or Dispatch's MCP server.
+    assert_eq!(
+        files(&project.temp.path().join("home")),
+        Vec::<String>::new()
     );
     assert!(!project.state.join("watchers").exists());
     project.assert_nothing_ran();

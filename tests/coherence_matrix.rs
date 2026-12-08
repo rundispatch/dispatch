@@ -129,6 +129,23 @@ fn write_file(path: &Path, contents: &str) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) -> Result<()> {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 fn commit_all(dir: &Path) -> Result<()> {
     git(dir, &["init", "--quiet"])?;
     git(dir, &["add", "-A"])?;
@@ -2446,8 +2463,7 @@ fn mention_run(
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'fixture 1.0\\n'; exit 0; fi\nmkdir -p \"$(dirname {path})\"\ncat > {path} <<'DELTA'\n{delta}DELTA\nprintf '{{\"type\":\"result\",\"model\":\"fixture\"}}\\n'\n"
     );
-    fs::write(&agent, script)?;
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
+    executable(&agent, &script)?;
     write_file(
         &source.join("dispatch.yml"),
         &format!(

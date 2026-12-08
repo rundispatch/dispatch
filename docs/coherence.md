@@ -22,7 +22,7 @@ does not change how agents are launched or admitted. It never starts an agent by
 
 | Concept | Meaning | Where it lives in the code |
 |---|---|---|
-| S0 | The snapshot the run started from. | The run's private baseline repository: `RunRecord.baseline_path`, `baseline_commit` (and `source_fingerprint`: for a Git source, a hash of its tracked and non-ignored untracked files; under `coherence.accept: strict` and for a plain directory, the whole tree, ignored files included). The baseline commit tracks only the paths the source's ignore rules include (repository `.gitignore` files and `info/exclude`); ignored files are still copied onto disk so build caches remain available, and a plain-directory source, which has no ignore rules, keeps tracking everything. |
+| S0 | The snapshot the run started from. | The run's private baseline repository: `RunRecord.baseline_path`, `baseline_commit` (and `source_fingerprint`: for a Git source, a hash of its tracked and non-ignored untracked files; under `coherence.accept: strict` and for a plain directory, the whole tree, ignored files included). The baseline commit tracks only the paths the source's ignore rules include (repository `.gitignore` files and `info/exclude`); ignored files are still copied onto disk so build caches remain available, and the candidate workspace ignores them too, `info/exclude` included. Another Git repository or worktree inside a Git source that its ignore rules exclude, such as a runtime's worktree under `.claude/worktrees/`, is not copied at all, unless it lies inside another repository that is copied, such as a submodule, which is copied whole with it, and except under `coherence.accept: strict`, which copies the whole tree. A `.git` is never copied. S0, Δ, the world and the verdict are unchanged by this, but a run's own checks no longer see those repositories' files: a check that depends on an ignored nested clone can fail where it passed, and a tracked symlink into one dangles in the workspace. This matches accept time, where the merged checks never had those files. A plain-directory source, which has no ignore rules, keeps tracking everything. |
 | Δ | The patch the agent produced. | The candidate's `diff_path` (`git diff --binary --full-index --no-renames`). Mid-run, a work-in-progress patch of the live workspace. |
 | World (S1) | The source tree now, minus what its own ignore rules exclude. | Computed on demand as `world::WorldObservation`; never stored as a snapshot. |
 | MustHold | A fact the work relied on, derived from (S0, Δ). | `MustHold` (`kind`: `Signature` or `File`; `origin`: `Modified`, `Referenced`, `FileFallback` or `Mentioned`, a weak fact). |
@@ -416,6 +416,20 @@ For Work whose S0 moved (see "S0 history"), the unmoved reason names it: `Merged
 run — the source has not moved since the Work's S0 moved to <8 hex>, so the merged result is
 the Work's own tree`, in `finish`, `check` and `accept` alike (0.4.18).
 
+**A result whose own checks failed** (0.6.0). When the merged checks do not run because
+the merged result is the Work's own tree (the source has not moved since its S0,
+`coherence.accept: strict`, or a frozen configuration that cannot be read), the Work's
+own checks are that tree's checks. If they failed or were inconclusive, accept refuses
+before it applies anything, and records nothing:
+
+```text
+<id> was not applied: its own checks failed, and the merged result is the Work's own tree, so they are its checks. Nothing was applied and no review was recorded. Next: dispatch show <id> for its checks' output, then dispatch reject <id>.
+```
+
+For inconclusive checks it says `its own checks were inconclusive`. `--despite-refresh`
+does not get past it. `finish` and `check` give the same next step in place of `dispatch
+accept`, and `dispatch mcp`'s `propose_landing` offers no `accept` for such a result.
+
 `watch`'s accept notice and the review screen show the same outcome. `finish`, a
 native result's summary and `check` print the line that predicts it (`At accept: …`),
 from the same conditions.
@@ -685,7 +699,9 @@ records no verdict; verdicts, liveness and interactions stay on the `poll_secs` 
   `Interrupted` with work result `cancelled`, `FailureKind::StaleWork` and exit code 1.
   If the goal deadline had already passed, the failure is `Deadline` instead. The partial
   patch is kept; no review is recorded (asserted by `tests/coherence_watch.rs`). A verdict that arrives after the attempt has
-  ended is recorded but can no longer stop anything.
+  ended is recorded but can no longer stop anything. Since 0.6.0 only the first verdict
+  that stops the attempt stops it: one that arrives while the agent is being stopped is
+  recorded as a verdict (`coherence.invalidated`), not as a second `coherence.stopped`.
 
 ## Work against Work: interactions (`interactions.rs`)
 
@@ -759,7 +775,7 @@ removed when it exits.
 
 **Notes.** Since 0.4.18 the owner also turns `SameDeclaration`, `Uses` and
 `TextualOverlap` interactions, and landings that had one with a Work, into a note
-for that Work's live Claude Code or Hermes session, in fixed text
+for that Work's live Claude Code or Hermes 0.18.2 session, in fixed text
 (`coherence::notes`; "Notes to live agents" in [attach.md](attach.md)). A
 file-level interaction never makes a note. The note changes no verdict.
 
@@ -808,7 +824,8 @@ has checked that the work still holds may apply it anyway:
 - an explanation is required (`--explanation` or `--explanation-file`);
 - `coherence::gate` then runs `checks.verify` on the merged tree regardless of the
   analysis level (`AcceptGate::Overridden`); a failing check refuses, and so does a
-  configuration where no check can run;
+  configuration where no check can run. A result accept refuses for its own checks
+  ("A result whose own checks failed", above) is refused with or without it;
 - the apply goes through `source::apply_checked` against the verified world digest, under
   the same locks and fences as any accept;
 - `CoherenceRecord.overridden` keeps the overridden verdict, `coherence.validity`

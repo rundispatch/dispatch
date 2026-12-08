@@ -3,11 +3,12 @@
 //! the `ExitWorktree` tool with `action: remove`, which does not run
 //! `WorktreeRemove`; and `Notification` and `Stop`, when the session waits on
 //! the person) as `RuntimeEvent`s, and the reply Claude Code shows the
-//! person. `SessionStart` and `PostToolUse` also deliver pending notes to the
-//! agent, as `additionalContext`: Claude Code shows it to the model before
-//! the first prompt, or right after the tool's result. A pending ask to catch
-//! up is delivered at `Stop`, which it keeps going, or by the waiter, a second
-//! `Stop` hook that wakes an idle session (`wait`).
+//! person. `SessionStart` and `PostToolUse` also deliver pending notes, and
+//! an orchestrating session's messages, to the agent, as `additionalContext`:
+//! Claude Code shows it to the model before the first prompt, or right after
+//! the tool's result. A pending ask to catch up is delivered at `Stop`, which
+//! it keeps going, or by the waiter, a second `Stop` hook that wakes an idle
+//! session (`wait`), as it does for a message.
 //!
 //! A subagent in its own worktree (`isolation: worktree`) is a session of its
 //! own (`isolated`): `SubagentStart` registers it and delivers notes, as
@@ -27,7 +28,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{EventKind, Hook, Reply, RuntimeEvent};
-use crate::{NeedsYouKind, Subagent, orchestrator::catchup, state::State};
+use crate::{
+    NeedsYouKind, Subagent,
+    orchestrator::{catchup, inbox},
+    state::State,
+};
 
 #[derive(Deserialize)]
 struct Input {
@@ -97,7 +102,7 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
         });
     let (session_id, transcript) = match &subagent {
         Some(subagent) => (
-            format!("{}_agent-{}", input.session_id, subagent.agent_id),
+            agent_session(&input.session_id, &subagent.agent_id),
             input.agent_transcript_path.or(input.transcript_path),
         ),
         None => (input.session_id, input.transcript_path),
@@ -105,6 +110,12 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
     let kind = match input.hook_event_name.as_str() {
         "SessionStart" => {
             let source = input.source.unwrap_or_else(|| "startup".into());
+            // A compaction goes on with the same session in the same
+            // process, so it starts nothing: its `cwd` is wherever a `cd`
+            // left the shell, another Work's worktree included.
+            if source == "compact" {
+                return Ok(None);
+            }
             // A new session, or a fork into its own workspace, begins before
             // any edit; anything else may follow edits made earlier.
             let resumed = !matches!(source.as_str(), "startup" | "fork");
@@ -168,6 +179,7 @@ pub fn parse(input: &[u8]) -> Result<Option<RuntimeEvent>> {
         cwd,
         model,
         kind,
+        locked_here: false,
     }))
 }
 
@@ -183,6 +195,12 @@ fn isolated<'a>(cwd: &Path, agent_id: &'a str) -> Option<&'a str> {
         .join("worktrees")
         .join(format!("agent-{id}"));
     (super::session_id(id) && super::workspace(cwd)?.ends_with(own)).then_some(id)
+}
+
+/// The session of subagent `agent_id` under its parent's `session`: a
+/// session of its own, as its Work records it.
+fn agent_session(session: &str, agent_id: &str) -> String {
+    format!("{session}_agent-{agent_id}")
 }
 
 /// What `dispatch hook claude` prints, and its exit status.
@@ -203,7 +221,8 @@ const REMOVAL_DEADLINE: Duration = Duration::from_secs(240);
 pub fn handle(state: &State, input: &[u8]) -> Output {
     // Asks and notes first, from the payload's head: a tool's output or the
     // last message can make the rest larger than Dispatch reads. Once claimed
-    // they are always printed.
+    // they are always printed. At a start, notes come once the session is
+    // recorded on its Work.
     let head = super::head(input);
     let text = |name: &str| head.get(name).and_then(Value::as_str);
     let (event, cwd) = (text("hook_event_name"), text("cwd").map(Path::new));
@@ -211,10 +230,25 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     // takes no note or ask there: they are the Work's there.
     let agent = text("agent_id");
     let subagent = agent.and_then(|id| isolated(cwd?, id));
-    let takes = agent.is_none() || subagent.is_some();
     if subagent.is_none() && matches!(event, Some("SubagentStart" | "SubagentStop")) {
         return notice(Ok(Reply::Silent), None);
     }
+    // Only a session of the Work takes that Work's notes and asks, as the
+    // shell's directory may be another Work's worktree: the session as the
+    // Work records it, or the one the workspace's own lock names, which no
+    // hook may have recorded there (a resume from the main checkout).
+    let session = match (text("session_id"), agent, subagent) {
+        (Some(id), _, Some(agent)) => Some(agent_session(id, agent)),
+        (Some(id), None, None) => Some(id.to_owned()),
+        _ => None,
+    };
+    let locked_here = || cwd.is_some_and(|cwd| own_lock(cwd, subagent));
+    let takes = |work: &str| {
+        session
+            .as_deref()
+            .is_some_and(|id| super::holds(state, work, ("claude", id)) || locked_here())
+    };
+    let deliver = |via: &str| super::deliver(state, cwd?, via, Some(&takes));
     // An ask to catch up keeps the turn, or the subagent's run, going, as its
     // reason, so it has not ended. Never on one a stop hook already kept
     // going.
@@ -223,9 +257,9 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
         Some("SubagentStop") => Some("subagent_stop"),
         _ => None,
     };
-    if let Some(via) = via.filter(|_| takes)
+    if let Some(via) = via
         && head.get("stop_hook_active") != Some(&Value::Bool(true))
-        && let Some(reason) = cwd.and_then(|cwd| super::catch_up(state, cwd, via))
+        && let Some(reason) = cwd.and_then(|cwd| super::catch_up(state, cwd, via, Some(&takes)))
     {
         return Output {
             stdout: serde_json::json!({"decision": "block", "reason": reason}).to_string(),
@@ -236,19 +270,18 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     if let (Some("SubagentStop"), Some(cwd), Some(id)) = (event, cwd, subagent) {
         return notice(stopped(state, cwd, id), None);
     }
-    let notes = match (event, cwd) {
-        (Some(event @ ("SessionStart" | "SubagentStart" | "PostToolUse")), Some(cwd)) if takes => {
-            super::deliver(state, cwd, event).map(|notes| (event, notes))
-        }
-        _ => None,
-    };
     if event == Some("PostToolUse") {
+        let notes = deliver("PostToolUse").map(|notes| ("PostToolUse", notes));
         return notice(Ok(Reply::Silent), notes);
     }
+    // At a start, once the session is recorded on the Work it starts or
+    // joins, so that it takes that Work's notes.
+    let start = event.filter(|event| matches!(*event, "SessionStart" | "SubagentStart"));
+    let started = || Some((start?, deliver(start?)?));
     let mut event = match parse(input) {
         Ok(Some(event)) => event,
-        Ok(None) => return notice(Ok(Reply::Silent), notes),
-        Err(error) => return notice(Err(error), notes),
+        Ok(None) => return notice(Ok(Reply::Silent), started()),
+        Err(error) => return notice(Err(error), started()),
     };
     // Read only in a project someone watches: it takes a `ps`.
     if let EventKind::Start {
@@ -259,13 +292,21 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     {
         subagent.locked = agent_locked(&event.cwd, &subagent.agent_id);
     }
+    // The waits and the end of a session no hook recorded land by its lock.
+    if matches!(
+        event.kind,
+        EventKind::NeedsYou { .. } | EventKind::End { .. }
+    ) {
+        event.locked_here = locked_here();
+    }
     // Recorded only, never replied to: `Stop`'s stdout reaches Claude Code.
     if matches!(event.kind, EventKind::NeedsYou { .. }) {
         let _ = super::ingest(state, event);
         return notice(Ok(Reply::Silent), None);
     }
     if !matches!(event.kind, EventKind::WorkspaceRemoved) {
-        return notice(super::ingest(state, event), notes);
+        let reply = super::ingest(state, event);
+        return notice(reply, started());
     }
     // Run it where a deadline can be kept; if the deadline passes, this
     // process exits and the attempt with it, leaving nothing half-written
@@ -309,6 +350,21 @@ fn stopped(state: &State, cwd: &Path, agent_id: &str) -> Result<Reply> {
         return Ok(Reply::Silent);
     };
     super::stopped(state, &workspace, agent_id).context("keeping this subagent's changes")
+}
+
+/// Whether the worktree holding `cwd` is locked by the hook's own session,
+/// read from its lock file alone: a `claude session` lock naming the Claude
+/// Code process this hook runs under, or, for `agent`, a subagent in its own
+/// worktree, that subagent's agent lock. Never an agent lock by its process:
+/// it names the parent session's, an orchestrating session whose shell may
+/// only have gone there.
+fn own_lock(cwd: &Path, agent: Option<&str>) -> bool {
+    let lock = super::workspace(cwd).and_then(|workspace| worktree_signals(&workspace).lock);
+    match (lock, agent) {
+        (Some(Lock::Session { pid, .. }), None) => parent() == Some(pid),
+        (Some(Lock::Agent { id, .. }), Some(agent)) => id == agent,
+        _ => false,
+    }
 }
 
 /// Whether the worktree holding `cwd` has the agent lock of `agent_id`, and
@@ -362,11 +418,16 @@ pub const MAX_WAIT: Duration = Duration::from_secs(WAITER_TIMEOUT - 60);
 /// Claude Code runs in the background (`asyncRewake`). Its exit status 2
 /// gives the session its stderr, waking it when idle, or at the next tool
 /// call when busy (observed with Claude Code 2.1.296). It waits for an ask
-/// to catch up for its workspace, looking once a second with one `stat`, and
-/// leaves at once in a project nobody watches or a workspace the owner keeps
-/// no record for. It leaves when a newer waiter of its session starts, when
-/// its session ends (its parent, the Claude Code process, changes), and
-/// after `max_wait`. It never prints to stdout.
+/// to catch up for its workspace, or for a message from an orchestrating
+/// session in its inbox, which it delivers after the notes there; a message
+/// that does not fit after them goes in the next delivery. It looks once a
+/// second, with one `stat` of the ask and one read of the inbox, and takes
+/// either only for Work its session is open on (`holds`) or in a workspace
+/// whose own lock names it (`own_lock`). It leaves at once
+/// in a project nobody watches or a workspace the owner keeps no record
+/// for. It leaves when a newer waiter of its session starts, when its
+/// session ends (its parent, the Claude Code process, changes), and after
+/// `max_wait`. It never prints to stdout.
 pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
     let (began, claude) = (Instant::now(), parent());
     let quiet = Output {
@@ -389,6 +450,8 @@ pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
         return quiet;
     };
     let pending = catchup::pending(state, &workspace);
+    let ours =
+        |work: &String| super::holds(state, work, ("claude", session)) || own_lock(cwd, None);
     // A second first: an ask waiting at this `Stop` is the `Stop` hook's to
     // deliver, keeping the turn going rather than waking it once it ended.
     loop {
@@ -396,9 +459,16 @@ pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
         if began.elapsed() >= max_wait || parent() != claude || !newest.still() {
             return quiet;
         }
-        if pending.exists()
-            && let Some(text) = catchup::claim(state, &workspace, "wake")
-        {
+        let text = if pending.exists() {
+            catchup::recipient(state, &workspace)
+                .filter(&ours)
+                .and_then(|_| catchup::claim(state, &workspace, "wake"))
+        } else {
+            inbox::messaged(state, &workspace)
+                .filter(&ours)
+                .and_then(|_| inbox::claim(state, &workspace, "wake"))
+        };
+        if let Some(text) = text {
             return Output {
                 stdout: String::new(),
                 stderr: text,
@@ -406,6 +476,23 @@ pub fn wait(state: &State, input: &[u8], max_wait: Duration) -> Output {
             };
         }
     }
+}
+
+/// Whether a waiter of `session` waits now: one passed its gates and wrote
+/// its pid to `waiters/<session>` (`Newest::start`) less than `MAX_WAIT`
+/// ago, and that process runs.
+pub(crate) fn waiting(state: &State, session: &str) -> bool {
+    if !super::session_id(session) {
+        return false;
+    }
+    let path = state.root.join("waiters").join(session);
+    let recent = fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|written| written.elapsed().is_ok_and(|age| age < MAX_WAIT));
+    let pid = fs::read_to_string(&path)
+        .ok()
+        .and_then(|pid| pid.parse().ok());
+    recent && pid.is_some_and(crate::process::pid_exists)
 }
 
 /// A waiter as the newest of its session's: `waiters/<session>` is its own
@@ -546,11 +633,20 @@ pub const START_ADVICE: &str = "Claude Code: local commits reach a claude --work
 pub const SUBAGENT_START_ADVICE: &str = "Claude Code: a subagent's worktree starts from the \
      checkout's HEAD; uncommitted changes are not copied.";
 
+/// `$CLAUDE_CONFIG_DIR`, where Claude Code keeps the user's configuration in
+/// place of `~/.claude` and `~/.claude.json`. An empty value is unset: it
+/// would put Claude Code's files in the working directory.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|directory| !directory.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Where Claude Code keeps the user's settings: `$CLAUDE_CONFIG_DIR`, or
 /// `~/.claude`.
 pub fn settings_path() -> Result<std::path::PathBuf> {
-    let directory = match std::env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(directory) => std::path::PathBuf::from(directory),
+    let directory = match config_dir() {
+        Some(directory) => directory,
         None => std::path::PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
             .join(".claude"),
     };
@@ -864,11 +960,10 @@ pub fn liveness(lock: &Lock) -> Liveness {
 
 /// `pid`'s start time as Claude Code writes it in a lock: `ps -o lstart=` in UTC.
 pub(super) fn process_start_utc(pid: u32) -> Option<String> {
-    let output = std::process::Command::new("ps")
-        .env("TZ", "UTC0")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let mut ps = std::process::Command::new("ps");
+    ps.env("TZ", "UTC0")
+        .args(["-o", "lstart=", "-p", &pid.to_string()]);
+    let output = crate::process::output(&mut ps).ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
     let start = one_spaced(text.trim());
     (output.status.success() && !start.is_empty()).then_some(start)
@@ -1143,6 +1238,21 @@ mod tests {
         // The matcher setup installs names exactly the types parsed as marks.
         let names: Vec<&str> = WAITING.iter().map(|(name, _)| *name).collect();
         assert!(INSTALLED.contains(&("Notification", Some(&names.join("|")), 5, "", false)));
+    }
+
+    /// A compaction goes on with the session wherever its shell is: no
+    /// event, unlike a resume.
+    #[test]
+    fn a_compaction_is_no_start() {
+        let start = |source: &str| {
+            let fields = serde_json::json!({"source": source, "model": "claude-opus-5-5"});
+            parse(&probe("SessionStart", fields)).unwrap()
+        };
+        assert!(start("compact").is_none());
+        assert!(matches!(
+            start("resume").unwrap().kind,
+            EventKind::Start { resumed: true, .. }
+        ));
     }
 
     /// Only in its own worktree is a subagent a session of its own, named
@@ -1432,8 +1542,9 @@ mod tests {
 
     const ASK: &str = "Dispatch: Work 01AAAAAA (Claude Code) landed a change this Work relies on.";
 
-    /// A watched repository with a linked worktree in which an ask to catch
-    /// up waits: the state, the worktree, and the lock that watches it.
+    /// A watched repository with a linked worktree whose Work, the probe's
+    /// session open on it, an ask to catch up waits for: the state, the
+    /// worktree, and the lock that watches it.
     fn asked(temp: &Path) -> (State, PathBuf, crate::lock::OperationLock) {
         let temp = fs::canonicalize(temp).unwrap();
         let repo = temp.join("repo");
@@ -1460,10 +1571,39 @@ mod tests {
         let state = State {
             root: temp.join("state"),
         };
+        let request = crate::orchestrator::attach::AttachRequest {
+            workspace: worktree.clone(),
+            root: Some(repo.clone()),
+            task: None,
+            agent: Some("claude".into()),
+            pid: None,
+            command: None,
+            allow_unsafe_local: false,
+            auto_apply: false,
+            runtime: None,
+        };
+        let run = crate::orchestrator::attach::create(&state, request).unwrap();
+        let session = crate::RuntimeSession {
+            provider: "claude".into(),
+            session_id: "96fce6bd-fe23-4b1c-bd1e-b171635c421b".into(),
+            source: "startup".into(),
+            started_at: chrono::Utc::now(),
+            ended_at: None,
+            end_reason: None,
+            model: None,
+            subagent: None,
+        };
+        let recorded = crate::orchestrator::attach::record_session_start(
+            &state,
+            &run.id,
+            session,
+            Duration::ZERO,
+        );
+        assert!(recorded.unwrap());
         let serving = crate::orchestrator::background::acquire(&state, &repo).unwrap();
         let pending = catchup::pending(&state, &worktree);
         fs::create_dir_all(pending.with_file_name("delivered")).unwrap();
-        let ask = serde_json::json!({"version": 1, "run_id": "r", "landings": [], "text": ASK});
+        let ask = serde_json::json!({"version": 1, "run_id": run.id, "landings": [], "text": ASK});
         fs::write(&pending, ask.to_string()).unwrap();
         (state, worktree, serving)
     }

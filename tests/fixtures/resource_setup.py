@@ -32,7 +32,7 @@ for line in sys.stdin:
     print(json.dumps({'id':q['id'],'result':r}),flush=True)
 '''
         (bins/provider).write_text(script);(bins/provider).chmod(0o755)
-    env={'HOME':str(home),'PATH':str(bins)+os.pathsep+os.environ['PATH'],'USER':'dispatch-fixture','DISPATCH_COLOR':'truecolor','COLORTERM':'truecolor','NO_COLOR':None,'OPENAI_API_KEY':'not-a-real-key','ANTHROPIC_API_KEY':'not-a-real-key'}
+    env={'HOME':str(home),'CODEX_HOME':str(home/'.codex'),'HERMES_HOME':str(home/'.hermes'),'PATH':str(bins)+os.pathsep+os.environ['PATH'],'USER':'dispatch-fixture','DISPATCH_COLOR':'truecolor','COLORTERM':'truecolor','NO_COLOR':None,'OPENAI_API_KEY':'not-a-real-key','ANTHROPIC_API_KEY':'not-a-real-key'}
     captures=os.environ.get('DISPATCH_SETUP_CAPTURES',str(root/'captures'))
     def session(name,args=None):return Session([binary,'--state-dir',str(state)]+(args or []),source,captures,name,env=env,width=100,height=36)
     # Setup is chosen, not typed. Rows with no profiles: 1 Add Claude Code,
@@ -153,9 +153,10 @@ for line in sys.stdin:
     # Replacing them is deliberate. Rows: 1 sh ./verify.sh, 2-4 the three,
     # 5 Other command…, 6 Save selected checks, 7 Keep current checks, 8 Cancel setup.
     with session('checks-replace',['--plain','setup','--checks']) as ui:
-        ui.wait('1) Change checks');ui.send('1\r');ui.wait('8) Cancel setup')
-        for row in '2341':ui.wait('[7] >');ui.send(row+'\r')
-        ui.wait('[7] >');ui.send('6\r');ui.wait('Checks saved to dispatch.yml: sh ./verify.sh');ui.finish()
+        ui.wait('1) Change checks');ui.send('1\r');ui.wait('8) Cancel setup');ui.wait('[7] >')
+        # Focus stays on each row toggled.
+        for row in '2341':ui.send(row+'\r');ui.wait(f'[{row}] >')
+        ui.send('6\r');ui.wait('Checks saved to dispatch.yml: sh ./verify.sh');ui.finish()
     assert (source/'dispatch.yml').read_bytes()==b'checks:\n  verify:\n  - sh ./verify.sh\n'
     calls=[json.loads(l) for l in (root/'probe-args').read_text().splitlines()]
     assert all('--version' in c or 'app-server' in c or 'status' in c or 'login' in c for c in calls)
@@ -193,9 +194,12 @@ for line in sys.stdin:
     with Session([binary,'--state-dir',str(used),'--plain','setup','codex'],source,captures,'integrations',env=hooks_env,width=100,height=36) as ui:
         ui.wait('Other model ID');ui.send('\r');ui.wait('Effort for');ui.send('\r');ui.wait('2) Cancel');ui.send('\r')
         ui.wait('5) Runtime integrations');ui.send('5\r');ui.wait('1) Install Claude Code hooks');ui.send('1\r')
-        ui.wait('hook claude');ui.wait('2) Cancel');ui.mark('hooks-consent');ui.send('\r')
-        ui.wait('6) Back');assert not claude_settings.exists(), 'Enter alone installed hooks'
-        ui.send('5\r');ui.wait('1) Install Claude Code hooks');ui.send('1\r');ui.wait('2) Cancel');ui.send('1\r')
+        ui.wait('Claude Code: track its sessions as Work?');ui.wait('3) Cancel');ui.wait('[3] >')
+        assert 'hook claude' not in ui.clean, 'the hooks belong a row away'
+        ui.send('2\r');ui.wait('Claude Code hooks · Install');ui.wait('hook claude');ui.wait('[2] >');ui.mark('hooks-consent')
+        ui.send('3\r');ui.wait('Cancelled: nothing changed in ~/.claude/settings.json.')
+        ui.wait('6) Back');assert not claude_settings.exists(), 'Cancel installed hooks'
+        ui.send('5\r');ui.wait('1) Install Claude Code hooks');ui.send('1\r');ui.wait('3) Cancel');ui.send('1\r')
         ui.wait('hooks installed');ui.wait('6) Back');ui.send('6\r');ui.finish()
     installed=claude_settings.read_text()
     assert 'hook claude' in installed and str(used) in installed and 'SessionStart' in installed, installed
@@ -208,9 +212,11 @@ for line in sys.stdin:
     with Session([binary,'--state-dir',str(used),'--plain','setup','codex'],source,captures,'hermes-hook',env=dict(hooks_env,HERMES_HOME=str(hermes_home)),width=100,height=36) as ui:
         ui.wait('Other model ID');ui.send('\r');ui.wait('Effort for');ui.send('\r');ui.wait('2) Cancel');ui.send('\r')
         ui.wait('5) Runtime integrations');ui.send('5\r');ui.wait('Hermes hook: not installed');ui.wait('2) Install the Hermes hook');ui.send('2\r')
-        ui.wait('on_session_finalize');ui.wait('--accept-hooks');ui.wait('2) Cancel');ui.mark('hermes-consent');ui.send('\r')
-        ui.wait('6) Back');assert hermes_config.read_bytes()==theirs, 'Enter alone installed the Hermes hook'
-        ui.send('5\r');ui.wait('2) Install the Hermes hook');ui.send('2\r');ui.wait('2) Cancel');ui.send('1\r')
+        ui.wait("Hermes: keep its sessions' changes");ui.wait('3) Cancel');ui.wait('[3] >')
+        ui.send('2\r');ui.wait('on_session_finalize');ui.wait('--accept-hooks');ui.wait('[2] >');ui.mark('hermes-consent')
+        ui.send('3\r');ui.wait('Cancelled: nothing changed in')
+        ui.wait('6) Back');assert hermes_config.read_bytes()==theirs, 'Cancel installed the Hermes hook'
+        ui.send('5\r');ui.wait('2) Install the Hermes hook');ui.send('2\r');ui.wait('3) Cancel');ui.send('1\r')
         ui.wait('Hermes hook installed');ui.wait('6) Back')
         assert hermes_config.read_bytes().startswith(theirs) and b'hook hermes' in hermes_config.read_bytes()
         # A rewrite that drops Dispatch's marker comment, as `hermes config set`
@@ -219,7 +225,10 @@ for line in sys.stdin:
         installed=hermes_config.read_bytes();rewritten=re.sub(rb'# Added by dispatch setup[^\n]*\n',b'',installed)
         hermes_config.write_bytes(rewritten)
         ui.send('5\r');ui.wait('Hermes hook: installed');ui.wait('2) Remove the Hermes hook');ui.send('2\r')
-        ui.wait('so Dispatch leaves the file alone');ui.wait('Remove the entries under hooks: that run hook hermes');ui.wait('6) Back')
+        ui.wait('was edited since Dispatch added its hooks');ui.wait('Dispatch leaves the file alone; remove its hooks there by hand.')
+        ui.wait('1) Show exactly what to change');ui.wait('2) Cancel');ui.wait('[2] >');ui.send('1\r')
+        ui.wait('so Dispatch leaves the file alone');ui.wait('Remove the entries under hooks: that run hook hermes');ui.wait('[1] >')
+        ui.send('2\r');ui.wait('Cancelled: nothing changed in');ui.wait('6) Back')
         assert 'Provider login for missing' not in ui.clean, 'a hook refusal gave provider advice'
         assert hermes_config.read_bytes()==rewritten, 'a refused removal changed the config'
         hermes_config.write_bytes(installed)

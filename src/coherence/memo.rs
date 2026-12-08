@@ -270,11 +270,11 @@ fn program(command: &str, path: &str) -> Option<PathBuf> {
 
 /// The local Docker image's id, which changes whenever the tag is moved.
 fn image_id(image: &str) -> Option<String> {
-    let output = std::process::Command::new(trusted_host_executable("docker").ok()?)
-        .args(["image", "inspect", "--format", "{{.Id}}", "--", image])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let output = crate::process::output(
+        std::process::Command::new(trusted_host_executable("docker").ok()?)
+            .args(["image", "inspect", "--format", "{{.Id}}", "--", image]),
+    )
+    .ok()?;
     let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (output.status.success() && !id.is_empty()).then_some(id)
 }

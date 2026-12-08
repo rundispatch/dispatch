@@ -231,13 +231,12 @@ impl ReviewBundle {
                 fs::create_dir_all(target.parent().context("missing review parent")?)?;
                 copy_staging_file(&self.baseline, path, &target)?;
             }
-            let status = isolated_git(staging.path())?
-                .args(["apply", "--binary", "--whitespace=nowarn", "--"])
-                .arg(&self.patch)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
+            let status = crate::process::output(
+                isolated_git(staging.path())?
+                    .args(["apply", "--binary", "--whitespace=nowarn", "--"])
+                    .arg(&self.patch),
+            )?
+            .status;
             ensure!(
                 status.success(),
                 "the retained patch could not be reconstructed safely; use built-in inspection"
@@ -1104,15 +1103,13 @@ fn global_git_preference(key: &str) -> Option<String> {
     let mut command = Command::new(trusted_host_executable("git").ok()?);
     command
         .env_clear()
-        .args(["config", "--global", "--no-includes", "--get", key])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .args(["config", "--global", "--no-includes", "--get", key]);
     for name in ["HOME", "XDG_CONFIG_HOME", "SYSTEMROOT"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
-    let output = command.output().ok()?;
+    let output = crate::process::output(&mut command).ok()?;
     (output.status.success() && output.stdout.len() < 16 * 1024)
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

@@ -5,19 +5,64 @@
 
 use std::{
     fs,
-    os::fd::AsRawFd,
-    path::PathBuf,
-    process::{Command, Output},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
+    reaper: Child,
+}
+
+/// A descriptor on a lock this test probes or holds. Dropped, it unlocks, as
+/// Dispatch's `OperationLock` does, before it closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only this guard's own descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Project {
@@ -31,6 +76,7 @@ impl Project {
         Self {
             root: fs::canonicalize(&root).unwrap(),
             state: temp.path().join("state"),
+            reaper: reaper(temp.path()),
             _temp: temp,
         }
     }
@@ -75,9 +121,10 @@ impl Project {
         let Ok(file) = fs::OpenOptions::new().write(true).open(self.lock_path()) else {
             return false;
         };
+        let probe = Held(file);
         // SAFETY: a non-blocking probe on a descriptor this function owns;
-        // closing it on return releases the probe.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+        // dropping it on return releases the probe.
+        unsafe { libc::flock(probe.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
     }
 }
 
@@ -90,6 +137,8 @@ impl Drop for Project {
         {
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -273,8 +322,11 @@ fn stop_never_signals_a_process_the_record_does_not_identify() {
     // Lock held by someone the record does not identify: refused.
     fs::write(project.record_path(), record.to_string()).unwrap();
     fs::create_dir_all(project.lock_path().parent().unwrap()).unwrap();
-    let holder = fs::File::create(project.lock_path()).unwrap();
-    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let holder = Held(fs::File::create(project.lock_path()).unwrap());
+    assert_eq!(
+        unsafe { libc::flock(holder.0.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
     let refused = project.dispatch(&["stop"]);
     assert!(!refused.status.success());
     assert!(

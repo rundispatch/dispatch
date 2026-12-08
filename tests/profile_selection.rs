@@ -1,10 +1,27 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use assert_cmd::cargo_bin_cmd;
 use rusqlite::Connection;
 use serde_json::Value;
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) -> anyhow::Result<()> {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
 
 fn fixture(root: &Path) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
     let source = root.join("source");
@@ -14,7 +31,7 @@ fn fixture(root: &Path) -> anyhow::Result<(std::path::PathBuf, std::path::PathBu
     fs::write(source.join("src/lib.rs"), "pub fn original() {}\n")?;
     fs::write(source.join("src/main.rs"), "fn main() {}\n")?;
     let agent = root.join("codex");
-    fs::write(
+    executable(
         &agent,
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then printf 'codex fixture 1.0\\n'; exit 0; fi\n\
@@ -32,7 +49,6 @@ fn fixture(root: &Path) -> anyhow::Result<(std::path::PathBuf, std::path::PathBu
          printf 'allocated\\n' > allocated.txt\n\
          printf '{\"type\":\"result\",\"model\":\"observed-model\",\"reasoning_effort\":\"high\"}\\n'\n",
     )?;
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
     fs::write(
         source.join("dispatch.yml"),
         format!(
@@ -329,7 +345,7 @@ fn quota_failure_mid_attempt_stops_without_a_paid_or_model_fallback() -> anyhow:
     let temp = tempfile::tempdir()?;
     let (source, state) = fixture(temp.path())?;
     let agent = temp.path().join("codex");
-    fs::write(
+    executable(
         &agent,
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then printf 'codex fixture 1.0\\n'; exit 0; fi\n\
@@ -345,7 +361,6 @@ fn quota_failure_mid_attempt_stops_without_a_paid_or_model_fallback() -> anyhow:
          fi\n\
          printf '{\"type\":\"turn.failed\",\"message\":\"usage limit exceeded\",\"model\":\"configured-model\"}\\n'\n",
     )?;
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
 
     let output = cargo_bin_cmd!("dispatch")
         .args(["--state-dir"])

@@ -26,8 +26,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
 fn executable(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -129,6 +140,19 @@ impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// A lock `hold_source_lock` took. Dropped, it unlocks, as Dispatch's
+/// `OperationLock` does, before its descriptor closes: a child another test's
+/// thread is starting holds a copy of every descriptor until it execs, and a
+/// lock let go of only by closing stays held that long.
+struct Held(fs::File);
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -256,8 +280,8 @@ impl Fixture {
     }
 
     /// Takes `run_id`'s source lock, as an application of another run does,
-    /// until the returned file is dropped.
-    fn hold_source_lock(&self, run_id: &str) -> Result<fs::File> {
+    /// until the returned guard is dropped.
+    fn hold_source_lock(&self, run_id: &str) -> Result<Held> {
         use sha2::{Digest, Sha256};
         use std::os::fd::AsRawFd;
         let source = self.loaded(run_id)?.source_path;
@@ -273,7 +297,7 @@ impl Fixture {
         // SAFETY: the descriptor is owned by `file`, which the caller keeps.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         anyhow::ensure!(locked == 0, "the source lock is already held");
-        Ok(file)
+        Ok(Held(file))
     }
 
     /// Waits for the agent slot `role` (`a`, `b` or `q`) to reach its gate,

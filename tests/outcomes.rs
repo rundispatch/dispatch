@@ -1,11 +1,28 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use assert_cmd::cargo_bin_cmd;
 use chrono::Utc;
 use dispatch::{EventRecord, ReviewState, RunRecord, db::Database, state::State};
 use serde_json::Value;
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) -> anyhow::Result<()> {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text)?;
+    anyhow::ensure!(
+        Command::new("cp")
+            .arg(&staged)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&staged)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
 
 fn fixture(
     root: &Path,
@@ -22,13 +39,12 @@ fn fixture(
     } else {
         "printf 'changed\\n' > result.txt\nprintf '{\"type\":\"result\",\"model\":\"observed-model\",\"reasoning_effort\":\"high\"}\\n'\n"
     };
-    fs::write(
+    executable(
         &agent,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'fixture 1.0\\n'; exit 0; fi\n{body}"
         ),
     )?;
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
     fs::write(
         source.join("dispatch.yml"),
         format!(

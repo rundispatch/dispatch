@@ -74,23 +74,46 @@ impl State {
         self.run_dir(run_id).join("events.jsonl")
     }
 
-    /// Write the run's `metadata.json` projection. Unchanged content is not
-    /// rewritten, so reading a run (`status`, every `serve` tick) leaves its
-    /// files alone.
+    /// Write the run's `metadata.json` projection, unless it holds a later
+    /// state revision already: a reader that repairs from what it loaded
+    /// before a writer committed again never puts the older one back.
+    /// Unchanged content is not rewritten, so reading a run (`status`, every
+    /// `serve` tick) leaves its files alone.
     pub fn save_run(&self, run: &RunRecord) -> Result<()> {
         let path = self.metadata_path(&run.id);
         let bytes = serde_json::to_vec_pretty(run)?;
         if fs::read(&path).is_ok_and(|current| current == bytes) {
             return Ok(());
         }
+        let _lock = self.projection_lock(&run.id)?;
+        let saved = fs::read(&path).ok().and_then(|current| {
+            serde_json::from_slice::<serde_json::Value>(&current).ok()?["state_revision"].as_u64()
+        });
+        if saved.is_some_and(|saved| saved > run.state_revision) {
+            return Ok(());
+        }
         write_atomically(&path, &bytes)
+    }
+
+    /// The run's projection lock, held until the file is dropped. Every write
+    /// and append to its `metadata.json` and `events.jsonl` happens under it:
+    /// nothing lands between what a write checks the file holds and what it
+    /// writes, and no append goes into a file a write is replacing.
+    fn projection_lock(&self, run_id: &str) -> Result<fs::File> {
+        let dir = self.run_dir(run_id);
+        fs::create_dir_all(&dir)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".projection.lock"))?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     pub fn append_event(&self, event: &EventRecord) -> Result<()> {
         let path = self.events_path(&event.run_id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let _lock = self.projection_lock(&event.run_id)?;
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -189,6 +212,9 @@ impl State {
         Ok(())
     }
 
+    /// Write `events.jsonl` as `events`, the run's committed events as loaded,
+    /// unless it holds a later event already: one a writer appended after
+    /// they were read.
     fn repair_event_projection(&self, run_id: &str, events: &[EventRecord]) -> Result<()> {
         let mut bytes = Vec::new();
         for event in events {
@@ -197,6 +223,18 @@ impl State {
         }
         let path = self.events_path(run_id);
         if fs::read(&path).ok().as_deref() == Some(bytes.as_slice()) {
+            return Ok(());
+        }
+        let _lock = self.projection_lock(run_id)?;
+        let saved = fs::read(&path).ok().and_then(|current| {
+            current
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| {
+                    serde_json::from_slice::<serde_json::Value>(line).ok()?["sequence"].as_u64()
+                })
+                .max()
+        });
+        if saved > events.last().map(|event| event.sequence) {
             return Ok(());
         }
         write_atomically(&path, &bytes)
@@ -287,8 +325,10 @@ fn current(
 /// same directory and an atomic rename. Several processes rewrite a run's
 /// projections concurrently (an owner loop under its lock, `serve` and every
 /// `load_run` reader repairing a stale copy), and a shared temporary name let
-/// one rename consume the other's file. Every writer produces the committed
-/// projection, so whichever rename lands last leaves a complete, current file.
+/// one rename consume the other's file. Whichever rename lands last leaves a
+/// complete file, but not necessarily a current one: a writer may have read
+/// the run before another committed again. So a run's projections are written
+/// under its projection lock, never over a later revision (`State::save_run`).
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("projection path has no parent")?;
     fs::create_dir_all(parent)?;
@@ -376,5 +416,102 @@ mod short_id_tests {
         assert_eq!(short[ids[2]], "01M3QJEX");
         assert_eq!(short[ids[3]], "01M4AAAA");
         assert_eq!(short_ids(&[ids[0]])[ids[0]], "01M3QJF0");
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{LifecycleState, db::Database};
+
+    /// Work in progress, committed and projected as a writer leaves it.
+    fn published() -> (tempfile::TempDir, State, Database, RunRecord) {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State {
+            root: temp.path().join("state"),
+        };
+        state.initialize().unwrap();
+        let mut db = Database::open(state.db_path()).unwrap();
+        let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "01PROJECTION", "task": "t", "exact_prompt": "t",
+            "source_path": temp.path(), "source_kind": "directory", "source_git_head": null,
+            "source_fingerprint": "f", "baseline_path": temp.path(), "baseline_commit": "c",
+            "status": "running", "created_at": "2026-11-30T00:00:00Z", "completed_at": null,
+            "environment": {"dispatch_version": "test", "os": "test", "architecture": "test",
+                "execution_backend": "local", "timeout_secs": 30, "cpus": 1.0, "memory": "1g",
+                "max_parallel": 1},
+            "applied_candidate": null,
+        }))
+        .unwrap();
+        run.outcome.lifecycle = LifecycleState::Working;
+        db.sync_run(&run).unwrap();
+        publish(&state, &db, &mut run, "run.created");
+        (temp, state, db, run)
+    }
+
+    /// What a writer does (`publish_event`): commit, then project.
+    fn publish(state: &State, db: &Database, run: &mut RunRecord, kind: &str) {
+        let event = EventRecord {
+            run_id: run.id.clone(),
+            event_type: kind.into(),
+            ..Default::default()
+        };
+        let event = db.commit_transition(run, event).unwrap();
+        state.save_run(run).unwrap();
+        state.append_event(&event).unwrap();
+    }
+
+    fn projected(state: &State, id: &str) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(state.metadata_path(id)).unwrap()).unwrap()
+    }
+
+    fn events(state: &State, id: &str) -> Vec<String> {
+        let events = fs::read_to_string(state.events_path(id)).unwrap();
+        let event = |line| serde_json::from_str::<serde_json::Value>(line).unwrap();
+        events
+            .lines()
+            .map(|line| event(line)["event_type"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A reader loads a run, a writer commits twice and projects each, and
+    /// then the reader's repair from what it loaded comes last.
+    #[test]
+    fn a_repair_from_a_stale_read_never_takes_metadata_json_back() {
+        let (_temp, state, db, mut run) = published();
+        let loaded = state.load_run(&run.id).unwrap();
+        publish(&state, &db, &mut run, "first");
+        publish(&state, &db, &mut run, "second");
+        state.save_run(&loaded).unwrap();
+        assert_eq!(
+            projected(&state, &run.id)["state_revision"],
+            run.state_revision
+        );
+    }
+
+    /// The same for the events: the reader's were read before a writer
+    /// committed and appended one.
+    #[test]
+    fn a_repair_from_a_stale_read_never_takes_events_jsonl_back() {
+        let (_temp, state, db, mut run) = published();
+        let loaded = db.events_for_run(&run.id).unwrap();
+        publish(&state, &db, &mut run, "later");
+        state.repair_event_projection(&run.id, &loaded).unwrap();
+        assert_eq!(events(&state, &run.id), ["run.created", "later"]);
+    }
+
+    /// `sync_run` changes the committed run at its revision. A reader loads
+    /// before it and another after it; then the first one's save of what it
+    /// loaded comes last, and must not take back what the second one left.
+    #[test]
+    fn a_save_from_before_a_sync_never_takes_back_what_a_read_after_it_left() {
+        let (_temp, state, mut db, mut run) = published();
+        let loaded = state.load_run(&run.id).unwrap();
+        run.outcome.lifecycle = LifecycleState::Finished;
+        db.sync_run(&run).unwrap();
+        state.load_source_runs(&run.source_path).unwrap();
+        let left = projected(&state, &run.id);
+        state.save_run(&loaded).unwrap();
+        assert_eq!(projected(&state, &run.id), left);
     }
 }

@@ -410,34 +410,47 @@ fn command(
     log: &fs::File,
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<std::process::Command> {
-    use std::os::unix::process::CommandExt;
-
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("--state-dir").arg(&state.root);
+    let mut command = detached(state, root, log)?;
     for _ in 0..verbose {
         command.arg("-v");
     }
-    command
-        .args(["serve", "--background", "--root"])
-        .arg(root)
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?);
+    command.args(["serve", "--background", "--root"]).arg(root);
     if let Some(environment) = environment {
         for name in crate::executor::safe_local_environment().keys() {
             command.env_remove(name);
         }
         command.envs(environment);
     }
-    // SAFETY: setsid is async-signal-safe and touches only the child.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    Ok(command)
+}
+
+/// This Dispatch on the same state, in `root`, in a session of its own,
+/// stdin null and its output to `log`; the caller adds its arguments.
+pub(crate) fn detached(
+    state: &State,
+    root: &Path,
+    log: &fs::File,
+) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("--state-dir")
+        .arg(&state.root)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches only the child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     Ok(command)
 }
@@ -462,8 +475,8 @@ fn spawn_owner(
     (file, log): (fs::File, PathBuf),
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<Ready> {
-    let mut child = command(state, root, verbose, &file, environment)?
-        .spawn()
+    let mut command = command(state, root, verbose, &file, environment)?;
+    let mut child = crate::process::spawning(|| command.spawn())
         .context("failed to start the background owner")?;
     let deadline = std::time::Instant::now() + OWNER_WAIT;
     loop {
@@ -643,8 +656,7 @@ pub(crate) fn revive_in_background(state: &State, root: &Path) -> bool {
     let spawned = Config::discover(root, None)
         .and_then(|_| command(state, root, 0, &file, record.environment.as_ref()))
         .and_then(|mut command| {
-            command
-                .spawn()
+            crate::process::spawning(|| command.spawn())
                 .context("failed to start the background owner")
         });
     let line = match &spawned {

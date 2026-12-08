@@ -8,7 +8,10 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -18,6 +21,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 /// The release archive this machine installs. Elsewhere `uname` is made to
 /// claim Linux on x86_64, whose archive then holds this machine's binary.
@@ -39,6 +53,37 @@ const PLATFORMS: [&str; 4] = [
     "linux-aarch64",
 ];
 
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 struct Install {
     temp: tempfile::TempDir,
     release: PathBuf,
@@ -47,6 +92,14 @@ struct Install {
     /// Commands the script finds first, such as a `uname` that says
     /// otherwise.
     tools: PathBuf,
+    reaper: Child,
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
+    }
 }
 
 impl Install {
@@ -58,6 +111,7 @@ impl Install {
             bin: base.join("bin"),
             home: base.join("home"),
             tools: base.join("tools"),
+            reaper: reaper(temp.path()),
             temp,
         };
         for dir in [&install.release, &install.home, &install.tools] {
@@ -116,23 +170,19 @@ impl Install {
             Some(value) => format!("echo {value}"),
             None => "echo 'unknown oid' >&2; exit 1".into(),
         };
-        fs::write(
+        executable(
             &path,
-            format!("#!/bin/sh\n[ \"$*\" = \"-n sysctl.proc_translated\" ] || exit 1\n{answer}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$*\" = \"-n sysctl.proc_translated\" ] || exit 1\n{answer}\n"),
+        );
     }
 
     /// A `uname` that reports `system` and `machine`.
     fn uname(&self, system: &str, machine: &str) {
         let path = self.tools.join("uname");
-        fs::write(
+        executable(
             &path,
-            format!("#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; esac\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; esac\n"),
+        );
     }
 
     /// `sh scripts/install.sh` with only the system's directories on `PATH`.
@@ -575,8 +625,10 @@ fn the_packager_names_each_archive_as_the_installer_asks_for_it() {
     let built = install.temp.path().join("built");
     fs::create_dir_all(&built).unwrap();
     let binary = built.join("dispatch");
-    fs::write(&binary, format!("#!/bin/sh\necho \"dispatch {VERSION}\"\n")).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(
+        &binary,
+        &format!("#!/bin/sh\necho \"dispatch {VERSION}\"\n"),
+    );
     // This machine's own name only where it is one of the four.
     let native = platform().1.is_none().then_some(None);
     for target in native

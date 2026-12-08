@@ -9,19 +9,40 @@ an essential clarification question.
 **In a project, on a terminal, `dispatch setup` is one pass**, and each step can be
 skipped; nothing is granted without a deliberate choice:
 1. **Checks:** the commands Dispatch detected, as a multi-select, plus *Other
-   command…*; *Save selected checks* writes them to `dispatch.yml`. Focus starts on
-   *Continue without checks* (or *Keep current checks*).
-2. **Consent:** *Allow checks for this project?* with the exact commands and what
-   they may do; *Allow* or *Cancel*, focus on *Cancel* (see below).
-3. **Hooks:** for `claude` and `hermes` found on `PATH`, the exact hooks Dispatch
-   adds, or an update of an earlier Dispatch's hooks showing what they become;
-   *Install* (or *Update*) or *Skip*, focus on *Skip*. Hooks edited by hand are left
-   alone.
-4. **Watching** starts, unless it already runs.
+   command…*, which asks `Other check command (one line, run on this host)`; *Save
+   selected checks* writes them to `dispatch.yml`. Focus starts on *Continue without
+   checks* (or *Keep current checks*), and stays on the row you last toggled or typed.
+   A typed line that is empty or holds a line break ends setup with `error: a check is
+   one non-empty command line`.
+2. **Consent:** *Allow checks for this project?* with the exact commands and `They run
+   project code with your permissions, not in a sandbox.`; *Allow*, *Show what this
+   covers* or *Cancel*, focus on *Cancel* (see below).
+3. **Hooks:** for `claude` and `hermes` found on `PATH`, a short question, such as
+   `Claude Code: track its sessions as Work?`, with the file Dispatch changes and that a
+   backup is kept; *Install* (or *Update*), *Show exactly what changes* or *Skip*, focus
+   on *Skip*. Hooks edited by hand are left alone. One not on `PATH` gets one line, such
+   as `Claude Code hooks: claude not found on PATH.`
+4. **The last screen:** `This project is set up. Dispatch watches it in the
+   background.` *Done*, focused, starts watching, unless it already runs. Each other row
+   comes back here:
+   - *Connect your agents to Dispatch…* and *Let an orchestrator start agents here…*,
+     for an agent that orchestrates others ([Orchestrating agents](orchestrating.md));
+   - *Agents Dispatch launches…*, for the provider accounts below and Runtime
+     integrations.
 
-It ends with *Done*, or *Agents Dispatch launches…* for the provider accounts below
-and Runtime integrations (removing hooks). Without a terminal it refuses and names
-`dispatch setup --checks --verify '<command>'`.
+Each screen is a short question with two or three lines. Its *Show…* row prints the full
+text the screen sums up, such as the exact hooks or commands, to the scrollback, and the
+same screen returns. Every choice says in one line what it did, Skip included
+(`Skipped: nothing changed in ~/.claude/settings.json.`). A menu keeps its focused row in
+view at any height. Esc on a step before the last screen ends setup with `Setup stopped;
+later steps were left unchanged.` Esc on the last screen starts and stops nothing and says
+`Setup stopped; Dispatch is still watching this project.` or `Setup stopped; Dispatch is
+not watching this project.`, or `Setup stopped; later steps were left unchanged.` when it
+cannot tell which.
+
+Runtime integrations installs and removes the hooks, and lists Dispatch's MCP server in
+each agent and removes it. Without a terminal setup refuses and names `dispatch setup
+--checks --verify '<command>'`.
 
 `dispatch setup` and the session's `/resources` action share the same handlers for
 agents Dispatch launches.
@@ -188,7 +209,14 @@ Coherence section when the source moved or the run is a refresh.
   the logs and one line per command; `passed, reused from <run> at <time>` when
   that exact tree already passed, for example at finish or `check --merged`, and
   nothing ran; or not run and why (the source has not moved, no checks are
-  configured, and so on). `--expect <digest>` accepts only
+  configured, and so on). When they don't run because the merged result is the Work's
+  own tree (the source has not moved, `coherence.accept: strict`), the Work's own
+  checks are that tree's checks: if they failed or were inconclusive, accept refuses
+  with `<id> was not applied: its own checks failed, and the merged result is the
+  Work's own tree, so they are its checks. Nothing was applied and no review was
+  recorded. Next: dispatch show <id> for its checks' output, then dispatch reject
+  <id>.`, and `--despite-refresh` does not get past it; `finish` and `check` give that
+  step in place of `dispatch accept`. `--expect <digest>` accepts only
   the Δ you reviewed: if the frozen Δ's digest does not start with it, nothing
   happens and both digests are named. If another process holds the Work (the
   project owner recording a verdict, another accept running the merged checks),
@@ -342,6 +370,11 @@ or `stop`), `analysis`, `changed_files`, and `reasons` (at most five, each with
 `code`, `fact_id`, `path` and `detail`). It is absent for a run whose source did
 not move, so existing consumers are unaffected.
 
+Since 0.6.0 it also has `final_message`: a native run's agent's final message, as its
+adapter parsed it, at most 4,000 characters, ending in `…` when it was cut. The key is
+always there, and is `null` for attached Work and for a run whose adapter parsed no final
+message. `dispatch mcp`'s `status` tool gives the same object.
+
 Small diffs have an inline preview. Large sets open a file index: arrows/j/k select,
 `/` filters, Enter opens, Esc returns to files, and q returns to the same review.
 Within a file, arrows/h/l pan, arrows/j/k scroll, n/p navigate hunks, brackets switch
@@ -406,7 +439,8 @@ reuse that pass; only if that fails do they also run in the workspace, to show
 whose change broke it. Its summary shows the patch, the
 verdict against the source now, what accept would verify, and the commands for
 this Work by its full ID. A stale result offers no accept, and accept's refusal names
-the same step as the summary. When its session can be
+the same step as the summary. Neither does a result whose own checks failed when the
+merged result is its own tree, which accept refuses (above). When its session can be
 resumed in its worktree (registered by its runtime's hook, every session ended, the
 worktree still there), the step is to resume it there and merge the newest recorded
 source by its commit: the session goes on as new Work from the same S0, this Work
@@ -555,9 +589,10 @@ proves nothing, and nothing is recorded. The end is recorded even when you
 with their matchers and timeouts. Discovery
 needs none of them; they add an S0 taken before the session's first edit, the exact
 changes kept when Claude Code removes a worktree, and "waiting on you".
-- **Consent:** the screen shows exactly what is added, and focus starts on Cancel.
-  A backup of the previous settings is kept, and **Remove** takes out exactly what
-  was added. These hooks observe; they involve no account, model or funding.
+- **Consent:** the screen asks `Claude Code: track its sessions as Work?` and names the
+  file; *Show exactly what changes* prints exactly what is added, and focus starts on
+  *Skip*. A backup of the previous settings is kept, and **Remove** takes out exactly
+  what was added. These hooks observe; they involve no account, model or funding.
 - **What they do:** in a project you watch, a Claude Code session in its own
   worktree (`claude --worktree`) becomes Work by itself, with S0 taken before its
   first edit. When Claude Code removes the worktree, its exact changes are kept
@@ -598,3 +633,11 @@ attached run appears with `mode: "attached"`; every other run is `mode: "native"
 
 No foreign process is ever signaled or killed by Dispatch, and a `REFRESH`/`STOP`
 verdict on attached work is only ever recorded, never enforced against the agent.
+
+## When your agent orchestrates others
+
+An orchestrating agent connected through `dispatch mcp` sees the project's Work, waits
+on it, launches the agents you allowed on tasks it gives, sends live Claude Code workers
+messages, and gets what `dispatch accept` would land, with the exact command for you to
+type. No tool lands anything. Hermes 0.23.2 is not an orchestrator in 0.6.0, and its
+sessions don't get messages. [Orchestrating agents](orchestrating.md) walks through it.

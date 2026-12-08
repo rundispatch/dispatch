@@ -7,17 +7,50 @@
 use std::{
     fs,
     io::Write,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 
 use serde_json::Value;
+
+/// `dir` as the extended regular expression `pkill -f` and `pgrep -f` take,
+/// matching only itself: each special character is escaped.
+fn pattern(dir: &Path) -> String {
+    let mut pattern = String::new();
+    for c in dir.to_str().expect("a UTF-8 temporary path").chars() {
+        if r"\.[()*+?{|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// Signals every process whose command line names `dir` once this test
+/// process is gone, even killed: a cancelled check or Ctrl+C kills the test's
+/// process group, so `Drop` never runs, and the owner `dispatch start`
+/// spawned leads a session of its own. The reaper, in a group of its own,
+/// waits for its stdin to close, which this process holds open while it
+/// lives. On any other end, `Drop` kills it.
+fn reaper(dir: &Path) -> Child {
+    Command::new("/bin/sh")
+        .args(["-c", r#"read _; exec pkill -f -- "$1""#, "reaper"])
+        .arg(pattern(dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
 
 struct Project {
     _temp: tempfile::TempDir,
     root: PathBuf,
     worktree: PathBuf,
     state: PathBuf,
+    reaper: Child,
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -68,6 +101,7 @@ impl Project {
             root: fs::canonicalize(&root).unwrap(),
             worktree: fs::canonicalize(&worktree).unwrap(),
             state: temp.path().join("state"),
+            reaper: reaper(temp.path()),
             _temp: temp,
         }
     }
@@ -186,6 +220,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.dispatch(&["stop"]);
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
     }
 }
 
@@ -650,6 +686,10 @@ fn finish_waits_for_the_owner_to_let_go_of_the_run() {
     assert_eq!(held, 0);
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        // Unlocked before it closes: a child another test's thread is
+        // starting holds a copy of the descriptor until it execs.
+        // SAFETY: unlocks only the descriptor this test locked.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
         drop(lock);
     });
     let finish = p.dispatch(&["finish", &id]);

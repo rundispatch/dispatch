@@ -18,10 +18,10 @@
 //!   tells a waiting hook the workspace has Work.
 //! - **The ask**, `catchup/<key>.json`, at most one per Work: every landing
 //!   since the last ask a hook delivered. A hook delivers it by renaming it
-//!   into `catchup/delivered/` (`claim`), and the owner records
-//!   `catchup.delivered`. It expires when the Work's S0 already moved to a
-//!   source recorded at or after its landings, or when the Work is no longer
-//!   in progress.
+//!   into `catchup/delivered/` (`claim`), and once the hook has read it, the
+//!   owner records `catchup.delivered`. It expires when the Work's S0 already
+//!   moved to a source recorded at or after its landings, or when the Work is
+//!   no longer in progress.
 //!
 //! `<key>` is the inbox's, the SHA-256 of the workspace's canonical path.
 //! Asks are kept apart from notes (`inbox`), which other hook events deliver.
@@ -629,13 +629,16 @@ pub(crate) fn asked(state: &State, run: &RunRecord) -> Option<Asked> {
 /// return its text; `None` when there is none. The rename is the claim, so an
 /// ask reaches the agent once however many hooks race for it.
 pub(crate) fn claim(state: &State, workspace: &Path, via: &str) -> Option<String> {
-    let pending = pending(state, workspace);
-    let taken = pending
-        .with_file_name("delivered")
-        .join(format!("{}.{via}.json", Ulid::new()));
-    fs::rename(&pending, &taken).ok()?;
-    let ask: Ask = serde_json::from_slice(&fs::read(&taken).ok()?).ok()?;
+    let taken = inbox::take_unread(&pending(state, workspace), via)?;
+    let ask: Ask = serde_json::from_slice(&inbox::hand_over(&taken)?).ok()?;
     Some(ask.text)
+}
+
+/// The Work whose ask waits for `workspace`, a canonical path: only a
+/// session of that Work takes it.
+pub(crate) fn recipient(state: &State, workspace: &Path) -> Option<String> {
+    let ask: Ask = serde_json::from_slice(&fs::read(pending(state, workspace)).ok()?).ok()?;
+    Some(ask.run_id)
 }
 
 /// Where an ask for `workspace`, a canonical path, waits.
@@ -1200,6 +1203,32 @@ mod tests {
         p.step();
         assert_eq!(p.hook(&b), None);
         assert_eq!(p.events(&b, WRITTEN).len(), 1);
+    }
+
+    /// The owner's step between a hook's claim and its read: nothing is
+    /// recorded until the hook has read the ask, and then once.
+    #[tokio::test]
+    async fn an_ask_is_recorded_as_delivered_only_once_the_hook_has_read_it() {
+        let mut p = Project::new();
+        let (a, b) = (p.work("a", "claude"), p.work("b", "claude"));
+        let changed = LIB.replace("total(n: i32)", "total(n: i32, by: i32)");
+        let breaks = [(&b, vec![breaks_use_of("total")])];
+        p.land(&a, &changed, "observed", &breaks).await;
+        p.step();
+        let taken = inbox::take_unread(&pending(&p.state, workspace(&b)), "stop").unwrap();
+        p.step();
+        assert!(
+            p.events(&b, DELIVERED).is_empty(),
+            "nothing before the read"
+        );
+        let read: Ask = serde_json::from_slice(&inbox::hand_over(&taken).unwrap()).unwrap();
+        assert_eq!(read.text, p.events(&b, WRITTEN)[0]["text"]);
+        p.step();
+        let delivered = p.events(&b, DELIVERED);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["via"], "stop");
+        assert_eq!(delivered[0]["landings"], serde_json::json!([a.id]));
+        assert_eq!(p.hook(&b), None, "asked once");
     }
 
     #[tokio::test]

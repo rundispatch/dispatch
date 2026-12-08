@@ -7,7 +7,7 @@
 //! agent Dispatch did not launch.
 #![cfg(unix)]
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, os::fd::AsRawFd, path::PathBuf, process::Command};
 
 use assert_cmd::cargo_bin_cmd;
 use serde_json::Value;
@@ -17,6 +17,19 @@ struct Fixture {
     root: PathBuf,
     workspace: PathBuf,
     state: PathBuf,
+}
+
+/// A lock a test takes as another process would. Dropped, it unlocks, as
+/// Dispatch's `OperationLock` does, before its descriptor closes: a child
+/// another test's thread is starting holds a copy of every descriptor until
+/// it execs, and a lock let go of only by closing stays held that long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: unlocks only the descriptor this guard locked.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// The root's working tree may already differ from S0 (the merge-base commit)
@@ -513,6 +526,36 @@ fn finish_collects_delta_runs_checks_and_becomes_ready() {
     );
 }
 
+/// Finish commits the finished run with its `attach.finished`, or neither:
+/// when that event is refused, the committed run is still in progress.
+#[test]
+fn finish_commits_the_finished_run_with_its_event_or_not_at_all() {
+    let f = Fixture::new(true);
+    let id = f.attach(&[]);
+    edit_workspace(&f.workspace);
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON events \
+             WHEN NEW.event_type = 'attach.finished' \
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+    f.dispatch(&["finish", &id]).failure();
+    let committed: String = f
+        .db()
+        .query_row(
+            "SELECT json_extract(run_projection_json, '$.outcome.lifecycle') \
+             FROM runs WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(committed, "working");
+    for finished in ["attach.finished", "run.finished"] {
+        assert_eq!(f.event_count(&id, finished), 0, "{finished}");
+    }
+}
+
 /// A build leaves ignored output behind (large files, links out of the
 /// tree); it can never enter Δ, so it must not stop the work from finishing.
 #[test]
@@ -602,21 +645,22 @@ fn accept_records_review_and_applies() {
 /// says so, then applies it.
 #[test]
 fn accept_waits_while_another_process_holds_the_result() {
-    use std::os::fd::AsRawFd;
     let f = Fixture::new(true);
     let id = f.attach(&[]);
     edit_workspace(&f.workspace);
     f.dispatch(&["finish", &id]).success();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(f.state.join("runs").join(&id).join(".operation.lock"))
-        .unwrap();
+    let lock = Held(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(f.state.join("runs").join(&id).join(".operation.lock"))
+            .unwrap(),
+    );
     // SAFETY: an exclusive lock on a descriptor this test owns; dropping it
     // releases the lock.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(unsafe { libc::flock(lock.0.as_raw_fd(), libc::LOCK_EX) }, 0);
     let accept = Command::new(assert_cmd::cargo_bin!("dispatch"))
         .arg("--state-dir")
         .arg(&f.state)
@@ -1267,7 +1311,6 @@ fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
 #[test]
 fn closing_work_whose_worktree_vanished_waits_for_a_watching_owner() {
     use sha2::{Digest, Sha256};
-    use std::os::fd::AsRawFd;
     let f = Fixture::new(true);
     let id = f.attach(&[]);
     edit_workspace(&f.workspace);
@@ -1276,17 +1319,19 @@ fn closing_work_whose_worktree_vanished_waits_for_a_watching_owner() {
     let locks = f.state.join("locks");
     fs::create_dir_all(&locks).unwrap();
     let key = hex::encode(Sha256::digest(f.root.to_string_lossy().as_bytes()));
-    let serve_lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks.join(format!("serve-{key}.lock")))
-        .unwrap();
+    let serve_lock = Held(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locks.join(format!("serve-{key}.lock")))
+            .unwrap(),
+    );
     // SAFETY: an exclusive lock on a descriptor this test owns; dropping it
     // releases the lock.
     assert_eq!(
-        unsafe { libc::flock(serve_lock.as_raw_fd(), libc::LOCK_EX) },
+        unsafe { libc::flock(serve_lock.0.as_raw_fd(), libc::LOCK_EX) },
         0
     );
     let close = ["close", id.as_str(), "--reason", "workspace-removed"];
@@ -1301,21 +1346,6 @@ fn closing_work_whose_worktree_vanished_waits_for_a_watching_owner() {
     assert_eq!(f.event_count(&id, "work.closed"), 0);
 
     drop(serve_lock);
-    // A process another test forked meanwhile holds the lock with us until it
-    // execs, which a loaded machine delays: wait until nobody holds it.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    loop {
-        let probe = fs::File::open(locks.join(format!("serve-{key}.lock"))).unwrap();
-        // SAFETY: a non-blocking probe on a descriptor this test owns.
-        if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the serve lock stayed held"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
     let out = Fixture::stdout(&f.dispatch(&close).success());
     assert!(
         out.contains(
