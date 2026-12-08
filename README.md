@@ -20,9 +20,9 @@ Everything Dispatch does is local. Provider execution requires the provider’s
 service; Dispatch itself needs no account, no network service and no upload.
 
 - **Your agents, as they are.** In a watched project, a Claude Code or Hermes session
-  in its own worktree becomes Work by itself, Codex and Cursor Agent worktrees are
-  found too, and any other agent works through `dispatch attach -- <agent>`.
-  [Attach and watching →](docs/attach.md)
+  in its own worktree becomes Work by itself, and so does a Claude Code subagent in its
+  own worktree. Codex and Cursor Agent worktrees are found too, and any other agent
+  works through `dispatch attach -- <agent>`. [Attach and watching →](docs/attach.md)
 - **A verdict with reasons.** From S0 and Δ, Dispatch derives the facts the work relied
   on, declaration by declaration for Rust and Python and file by file elsewhere, and
   checks them against the source now. [Coherence →](docs/coherence.md)
@@ -47,6 +47,13 @@ service; Dispatch itself needs no account, no network service and no upload.
   it. When the agent merges that commit, its S0 follows, with proof, so its Δ is its own
   change again.
   [Notes and catch-up →](docs/attach.md#notes-to-live-agents)
+- **Your orchestrator, connected.** When one coding agent hands parts of a task to
+  others, it can do that through `dispatch mcp`, Dispatch's local MCP server, from
+  Claude Code, Codex or Cursor. It sees every Work and what waits on you, waits for a
+  finish instead of polling, launches the agents you allowed in this project, tells a
+  live Claude Code worker something verbatim, and gets what can land with the exact
+  `dispatch accept` command for you to type. No tool lands anything.
+  [Orchestrating agents →](docs/orchestrating.md)
 
 ## Install
 
