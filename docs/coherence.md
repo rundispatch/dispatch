@@ -943,9 +943,12 @@ such a run gets coherence checking at accept time because everything needed
 - A run whose operation lock is held by another owner (a live process, or a human
   review) is left untouched by an auto-apply attempt: nothing is persisted and
   nothing is applied out from under that owner.
-- The auto-apply policy itself is never persisted; only what happened is
-  (`applied_by`, the `auto_apply.*` events). A process restart loses the policy, and
-  no stored flag authorizes a later, unattended application.
+- For `run`, `refresh` and the TUI session mode, the auto-apply policy itself is
+  never persisted; only what happened is (`applied_by`, the `auto_apply.*` events).
+  A process restart loses the policy. `dispatch attach --auto-apply` is the one
+  exception: it stores `capabilities.integrate` on the run, and the project's
+  background owner applies that Work once it is eligible, after a restart too
+  ([attach.md](attach.md)).
 
 ## Fixture matrix
 

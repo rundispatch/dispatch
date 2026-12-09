@@ -53,6 +53,13 @@ queries): say what a note or an ask says and when it arrives, not that an agent 
 on it because of it. Do not claim tokens, minutes or money saved until a real run was
 stopped and the attempt timestamps show it. The metrics that decide whether the
 thesis holds, and what would falsify it, are in `docs/coherence-validation.md`.
+Its December 2026 falsifier review found falsifier 1 triggered on Dispatch's own
+builds, so the wedge is an accept gate:
+- lead claims with the patch still applying to the source as it is now, and the
+  merged checks passing when it moved;
+- present the facts as what drives notes, catch-up asks and batch order;
+- add no language until an overlap trial shows the facts give verdicts that L0 and
+  the merged checks would not.
 
 ## Architectural ownership
 

@@ -306,7 +306,9 @@ on a moved source, the project's own checks must pass on the merged tree; a
 `REFRESH` or `STOP` verdict is never applied. Nothing is ever refreshed
 automatically under this mode. There is no `dispatch.yml` key for it: the policy
 lives only in the process that owns the run (the TUI session or the CLI
-invocation), never on the run record and never across a restart. See
+invocation), never on the run record and never across a restart. The exception is
+`dispatch attach --auto-apply`, which stores the policy on the attached run; the
+project's background owner then applies that Work once it is eligible. See
 [coherence.md](coherence.md#automatic-application-auto-apply) for the full
 eligibility and authorization rules.
 

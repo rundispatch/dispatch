@@ -23,14 +23,18 @@ service; Dispatch itself needs no account, no network service and no upload.
   in its own worktree becomes Work by itself, and so does a Claude Code subagent in its
   own worktree. Codex and Cursor Agent worktrees are found too, and any other agent
   works through `dispatch attach -- <agent>`. [Attach and watching →](docs/attach.md)
-- **A verdict with reasons.** From S0 and Δ, Dispatch derives the facts the work relied
-  on, declaration by declaration for Rust and Python and file by file elsewhere, and
-  checks them against the source now. [Coherence →](docs/coherence.md)
-- **Nothing lands unless it still holds.** When the source moved, `dispatch accept`
-  runs your checks on the merged result first. A REFRESH or STOP is refused, and the
-  source is left unchanged. When several results are ready in a Git project, `dispatch
+- **Nothing lands unless it still holds.** A result lands only while its patch still
+  applies to the source as it is now. When the source moved, `dispatch accept` runs
+  your checks on the merged result first. A REFRESH or STOP is refused, and the source
+  is left unchanged. When several results are ready in a Git project, `dispatch
   accept` proposes landing them together, a change before what uses it, behind one
   approval and one run of your checks. [Review and accept →](docs/product-guide.md#decisions-and-review)
+- **A verdict with reasons.** Every verdict says why: for example, the patch no longer
+  applies to a file, the change is already in the source, or your checks failed on the
+  merged result. Dispatch also derives the facts the work relied on, declaration by
+  declaration for Rust and Python and file by file elsewhere. They tell live agents
+  when other Work touches theirs, order results that land together, and can hold back
+  a result whose patch still applies. [Coherence →](docs/coherence.md)
 - **Checks you allow run by themselves.** Your consent names the exact commands. When
   a Claude Code or Hermes session ends, Dispatch freezes its change and runs them, and
   that finish never applies anything. A tree that passed is not checked again.
