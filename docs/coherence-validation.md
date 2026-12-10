@@ -11,7 +11,7 @@ of the product. The technical reference is [coherence.md](coherence.md).
 |---|---|
 | A finished result is validated against the source as it is now, and a stale result is never applied | Shipped; `tests/coherence_accept.rs`, `tests/coherence_cli.rs` |
 | Verdicts carry reasons, including the old and new declaration for a broken symbol fact | Shipped for Rust and Python; file-level facts elsewhere |
-| Zero false CONTINUE and zero false REFRESH on the fixture matrix | True for the 36 scenarios in `tests/coherence_matrix.rs`, each on a Git and a plain-directory source |
+| Zero false CONTINUE and zero false REFRESH on the fixture matrix | True for the 36 scenarios in `tests/coherence_matrix.rs`, each on a Git and a plain-directory source. This is agreement with the matrix's own labels on scenarios written for it, not precision on real work. On Dispatch's own builds, most verdicts the facts changed were false (see "Falsifier review, December 2026") |
 | Agents need no protocol; nothing is locked; no index | Shipped |
 | Watching runs as one local background process per project (`dispatch start`, stopped by `dispatch stop`). It keeps verdicts current and applies only attached Work allowed to integrate; it never launches, refreshes or discovers agents. Since 0.4.7 there is a background process, so "no daemon" is no longer claimed | Shipped; `tests/background.rs` |
 | Mid-run detection, and cancellation with `mid_run: stop` | Implemented for allocation runs; observe-only by default; no real run has been stopped |
@@ -22,7 +22,7 @@ of the product. The technical reference is [coherence.md](coherence.md).
 | Two runs finishing against one source serialize on the source lock and the second is re-judged against the new world; an edit during integration checks is fenced and re-validated once | Shipped; `tests/auto_apply_concurrency.rs` |
 | Work done by an external agent in its own worktree is judged by the same coherence model as Dispatch-launched work; S0 is the Git merge base with full confidence, or a snapshot at attach with partial confidence | Shipped; `tests/attach_cli.rs`, `tests/attach_wrapped.rs`, `tests/attach_scenarios.rs`; real-agent attach with Claude Code (`claude-sonnet-5`) on 2026-09-22 (`248c09d`) |
 | A repo-scoped foreground loop re-evaluates foreign attached work when the root moves and applies eligible work through the same auto-apply path | Shipped; `tests/serve.rs`, `tests/attach_scenarios.rs` |
-| While a project is watched, Work not yet integrated is compared and interactions are reported: the same declaration or file, textual overlap, a contract one changes and the other uses, a file one changes and the other relies on. Advisory: no verdict changes and nothing is blocked | Shipped in 0.4.8; exact to the declaration for Rust and Python, to the file elsewhere; `tests/interactions.rs` |
+| While a project is watched, Work not yet integrated is compared and interactions are reported: the same declaration or file, textual overlap, a contract one changes and the other uses, a file one changes and the other relies on. Advisory: no verdict changes and nothing is blocked. Since 0.5.0 the same facts also set a batch's order, a change before what uses it, and so which results land when the merged checks fail. They also decide which live agents are asked to catch up | Shipped in 0.4.8; exact to the declaration for Rust and Python, to the file elsewhere; `tests/interactions.rs` |
 | How often a reported interaction is followed by an invalid verdict is measured locally | Shipped in 0.4.9; `tests/measurement_landing.rs`, `tests/measurement_queries.rs`. No results from real use are published, and "invalidated" is Dispatch's own later verdict, not a confirmed conflict |
 | Every eligible runtime session in a watched project ends registered, pending or told it is not tracked, with no half-created Work | Shipped in 0.4.10; `tests/runtime_registration.rs`, `tests/runtime_hooks.rs`; stress trial in `docs/plan-0.4.10.md` |
 | The B/A/C scenario holds with real agents: the interaction is reported, accepting B applies it, A is REFRESH with B's broken `validate` fact, C stays CONTINUE | Runner shipped in 0.4.14 (`scripts/harness-trial.sh`, results in `docs/harness-conformance.md`). Local trial on 2026-10-15 with Dispatch 0.4.14: pass for Claude Code 2.1.296, Codex 0.155.1 and Cursor Agent 2026.10.14 on attach, native and each one's own worktree mode. Hermes Agent 0.18.2 passed attach and native; its own worktree mode failed, because Hermes removes its worktree at session end and Dispatch does not recognize it. For Codex and Cursor worktrees, the session's end is not observable by design; the runner accepts that only where Dispatch declares it. Pass or fail against Dispatch's contract only; agents are never compared |
@@ -72,9 +72,11 @@ looks. Every measurement below is designed to answer this.
 
 ## What to record during real use
 
-All of these are derivable from the `events` table and the run projection; none
-needs new machinery. Record them per run where the world moved between the
-snapshot and the verdict.
+Record them per run where the world moved between the snapshot and the verdict.
+Most can be derived from the `events` table and the run projection. Two are not
+recorded today: what L0, strict mode and file overlap alone would have said, and
+the person's agreement or disagreement with a REFRESH or STOP. The December 2026
+review below had to rebuild both from the build logs.
 
 - **Base rate of world movement.** Share of runs whose world moved before accept.
   Near zero means the feature has no pain at single-developer scale and the story
@@ -281,13 +283,72 @@ against these five. If none has triggered, invest in the next language and in
 cost accounting. If one or two have, the wedge narrows to an accept gate and the
 broader control-plane framing waits.
 
+## Falsifier review, December 2026
+
+The decision point was reached on Dispatch's own builds: 52 runs, in the builds of
+0.4.16 to 0.6.0, have a verdict taken after the source moved. The person reviewed the
+record on 2026-12-09.
+
+**The sample.**
+- 137 runs; 52 with a verdict on moved source; 76 landings, 37 of them onto moved
+  source.
+- One repository, Dispatch's own, in Rust, with one person, and mostly Claude Code
+  workers.
+- **The integrator wrote packets so that their files did not overlap,** which gives
+  the facts little chance to matter. 0.5.0 overlapped on one function on purpose.
+- **How it was counted:** from copies of each build's state database, and from the
+  build logs for what the events do not record (see "What to record during real
+  use").
+
+**The five:**
+
+| # | Status | What the record shows |
+|---|---|---|
+| 1 | Triggered on this sample | The facts changed a verdict while the patch still applied on 5 of 52 runs. 3 were false or worked around by hand. The 2 real ones, both in 0.5.0, were also caught by L0 later, one of them 21 minutes later. None in 0.6.0's build. Counting 0.4.14's three overridden file-fact REFRESH, it is 6 false of 8 |
+| 2 | Not triggered | 4 of the 21 REFRESH verdicts on moved source were bypassed, and the gate was never turned off. Every bypassed one came from a fact or from merged checks that failed on a flaky test. None of the 15 `patch_conflict` REFRESH was bypassed |
+| 3 | Not triggered | The source moved while the attempt was still running in 26 runs. Mid-run stopping and cost stay unmeasured: no real run has been stopped, and attached Work gets notes and asks, not a stop |
+| 4 | Not testable here | No repository in another language is in the record. Here, all 5 file-fact REFRESH, in 0.4.14 and 0.4.17, were false. There have been none since 0.4.18 sent weak mentions to the merged checks |
+| 5 | Partly | Merge queues, hosted and now local for agent worktrees, rebase and re-run the tests before a landing, with no reasons beyond pass or fail. On these builds, the merged checks decided every landing onto moved source. Whether users find that enough cannot be judged from one user who is also the builder |
+
+**Decision.** With one triggered and one partly triggered:
+- the wedge narrows to an accept gate, as the rule above says;
+- public claims lead with the gate: a result lands only while its patch still applies
+  to the source as it is now and, when the source moved, the merged checks pass,
+  unless the person overrides a REFRESH;
+- the facts are described as what drives notes, catch-up asks and batch order,
+  measured as counts, not as what decides most verdicts;
+- no next language, and no cost accounting, until the overlap trial below says
+  otherwise;
+- the control-plane framing stays in the founder narrative.
+
+**Besides verdicts,** the facts' record on these builds is small and measured only
+against Dispatch's own later verdict:
+- 0.5.0's two catch-up asks were each followed by the agent's merge, its S0 moving and
+  CONTINUE;
+- 0.6.0's two expired, because the agent's S0 moved first;
+- interactions predicted an invalid verdict 6 of 6 times in 0.5.0, missing 7, and 2 of
+  3 times in 0.6.0, missing none.
+
+**The way back.** The sample's weakness is that work was kept apart. An overlap trial
+can test what it cannot:
+- several agents on the same functions, in Rust and in Python;
+- every fact verdict compared with L0 and with the merged checks;
+- the person recording agree or disagree for each REFRESH and STOP as it is acted on.
+
+If the facts then give true verdicts that L0 and the merged checks miss, or catch the
+same ones much earlier, this decision is reviewed again.
+
 ## Messaging rules
 
-- Lead with the problem and the verdict, publicly: "Keep autonomous software
-  work valid while the code moves."
+- Lead with the problem and the gate, publicly: "Keep autonomous software
+  work valid while the code moves." A result lands only while its patch still
+  applies to the source as it is now and, when the source moved, the merged checks
+  pass, unless the person overrides a REFRESH. Since the December 2026 review, symbol
+  and file facts are presented as what drives notes, catch-up asks and batch order,
+  not as what decides most verdicts.
 - Agent selection, allocation, execution and verification are how Dispatch
   carries work. They are not separate product stories.
 - The "control plane for autonomous software work" framing belongs in the founder
-  narrative, not on the homepage or README, until the falsifiers above have been
-  tested.
+  narrative, not on the homepage or README. The December 2026 review found a
+  falsifier triggered, so it stays there.
 - Never print a savings number that the run's own timestamps cannot support.

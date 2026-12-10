@@ -216,7 +216,9 @@ If they fail, only the results before the first one they fail with land.
 A landing changes your source, and the checks that decide it run on your machine with
 your permissions. Checks that pass are not a review, and your review is what accepts a
 result. So no tool lands, accepts, rejects, closes or refreshes Work: the proposal gives
-you the exact command, and nothing else does it for you.
+you the exact command. That is a rule of the tools, not a guard. An agent with a shell
+can still type `dispatch accept` itself, and in 0.6.0 a bare `dispatch accept` with one
+result waiting lands it without asking, recorded as your decision.
 
 ## What is not built
 
