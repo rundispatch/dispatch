@@ -1,9 +1,10 @@
 # Dispatch 0.6.1 — verdicts people can act on and a record of every landing
 
-Revision 3.1 · 11 December 2026 · Execution plan for the Opus 5.5 integrator
+Revision 3.2 · 12 December 2026 · Execution plan for the Opus 5.5 integrator
 
 The person approved revision 3 on 11 December 2026 with the integrator's amendments folded in (3.1;
 revision 3 as written is kept with the private inputs, outside the repository, with the list of amendments).
+On 12 December P0.1 found the subagent lock's cause, and the person chose to build D with a third trigger (3.2).
 
 **Start with P0 after the person approves this revision.** Keep all 17 items. Give each worker the
 common instructions, its packet, the relevant exit tests and the SHA it starts from. Work down the
@@ -22,6 +23,7 @@ back too. They show what a policy acting at Ready might have applied before revi
 | Chosen on 11 December | Full scope, both waves through one orchestrating Claude Code session using `dispatch mcp`, three green Stability workflows on the release head. Keep PR #36’s narrower claims. |
 | Carried from revision 2 | Use the limited off-terminal guard in C1. Draft a correction to the published 0.6.0 body. Editing that release still requires approval of the exact text. |
 | **Approved on 11 December for 0.6.1** | Every existing automatic application path must hold `file_changed` results for human review, even after CONTINUE and passing merged checks. This includes stored attachment flags after owner restart. A person can still accept a result that passes the gate. |
+| **Chosen on 12 December** | D is built: a locked subagent's session also ends when its runtime reports it no longer running (`background_tasks`, see D). |
 | **Chosen on 11 December** | A held result gets its own quiet application state (A1). The lone landing proposal and C1's preview both give `dispatch accept <id> --expect <Δ>` (C1). P0.1 approved. |
 | Separate permissions | The person approves the live probes P0.1 and V3, gives the applicable check and launch consents, approves the AGENTS.md text and each release landing, and controls merge, tag and publication. Keep existing unsafe-local acknowledgements. |
 | Deferred | The trigger, review requirement, weak-file rule and standing consent for 0.7.0 remain open. 0.6.1 adds no landing authority, offer tool, shadow event, automatic branch commit, undo or planner. MCP gains no write authority over results. |
@@ -401,10 +403,43 @@ Keep refusals side-effect free for source and review. Check preview and next-ste
 
 Only implement the P0.1 finding. A reply can end and the subagent can run again. Preserve the
 session-end rule in `src/orchestrator/liveness.rs:166–176,214–219`. A locked subagent ends
-only when the worktree lock goes away or its parent exits. Never force finish on `SubagentStop`
+only when the worktree lock goes away or its parent exits, **or (the person's choice, 12 December)
+when its runtime reports it no longer running, as below**. Never force finish on `SubagentStop`
 or delete a runtime lock. Test the observed stuck case, continuation, background work and parent
 exit. If the signal cannot distinguish them, omit D and report the cases in R. To claim a fix, D
 must run in the wave 2 owner.
+
+**P0.1 found the cause** (Claude Code 2.1.335, 12 December, findings kept outside the repository). When a subagent's
+reply ends while a background shell it started is still running, Claude Code keeps the worktree
+lock. When the shell ends it resumes the subagent (`SubagentStart` again, same agent id), which stops
+again, and the lock is never removed. Only the parent's exit freed the Work. Idle ends and
+`SendMessage` follow-ups are clean: the lock goes at the first stop and a resumed run creates none.
+0.6.0's stuck N, D and W were each resumed by a background task first; the unstuck ones never were.
+
+**The signal.** Every `Stop` and `SubagentStop` payload in 2.1.335 carries `background_tasks`, the
+session's running tasks: subagents as `{"id": <agent_id>, "type": "subagent", "status": "running", …}`
+and shells as `{"id": <task id>, "type": "shell", …}`. In the stuck case the parent's `Stop` two
+seconds after the subagent's last stop listed nothing, while the lock stayed.
+
+**The rule.** At a subagent's `SubagentStop`, keep the shell ids its `background_tasks` lists. Its
+session also ends when a later `Stop` or `SubagentStop` of the same parent session lists neither
+the agent nor any of those shells. A later `SubagentStart` reopens it by the existing path. A
+payload without `background_tasks` (2.1.296's shape) changes nothing. Record the end with its
+evidence. Keep each hook within its timing budget, for example by a mark that liveness consumes;
+measure the `Stop` and `SubagentStop` p95 as in 0.5.1.
+
+**Files.** `src/runtime/claude.rs` (parse the field in the adapter), `src/orchestrator/liveness.rs`
+and, if the mark needs it, `src/orchestrator/registration.rs`; tests in `tests/subagents.rs` with
+stand-in payloads in the probe's exact key order. B1's `inbox.rs` and `serve.rs` are read only;
+any change there goes back to B1. D starts from landed B1 and C and lands before T, which owns
+`tests/subagents.rs:803`.
+
+**Reproducer and negative tests.** Reproduce the probe's sequence: start, a `Bash` with
+`backgroundTaskId`, a stop listing the agent and the shell, a parent stop listing the shell (stays
+open), a resume, a stop listing the agent, then a parent stop listing nothing (ends, lock still
+present). It must stay open when a later payload lists the agent, lists one of its shells, comes
+from another parent session or lacks the field. A resume after the end reopens. A parent exit still
+ends it. The lock file is never touched and nothing finishes at the agent's own `SubagentStop`.
 
 ## Supervisor switch — integrator checkpoint
 
