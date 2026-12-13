@@ -28,7 +28,11 @@ pub const LANDED: &str = "interaction.landed";
 /// Recorded once per (landed run, counterpart), on the landed run.
 pub const OUTCOME: &str = "interaction.outcome";
 pub const VERSION: u32 = 1;
-pub const CLASSIFIER_VERSION: u32 = 1;
+/// 2 since 0.6.1: a file the Work edits without symbol support that changed
+/// underneath is a weak `file_changed`, so the verdict an outcome records
+/// after a whole-file interaction can be CONTINUE where under 1 it was REFRESH
+/// `fact_broken`. Outcomes of the two are never counted together.
+pub const CLASSIFIER_VERSION: u32 = 2;
 
 /// What the owner's interaction view was when the Work landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -193,6 +193,76 @@ fn the_documented_queries_report_nothing_without_measurements() {
     assert_eq!(sets, vec![Vec::<Vec<String>>::new(); 5]);
 }
 
+/// The same whole-file interaction, followed under classifier 1 by REFRESH
+/// `fact_broken` and under classifier 2 by the weak CONTINUE `file_changed`:
+/// each version is counted on its own, so neither changes the other's
+/// precision.
+#[test]
+fn the_documented_queries_keep_classifier_versions_apart() {
+    let event = |run_id: &str, kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"run_id": run_id, "event_type": kind,
+            "timestamp": "2026-12-12T10:00:00Z", "payload": payload})
+        .to_string()
+    };
+    let mut events = Vec::new();
+    for (classifier, decision, reason) in [
+        (1, "refresh", "fact_broken"),
+        (2, "continue", "file_changed"),
+    ] {
+        let (landed, other) = (
+            format!("01J9CLASSIFIER{classifier}A00000000"),
+            format!("01J9CLASSIFIER{classifier}B00000000"),
+        );
+        events.push(event(&landed, "interaction.landed", serde_json::json!({
+            "version": 1, "status": "observed", "detail": null,
+            "landed": {"run_id": landed, "s0": "a".repeat(40), "delta_sha256": "0".repeat(64), "applied_by": "human"},
+            "world_before": "d".repeat(64), "world_after": "e".repeat(64),
+            "projection_computed_at": "2026-12-12T09:00:00Z",
+            "counterparts": [{"run_id": other, "s0": "b".repeat(40), "delta_sha256": "2".repeat(64),
+                "analysis": "analyzed", "unresolved": 0,
+                "prior": {"decision": "continue", "world_digest": "d".repeat(64)},
+                "interactions": [{"rule": "file", "writer": "a",
+                    "target": {"kind": "file", "path": "README.md"}, "change": "changes", "lines": null}]}],
+        })));
+        events.push(event(
+            &landed,
+            "interaction.outcome",
+            serde_json::json!({
+                "version": 1, "classifier_version": classifier, "landed_run_id": landed,
+                "counterpart_run_id": other, "evaluated_at": "2026-12-12T10:00:05Z",
+                "world_evaluated": "e".repeat(64), "counterpart_delta_sha256": "2".repeat(64),
+                "decision": decision, "reasons": [reason], "error": null,
+                "predicted": true, "class": "scorable",
+            }),
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+
+    let sets = run_queries(&state_with(dir.path(), &events.join("\n")), QUERIES);
+
+    assert_eq!(
+        sets[1],
+        rows(&[
+            "outcomes_by_class 1 scorable 1",
+            "outcomes_by_class 2 scorable 1"
+        ])
+    );
+    assert_eq!(
+        sets[2],
+        rows(&[
+            "scorable_predicted_by_invalidated 1 1 1 0 0 0 1 1.0 0",
+            "scorable_predicted_by_invalidated 2 1 0 1 0 0 1 0.0 0",
+        ])
+    );
+    assert_eq!(
+        sets[3],
+        rows(&[
+            "scorable_predicted_by_rule 1 file 1 1 0 1.0",
+            "scorable_predicted_by_rule 2 file 1 0 1 0.0",
+        ])
+    );
+}
+
 /// Derivation from `notes.jsonl` (Works W1 and W2 finished, W3 working):
 ///
 /// Delivered (note: then touched after delivery, S0 moved after it, next
