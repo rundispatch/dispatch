@@ -1314,15 +1314,11 @@ pub fn evaluate_facts(
 /// differ in what a display leaves out.
 fn contrast(old: &str, new: &str) -> String {
     let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
-    let first =
-        old.iter()
-            .zip(&new)
-            .position(|(a, b)| a != b)
-            .unwrap_or(if old.len() == new.len() {
-                0
-            } else {
-                old.len().min(new.len())
-            });
+    let first = match old.iter().zip(&new).position(|(a, b)| a != b) {
+        Some(at) => at,
+        None if old.len() == new.len() => 0,
+        None => old.len().min(new.len()),
+    };
     let from = if first + DISPLAY_LEAD_CHARS < MAX_DISPLAY_CHARS {
         0
     } else {
@@ -2280,7 +2276,7 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
             source.push_str(&format!("pub fn item_{n}() {{\n    1\n}}\n\n"));
             delta.push_str(&format!("pub fn item_{n}() {{\n    2\n}}\n\n"));
         }
-        let repo = Repo::new(&[("src/big.rs", &source)]);
+        let repo = Repo::new(&[("src/big.rs", &source), ("zz.md", "text\n")]);
         let derived = repo.derive(&[("src/big.rs", Some(&delta))]);
         assert_eq!(derived.facts.len(), MAX_FACTS);
         assert!(
@@ -2291,6 +2287,14 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         );
         let ids: HashSet<_> = derived.facts.iter().map(|fact| &fact.id).collect();
         assert_eq!(ids.len(), MAX_FACTS);
+
+        // A file the work edits is still checked, however full the cap.
+        let derived = repo.derive(&[("src/big.rs", Some(&delta)), ("zz.md", Some("edited\n"))]);
+        assert_eq!(derived.facts.len(), MAX_FACTS + 1);
+        assert_eq!(derived.facts[MAX_FACTS].origin, FactOrigin::Edited);
+        let world = repo.world(&[("zz.md", Some("changed underneath\n"))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FileChanged]);
     }
 
     #[test]

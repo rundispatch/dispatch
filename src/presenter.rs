@@ -2310,6 +2310,10 @@ mod tests {
         }
         r.outcome.application = ApplicationState::BlockedBySourceDrift;
         assert_eq!(label(&r, None), "Application blocked: source changed");
+        r.outcome.application = ApplicationState::HeldForReview;
+        assert_eq!(label(&r, None), "Held for review: an edited file changed");
+        r.outcome.review = ReviewState::Rejected;
+        assert_eq!(label(&r, None), "Rejected");
     }
 
     fn attachment() -> AttachmentRecord {

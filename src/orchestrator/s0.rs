@@ -882,7 +882,9 @@ mod tests {
         );
         let before = project.run(&work.id);
         assert_eq!(paths(&delta(&before)), ["a.txt", "b.txt"]);
-        assert_eq!(verdict(&before), Decision::Refresh);
+        // Δ carries the landed change to b.txt, an edited file the root changed
+        // too: weak, for the merged checks to decide.
+        assert_eq!(verdict(&before), Decision::Continue);
 
         let tick = owner.tick(&project.state);
 
@@ -1040,7 +1042,8 @@ mod tests {
         let run = project.run(&work.id);
         assert!(run.baseline_history.is_empty());
         assert!(project.events(&work.id).is_empty());
-        assert_eq!(verdict(&run), Decision::Refresh);
+        // Δ still carries the cherry-picked change to b.txt: weak, as above.
+        assert_eq!(verdict(&run), Decision::Continue);
     }
 
     #[tokio::test]

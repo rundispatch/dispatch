@@ -1720,15 +1720,7 @@ mod tests {
             "integration checks could not run: y",
         ));
         bound(&mut reasons);
-        let codes = reason_codes(&Validity {
-            decision: Decision::Refresh,
-            evaluated_at: Utc::now(),
-            world_digest: String::new(),
-            world_changed: true,
-            changed_files: 0,
-            reasons: reasons.clone(),
-            analysis: AnalysisLevel::Integration,
-        });
+        let codes: Vec<ReasonCode> = reasons.iter().map(|reason| reason.code).collect();
         assert_eq!(codes.len(), MAX_REASONS);
         assert_eq!(codes[0], ReasonCode::AnalysisUncertain);
         assert_eq!(

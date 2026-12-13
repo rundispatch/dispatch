@@ -4235,6 +4235,14 @@ mod tests {
         assert_eq!((stale.verdict, stale.state), ("REFRESH", "blocked"));
         assert!(stale.reason.is_some());
 
+        // Held for a person by automatic application, until they decide.
+        run.outcome.application = ApplicationState::HeldForReview;
+        let held = work_line(&run, Some(&validity_with(Decision::Continue, 1)));
+        assert_eq!((held.verdict, held.state), ("CONTINUE", "held"));
+        run.outcome.review = ReviewState::Rejected;
+        assert_eq!(work_line(&run, None).state, "rejected");
+        run.outcome.review = ReviewState::Pending;
+
         run.outcome.application = ApplicationState::Applied;
         run.outcome.applied_by = Some(AppliedBy::AutoApply);
         let applied = work_line(&run, None);
