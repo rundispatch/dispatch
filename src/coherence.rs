@@ -1738,6 +1738,60 @@ mod tests {
         );
     }
 
+    /// A check the executor could not run is something the merged checks
+    /// found, as a failure is: the bound keeps it behind any number of weak
+    /// reasons, no override sets it aside, and what `check` shows keeps the
+    /// REFRESH that rests on it while the world is as it was.
+    #[test]
+    fn a_check_that_could_not_run_is_what_the_merged_checks_found() {
+        let logs = TempDir::new().unwrap();
+        let not_run = crate::CheckResult {
+            name: "verify 1".into(),
+            phase: crate::CheckPhase::Verify,
+            command: "cargo test".into(),
+            status: crate::CheckStatus::NotRun,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_path: logs.path().join("out.log"),
+            stderr_path: logs.path().join("err.log"),
+        };
+        let [could_not_run] = &integration::failure_reasons(&[not_run])[..] else {
+            panic!("one reason per check that did not pass");
+        };
+        assert!(
+            integration::is_integration_reason(could_not_run),
+            "{could_not_run:?}"
+        );
+
+        let mut reasons: Vec<Reason> = (0..MAX_REASONS)
+            .map(|_| reason(ReasonCode::FileChanged, "edited file"))
+            .collect();
+        reasons.push(could_not_run.clone());
+        bound(&mut reasons);
+        assert_eq!(reasons.len(), MAX_REASONS);
+        assert_eq!(reasons.last(), Some(could_not_run));
+
+        let fixture = Fixture::new(true, &base_files());
+        let mut run = fixture.run(fixture.patch(PATCH_A));
+        fixture.write("b.txt", "b edited\n");
+        let live = evaluate_run(&run, "A", None).unwrap();
+        assert_eq!(live.decision, Decision::Continue);
+        let stored = Validity {
+            decision: Decision::Refresh,
+            reasons: vec![reason(ReasonCode::FactBroken, "x"), could_not_run.clone()],
+            ..live
+        };
+        assert!(!overridable(&stored));
+        run.coherence = Some(CoherenceRecord {
+            version: 1,
+            refreshed_from: None,
+            validity: Some(stored.clone()),
+            first_invalid_at: None,
+            overridden: None,
+        });
+        assert_eq!(shown_validity(&run, "A", None).unwrap(), stored);
+    }
+
     #[test]
     fn old_run_json_deserializes_without_coherence() {
         assert!(old_run_record().coherence.is_none());

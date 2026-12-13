@@ -526,7 +526,7 @@ fn load_average() -> Option<[f64; 3]> {
 }
 
 /// One bounded reason per check that did not pass.
-fn failure_reasons(results: &[CheckResult]) -> Vec<Reason> {
+pub(super) fn failure_reasons(results: &[CheckResult]) -> Vec<Reason> {
     results
         .iter()
         .filter(|result| result.status != CheckStatus::Passed)
@@ -537,34 +537,35 @@ fn failure_reasons(results: &[CheckResult]) -> Vec<Reason> {
                 .take(MAX_COMMAND_CHARS)
                 .collect::<String>();
             let logs = result.stderr_path.display();
-            let (code, what) = match result.status {
-                CheckStatus::Failed => (
-                    ReasonCode::IntegrationCheckFailed,
-                    match result.exit_code {
-                        Some(code) => format!("failed (exit {code})"),
-                        None => "failed (no exit code)".to_owned(),
-                    },
-                ),
-                CheckStatus::TimedOut => {
-                    (ReasonCode::IntegrationCheckFailed, "timed out".to_owned())
+            let (code, detail) = match result.status {
+                CheckStatus::Failed => {
+                    let exit = match result.exit_code {
+                        Some(code) => format!("exit {code}"),
+                        None => "no exit code".to_owned(),
+                    };
+                    let excerpt = excerpt(result)
+                        .map(|line| format!(": {line}"))
+                        .unwrap_or_default();
+                    let detail =
+                        format!("check `{command}` failed ({exit}){excerpt}; logs: {logs}");
+                    (ReasonCode::IntegrationCheckFailed, detail)
                 }
-                _ => (ReasonCode::AnalysisUncertain, "could not run".to_owned()),
-            };
-            let excerpt = if result.status == CheckStatus::Failed {
-                excerpt(result)
-                    .map(|line| format!(": {line}"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
+                CheckStatus::TimedOut => (
+                    ReasonCode::IntegrationCheckFailed,
+                    format!("check `{command}` timed out; logs: {logs}"),
+                ),
+                // Cancelled, or the executor could not run it: the marker of
+                // every reason the merged checks could not run.
+                _ => (
+                    ReasonCode::AnalysisUncertain,
+                    format!("{COULD_NOT_RUN}: check `{command}` did not run; logs: {logs}"),
+                ),
             };
             Reason {
                 code,
                 fact_id: None,
                 path: None,
-                detail: format!("check `{command}` {what}{excerpt}; logs: {logs}")
-                    .chars()
-                    .take(MAX_INTEGRATION_DETAIL_CHARS)
-                    .collect(),
+                detail: detail.chars().take(MAX_INTEGRATION_DETAIL_CHARS).collect(),
             }
         })
         .collect()
