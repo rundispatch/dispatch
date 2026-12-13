@@ -126,6 +126,9 @@ pub fn label(run: &RunRecord, event: Option<&EventRecord>) -> &'static str {
     if o.application == ApplicationState::BlockedBySourceDrift {
         return "Application blocked: source changed";
     }
+    if o.application == ApplicationState::HeldForReview && o.review == ReviewState::Pending {
+        return "Held for review: an edited file changed";
+    }
     if o.application == ApplicationState::Failed {
         return "Application failed";
     }

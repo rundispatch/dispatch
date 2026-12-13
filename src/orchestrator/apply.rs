@@ -758,9 +758,14 @@ fn persist_skip(state: &State, mut run: RunRecord, reason: &str) -> Result<Apply
     })
 }
 
+/// Why automatic application leaves a result the gate passed for a person:
+/// an edited file changed underneath it (`file_changed`).
+const HELD_FOR_REVIEW: &str = "file_changed_requires_review";
+
 /// Commit `auto_apply.blocked {reason, coherence}`: the gate, or the
 /// authorization predicate on top of it, refused. The source stays
-/// untouched and the run remains reviewable.
+/// untouched and the run remains reviewable. A result held for review is no
+/// drift: it is left `HeldForReview`, which no policy retries.
 fn persist_blocked(
     state: &State,
     mut run: RunRecord,
@@ -770,7 +775,11 @@ fn persist_blocked(
     if let Some(validity) = &validity {
         remember_validity(&mut run, validity);
     }
-    run.outcome.application = ApplicationState::BlockedBySourceDrift;
+    run.outcome.application = if reason == HELD_FOR_REVIEW {
+        ApplicationState::HeldForReview
+    } else {
+        ApplicationState::BlockedBySourceDrift
+    };
     run.outcome.phase = RunPhase::Finished;
     let database = Database::open(state.db_path())?;
     persist_event(
@@ -852,7 +861,16 @@ fn decide(
                 }
             }
             AcceptGate::Compatible { validity, checks } => {
-                if !validity.world_changed || validity.analysis == AnalysisLevel::Integration {
+                // An edited file changed underneath: even with the merged
+                // checks passed, only a person lands it.
+                if validity
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.code == ReasonCode::FileChanged)
+                {
+                    Err((HELD_FOR_REVIEW.into(), Some(validity)))
+                } else if !validity.world_changed || validity.analysis == AnalysisLevel::Integration
+                {
                     let verified = checks.ran().map(|ran| ran.tree_id.clone());
                     Ok(Authorization::Digest(validity, verified))
                 } else {

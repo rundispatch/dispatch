@@ -19,7 +19,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use crate::{
     Decision, ReasonCode, SourceKind, Validity,
     coherence::{
-        WorkView, evaluate,
+        WorkView, evaluate, is_weak,
         world::{Signal, observe, signal},
     },
     executor::CancellationToken,
@@ -187,7 +187,8 @@ fn check(
 
 /// Parse errors while a person is mid-edit are normal, so uncertainty must not
 /// invalidate work mid-run. Drop `AnalysisUncertain` reasons; a refresh that
-/// rested only on them is a continue, merged 3-way or not.
+/// rested only on them is a continue when no strong reason remains: weak facts
+/// alone, merged 3-way or not, are for the merged checks to decide.
 pub(crate) fn settle(mut validity: Validity) -> Validity {
     validity
         .reasons
@@ -196,7 +197,7 @@ pub(crate) fn settle(mut validity: Validity) -> Validity {
         && validity
             .reasons
             .iter()
-            .all(|reason| reason.code == ReasonCode::MergedThreeWay)
+            .all(|reason| is_weak(reason) || reason.code == ReasonCode::MergedThreeWay)
     {
         validity.decision = Decision::Continue;
     }

@@ -384,34 +384,48 @@ pub enum AcceptGate {
 }
 
 /// Whether a human may override `validity`: a REFRESH whose every reason
-/// comes from the file and symbol analysis. STOP (already applied), a patch
-/// that no longer applies, and a check that failed on the merged tree are
-/// facts no human judgment can change.
+/// comes from the file and symbol analysis, at least one of them more than a
+/// weak fact, whether Δ merged 3-way from S0 or not. STOP (already applied), a
+/// patch that no longer applies, and a check that failed on the merged tree
+/// are facts no human judgment can change.
 pub fn overridable(validity: &Validity) -> bool {
     validity.decision == Decision::Refresh
-        && !validity.reasons.is_empty()
+        && validity
+            .reasons
+            .iter()
+            .any(|reason| !is_weak(reason) && reason.code != ReasonCode::MergedThreeWay)
         && validity.reasons.iter().all(|reason| {
             matches!(
                 reason.code,
                 ReasonCode::FactBroken
                     | ReasonCode::FactMissing
                     | ReasonCode::MentionChanged
+                    | ReasonCode::FileChanged
                     | ReasonCode::SameSymbolEdited
                     | ReasonCode::AnalysisUncertain
+                    | ReasonCode::MergedThreeWay
             ) && !integration::is_integration_reason(reason)
         })
 }
 
+/// Whether `reason` is a weak fact that changed: a file the work edits without
+/// symbol support, or one it only mentions. Alone such reasons leave CONTINUE,
+/// for the merged checks to decide at accept.
+pub(crate) fn is_weak(reason: &Reason) -> bool {
+    matches!(
+        reason.code,
+        ReasonCode::MentionChanged | ReasonCode::FileChanged
+    )
+}
+
 /// Whether `validity` is a CONTINUE that the merged checks decide at accept:
-/// one carrying weak mentions that changed, or Δ merged 3-way from S0.
+/// one carrying weak facts that changed, or Δ merged 3-way from S0.
 pub fn rests_on_merged_checks(validity: &Validity) -> bool {
     validity.decision == Decision::Continue
-        && validity.reasons.iter().any(|reason| {
-            matches!(
-                reason.code,
-                ReasonCode::MentionChanged | ReasonCode::MergedThreeWay
-            )
-        })
+        && validity
+            .reasons
+            .iter()
+            .any(|reason| is_weak(reason) || reason.code == ReasonCode::MergedThreeWay)
 }
 
 /// Such a CONTINUE when the merged checks cannot run: REFRESH, saying why first.
@@ -426,7 +440,23 @@ fn cannot_rest_on_merged_checks(validity: &mut Validity, why: impl fmt::Display)
             detail: format!("merged checks cannot run — {why}"),
         },
     );
-    validity.reasons.truncate(MAX_REASONS);
+    bound(&mut validity.reasons);
+}
+
+/// Cut `reasons` to `MAX_REASONS` from the end, keeping what decides how the
+/// verdict ends however many analysis reasons come before it: what the merged
+/// checks found, and the 3-way marker that says how Δ lands.
+pub(crate) fn bound(reasons: &mut Vec<Reason>) {
+    while reasons.len() > MAX_REASONS {
+        let last = reasons
+            .iter()
+            .rposition(|reason| {
+                !integration::is_integration_reason(reason)
+                    && reason.code != ReasonCode::MergedThreeWay
+            })
+            .unwrap_or(MAX_REASONS);
+        reasons.remove(last);
+    }
 }
 
 /// The run's directory, which holds its frozen configuration: where its first
@@ -500,13 +530,19 @@ pub(crate) fn gate(
     }
     if despite_refresh && overridable(&validity) {
         // The override sets aside the analysis, never the checks: they must
-        // run on the merged tree and pass.
+        // run on the merged tree and pass. Δ merged 3-way lands only as the
+        // tree they passed on, so the marker goes with them.
         let (verified, checks) = block_on(integration::verify_integration(
             run,
             candidate_label,
             Validity {
                 decision: Decision::Continue,
-                reasons: Vec::new(),
+                reasons: validity
+                    .reasons
+                    .iter()
+                    .filter(|reason| reason.code == ReasonCode::MergedThreeWay)
+                    .cloned()
+                    .collect(),
                 ..validity.clone()
             },
             run_dir,
@@ -519,20 +555,25 @@ pub(crate) fn gate(
                 checks,
             },
             (Decision::Continue, checks) => {
-                validity.reasons.push(Reason {
+                validity.reasons.insert(0, Reason {
                     code: ReasonCode::AnalysisUncertain,
                     fact_id: None,
                     path: None,
                     detail: "an override needs checks.verify to run and pass on the merged tree, and none ran".into(),
                 });
+                bound(&mut validity.reasons);
                 AcceptGate::Blocked {
                     validity,
                     checks: Some(checks),
                 }
             }
             (_, checks) => {
-                validity.reasons.extend(verified.reasons);
-                validity.reasons.truncate(MAX_REASONS);
+                for reason in verified.reasons {
+                    if !validity.reasons.contains(&reason) {
+                        validity.reasons.push(reason);
+                    }
+                }
+                bound(&mut validity.reasons);
                 AcceptGate::Blocked {
                     validity,
                     checks: Some(checks),
@@ -573,7 +614,8 @@ fn block_on<T: Send>(future: impl Future<Output = T> + Send) -> Result<T> {
 /// conflict, a patch that already reverses cleanly is present in the source,
 /// and a patch that does not apply cleanly needs a refresh. Only when L0
 /// continues and the world moved does L1 check the symbols and files the patch
-/// assumes. A broken weak mention stays CONTINUE pending merged checks; strong
+/// assumes. A broken weak fact (a file the work edits without symbol support,
+/// or one it only mentions) stays CONTINUE pending merged checks; strong
 /// failures require REFRESH.
 pub fn evaluate(world: &WorldObservation, work: &WorkView) -> Result<Validity> {
     evaluate_with(world, work, &facts::Memo::default())
@@ -613,16 +655,12 @@ fn assess(
                 // every declaration Δ edits would read as edited by both.
                 let (mut found, level) = facts::check(work, world, memo)?;
                 analysis = level;
-                let decision = if found
-                    .iter()
-                    .all(|reason| reason.code == ReasonCode::MentionChanged)
-                {
+                let decision = if found.iter().all(is_weak) {
                     Decision::Continue
                 } else {
                     Decision::Refresh
                 };
                 if merged {
-                    found.truncate(MAX_REASONS - 1);
                     found.push(Reason {
                         code: ReasonCode::MergedThreeWay,
                         fact_id: None,
@@ -649,7 +687,7 @@ fn assess(
             }
         }
     };
-    reasons.truncate(MAX_REASONS);
+    bound(&mut reasons);
     let validity = Validity {
         decision,
         evaluated_at: Utc::now(),

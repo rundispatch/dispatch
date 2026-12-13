@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use ulid::Ulid;
 
-use super::{MAX_DETAIL_CHARS, MAX_REASONS, find_candidate, memo, patch_is_empty, run_config};
+use super::{MAX_DETAIL_CHARS, find_candidate, memo, patch_is_empty, run_config};
 use crate::{
     AnalysisLevel, CheckPhase, CheckResult, CheckStatus, Decision, Reason, ReasonCode, RunMode,
     RunRecord, SourceKind, Validity,
@@ -348,7 +348,7 @@ pub(crate) async fn verify_integration(
     };
     let mut reasons = validity.reasons;
     reasons.extend(new_reasons);
-    reasons.truncate(MAX_REASONS);
+    super::bound(&mut reasons);
     let validity = Validity {
         decision: Decision::Refresh,
         reasons,

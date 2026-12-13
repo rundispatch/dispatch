@@ -3040,6 +3040,11 @@ pub(crate) fn work_line(run: &RunRecord, validity: Option<&crate::Validity>) -> 
         match run.outcome.application {
             ApplicationState::Applied => "applied",
             ApplicationState::BlockedBySourceDrift | ApplicationState::Failed => "blocked",
+            ApplicationState::HeldForReview if run.outcome.review == ReviewState::Rejected => {
+                "rejected"
+            }
+            // Automatic application held it: an edited file changed.
+            ApplicationState::HeldForReview => "held",
             ApplicationState::NotApplied if run.outcome.work_result != WorkResult::Ready => {
                 "finished"
             }
