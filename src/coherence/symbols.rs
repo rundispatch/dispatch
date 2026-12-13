@@ -388,6 +388,34 @@ fn feed(root: Node, src: &[u8], skips: &Skips, fp: &mut Fp) {
     }
 }
 
+/// The text of `node` up to byte `end`, whitespace-collapsed, without its
+/// comments: a comment is a syntax node, so text that only looks like one,
+/// inside a string, stays.
+fn display_text(node: Node, end: usize, src: &[u8]) -> String {
+    let start = node.start_byte();
+    let end = end.max(start);
+    let mut text = src[start..end].to_vec();
+    let mut cur = node.walk();
+    'walk: loop {
+        let n = cur.node();
+        if n.kind().ends_with("comment") {
+            let (from, to) = (
+                n.start_byte().clamp(start, end),
+                n.end_byte().clamp(start, end),
+            );
+            text[from - start..to - start].fill(b' ');
+        } else if n.start_byte() < end && cur.goto_first_child() {
+            continue;
+        }
+        while !cur.goto_next_sibling() {
+            if !cur.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    collapse(&text)
+}
+
 fn collapse(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .split_whitespace()
@@ -429,8 +457,7 @@ fn build(s: Shape, src: &[u8]) -> (SymbolDecl, Member) {
         hex::encode(fp.full.finalize()),
     );
     let end = s.display_to.unwrap_or(s.display_from.end_byte());
-    let start = s.display_from.start_byte();
-    let mut display = collapse(&src[start..end.max(start)]);
+    let mut display = display_text(s.display_from, end, src);
     if let Some((cut, _)) = display.char_indices().nth(DISPLAY_MAX_CHARS) {
         display.truncate(cut);
     }
@@ -908,6 +935,26 @@ class Point(Base):
         let long = format!("pub fn f({}) {{}}", "a: i32, ".repeat(100));
         let fs = ex(Lang::Rust, &long);
         assert_eq!(fs.decls[0].display.chars().count(), DISPLAY_MAX_CHARS);
+    }
+
+    /// Comments are syntax, and a display leaves them out wherever they are;
+    /// what only looks like one, inside a string, stays.
+    #[test]
+    fn display_leaves_comments_out_and_keeps_strings_that_look_like_them() {
+        let rust = "pub enum E {\n    /// The first.\n    A, // a\n    /* b */ B,\n}\n\
+                    pub const URL: &str = /* where */ \"http://x/* y */\";\n";
+        let fs = ex(Lang::Rust, rust);
+        assert_eq!(get(&fs, "E").display, "pub enum E { A, B, }");
+        assert_eq!(
+            get(&fs, "URL").display,
+            "pub const URL: &str = \"http://x/* y */\";"
+        );
+        let python = "def join(sep=\"#\",  # the separator\n         end='//'):\n    pass\n";
+        let fs = ex(Lang::Python, python);
+        assert_eq!(get(&fs, "join").display, "def join(sep=\"#\", end='//'):");
+        // Fingerprints never read the display: they are what they were.
+        let plain = ex(Lang::Python, "def join(sep=\"#\", end='//'):\n    pass\n");
+        assert_eq!(get(&fs, "join").sig_fp, get(&plain, "join").sig_fp);
     }
 
     #[test]

@@ -43,6 +43,9 @@ const GREP_CHUNK: usize = 50;
 const MAX_GROUP_FILES: usize = 40;
 const MAX_FILES_PER_NAME: usize = 8;
 const MAX_DISPLAY_CHARS: usize = 100;
+/// How far before the first difference each side of a broken declaration
+/// starts.
+const DISPLAY_LEAD_CHARS: usize = 20;
 
 /// Names too common to say anything about a specific declaration.
 const DENYLIST: &[&str] = &[
@@ -1297,19 +1300,50 @@ pub fn evaluate_facts(
         }) {
             reasons.push(reason(
                 ReasonCode::FactBroken,
-                format!(
-                    "{} => {}",
-                    truncate(&fact.display),
-                    truncate(&decls[0].display)
-                ),
+                contrast(&fact.display, &decls[0].display),
             ));
         }
     }
     Ok(reasons)
 }
 
-fn truncate(text: &str) -> String {
-    text.chars().take(MAX_DISPLAY_CHARS).collect()
+/// `old => new`, each side at most `MAX_DISPLAY_CHARS` long, from the start
+/// or, when they first differ further in, from a little before that, so that
+/// the change is in view however far into the declaration it is.
+/// Declarations whose fingerprints differ can still show the same, when they
+/// differ in what a display leaves out.
+fn contrast(old: &str, new: &str) -> String {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let first =
+        old.iter()
+            .zip(&new)
+            .position(|(a, b)| a != b)
+            .unwrap_or(if old.len() == new.len() {
+                0
+            } else {
+                old.len().min(new.len())
+            });
+    let from = if first + DISPLAY_LEAD_CHARS < MAX_DISPLAY_CHARS {
+        0
+    } else {
+        first - DISPLAY_LEAD_CHARS
+    };
+    let side = |text: &[char]| -> String {
+        let shown = text.iter().skip(from);
+        if from == 0 {
+            shown.take(MAX_DISPLAY_CHARS).collect()
+        } else {
+            std::iter::once(&'…')
+                .chain(shown.take(MAX_DISPLAY_CHARS - 1))
+                .collect()
+        }
+    };
+    let (old, new) = (side(&old), side(&new));
+    if old == new {
+        format!("{old} => {new}, which differ beyond what is shown")
+    } else {
+        format!("{old} => {new}")
+    }
 }
 
 /// The bytes of the regular file at `path` in the source, `None` when there is
@@ -1811,6 +1845,110 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         let reasons = evaluate_facts(&repo.work(), &required, &derived.facts).unwrap();
         assert_eq!(reasons.len(), 1);
         assert_eq!(reasons[0].code, ReasonCode::FactBroken);
+    }
+
+    /// A comment inside a header used to hide the rest of it from the call
+    /// comparison, so an optional parameter after one broke the call. With
+    /// comments left out of the display it holds, and a required parameter
+    /// after a comment still breaks it.
+    #[test]
+    fn a_comment_in_a_python_header_does_not_decide_whether_calls_still_hold() {
+        let textutil = "def format_user(user):\n    return user['name']\n";
+        let repo = Repo::new(&[("textutil.py", textutil)]);
+        let labels = "from textutil import format_user\n\n\ndef user_label(user):\n    return format_user(user)\n";
+        let derived = repo.derive(&[("labels.py", Some(labels))]);
+        let header = "def format_user(user,  # the account\n                brackets";
+        let optional = repo.world(&[(
+            "textutil.py",
+            Some(&format!("{header}=\"()\"):\n    return user['name']\n")),
+        )]);
+        assert_eq!(
+            evaluate_facts(&repo.work(), &optional, &derived.facts).unwrap(),
+            []
+        );
+        let required = repo.world(&[(
+            "textutil.py",
+            Some(&format!("{header}):\n    return user['name']\n")),
+        )]);
+        let reasons = evaluate_facts(&repo.work(), &required, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert_eq!(
+            reasons[0].detail,
+            "def format_user(user): => def format_user(user, brackets):"
+        );
+    }
+
+    /// The calibration's case: a variant added behind two doc-comment lines is
+    /// what the reason shows, and none of the comment.
+    #[test]
+    fn a_broken_declaration_shows_what_changed_and_no_comment() {
+        let models = "#[derive(Debug, Clone, Copy)]\npub enum FactOrigin {\n    Modified,\n    Referenced,\n    FileFallback,\n    Mentioned,\n}\n";
+        let repo = Repo::new(&[
+            ("src/models.rs", models),
+            ("src/lib.rs", "pub fn weak() {}\n"),
+        ]);
+        let uses =
+            "pub fn weak(origin: FactOrigin) -> bool {\n    origin == FactOrigin::Mentioned\n}\n";
+        let derived = repo.derive(&[("src/lib.rs", Some(uses))]);
+        let added = models.replace(
+            "    Mentioned,\n",
+            "    /// A file the work edits without symbol support: weak, like\n    /// `Mentioned`.\n    Edited,\n    Mentioned,\n",
+        );
+        let world = repo.world(&[("src/models.rs", Some(&added))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert_eq!(
+            reasons[0].detail,
+            "pub enum FactOrigin { Modified, Referenced, FileFallback, Mentioned, } => \
+             pub enum FactOrigin { Modified, Referenced, FileFallback, Edited, Mentioned, }"
+        );
+    }
+
+    /// Each side starts a little before where the two first differ, however
+    /// far in that is, within the bound; declarations that differ where no
+    /// display looks say so.
+    #[test]
+    fn a_broken_declaration_shows_its_change_past_the_first_hundred_characters() {
+        let variants: String = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+            .iter()
+            .map(|name| format!("    {name}{name}{name},\n"))
+            .collect();
+        let shape = format!("pub enum Shape {{\n{variants}}}\n");
+        let repo = Repo::new(&[("src/shape.rs", &shape), ("src/lib.rs", "pub fn f() {}\n")]);
+        let derived = repo.derive(&[("src/lib.rs", Some("pub fn f(_: Shape) {}\n"))]);
+        let wider = shape.replace("}\n", "    Golf,\n}\n");
+        let world = repo.world(&[("src/shape.rs", Some(&wider))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        let (old, new) = reasons[0].detail.split_once(" => ").unwrap();
+        assert_eq!(old, "…trotFoxtrotFoxtrot, }");
+        assert_eq!(new, "…trotFoxtrotFoxtrot, Golf, }");
+
+        let world = repo.world(&[("src/shape.rs", Some(&format!("#[non_exhaustive]\n{shape}")))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert!(
+            reasons[0]
+                .detail
+                .starts_with("pub enum Shape { AlphaAlphaAlpha,")
+                && reasons[0]
+                    .detail
+                    .ends_with(", which differ beyond what is shown"),
+            "{}",
+            reasons[0].detail
+        );
+        let (old, new) = reasons[0].detail.split_once(" => ").unwrap();
+        assert_eq!(old.chars().count(), MAX_DISPLAY_CHARS);
+        assert!(new.starts_with(old));
+    }
+
+    #[test]
+    fn contrast_counts_characters_not_bytes() {
+        let old = format!("fn ü({}) -> ü", "é, ".repeat(40));
+        let new = format!("fn ü({}) -> ö", "é, ".repeat(40));
+        let shown = contrast(&old, &new);
+        let (a, b) = shown.split_once(" => ").unwrap();
+        assert_eq!(a.chars().count(), DISPLAY_LEAD_CHARS + 2);
+        assert!(a.starts_with('…') && a.ends_with("-> ü") && b.ends_with("-> ö"));
     }
 
     #[test]
