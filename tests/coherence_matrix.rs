@@ -2920,8 +2920,7 @@ fn codes(validity: &Value) -> Vec<&str> {
 /// Automatic application holds it for a person, quietly, and the person lands
 /// the tree the checks verified.
 #[test]
-fn disjoint_edits_of_a_file_without_symbol_support_continue_and_a_person_lands_them() -> Result<()>
-{
+fn disjoint_edits_of_an_unsupported_file_continue_and_a_person_lands_them() -> Result<()> {
     for path in ["README.md", "web/app.ts"] {
         let f = Attached::new(
             &[(path, &doc(&[]))],
