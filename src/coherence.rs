@@ -1640,6 +1640,112 @@ mod tests {
         assert_eq!(spawned.unwrap().unwrap(), 4);
     }
 
+    fn reason(code: ReasonCode, detail: &str) -> Reason {
+        Reason {
+            code,
+            fact_id: None,
+            path: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// A REFRESH from the analysis may be overridden, Δ merged 3-way or not,
+    /// edited files among its reasons or not; weak reasons and the marker
+    /// alone are no refusal of the analysis, and what the checks found never
+    /// is.
+    #[test]
+    fn only_a_refresh_of_the_analysis_is_overridable() {
+        use ReasonCode::*;
+        let refresh = |codes: &[ReasonCode]| Validity {
+            decision: Decision::Refresh,
+            evaluated_at: Utc::now(),
+            world_digest: String::new(),
+            world_changed: true,
+            changed_files: 1,
+            reasons: codes.iter().map(|code| reason(*code, "x")).collect(),
+            analysis: AnalysisLevel::Symbols,
+        };
+        for codes in [
+            &[FactBroken][..],
+            &[FactBroken, MergedThreeWay],
+            &[FactBroken, FileChanged],
+            &[
+                SameSymbolEdited,
+                FileChanged,
+                MentionChanged,
+                MergedThreeWay,
+            ],
+        ] {
+            assert!(overridable(&refresh(codes)), "{codes:?}");
+        }
+        for codes in [
+            &[][..],
+            &[MergedThreeWay],
+            &[FileChanged, MergedThreeWay],
+            &[MentionChanged],
+            &[FactBroken, PatchConflict],
+            &[FactBroken, IntegrationCheckFailed],
+            &[AlreadyApplied],
+        ] {
+            assert!(!overridable(&refresh(codes)), "{codes:?}");
+        }
+        let mut could_not_run = refresh(&[FactBroken]);
+        could_not_run.reasons.push(reason(
+            AnalysisUncertain,
+            "integration checks could not run: no workspace",
+        ));
+        assert!(!overridable(&could_not_run));
+        assert!(!overridable(&Validity {
+            decision: Decision::Stop,
+            ..refresh(&[FactBroken])
+        }));
+    }
+
+    /// The bound drops analysis reasons from the end, never what the merged
+    /// checks found or the 3-way marker, wherever they are.
+    #[test]
+    fn the_reason_bound_keeps_what_the_checks_found_and_the_marker() {
+        let mut reasons = vec![reason(
+            ReasonCode::AnalysisUncertain,
+            "merged checks cannot run — x",
+        )];
+        reasons.extend((0..MAX_REASONS).map(|_| reason(ReasonCode::FileChanged, "edited file")));
+        reasons.push(reason(ReasonCode::MergedThreeWay, "applied 3-way from S0"));
+        reasons.push(reason(
+            ReasonCode::IntegrationCheckFailed,
+            "check `x` failed",
+        ));
+        reasons.push(reason(
+            ReasonCode::AnalysisUncertain,
+            "integration checks could not run: y",
+        ));
+        bound(&mut reasons);
+        let codes = reason_codes(&Validity {
+            decision: Decision::Refresh,
+            evaluated_at: Utc::now(),
+            world_digest: String::new(),
+            world_changed: true,
+            changed_files: 0,
+            reasons: reasons.clone(),
+            analysis: AnalysisLevel::Integration,
+        });
+        assert_eq!(codes.len(), MAX_REASONS);
+        assert_eq!(codes[0], ReasonCode::AnalysisUncertain);
+        assert_eq!(
+            codes[MAX_REASONS - 3..],
+            [
+                ReasonCode::MergedThreeWay,
+                ReasonCode::IntegrationCheckFailed,
+                ReasonCode::AnalysisUncertain
+            ]
+        );
+        assert!(
+            codes[1..MAX_REASONS - 3]
+                .iter()
+                .all(|c| *c == ReasonCode::FileChanged)
+        );
+    }
+
     #[test]
     fn old_run_json_deserializes_without_coherence() {
         assert!(old_run_record().coherence.is_none());

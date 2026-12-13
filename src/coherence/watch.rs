@@ -438,6 +438,30 @@ mod tests {
         assert_eq!(settled.decision, Decision::Refresh);
     }
 
+    /// Weak facts left behind, alone or with the marker, are a continue; any
+    /// strong reason among them keeps the refresh.
+    #[test]
+    fn a_refresh_that_rested_on_uncertain_reasons_beside_weak_facts_continues() {
+        use ReasonCode::*;
+        for codes in [
+            &[AnalysisUncertain, FileChanged, MentionChanged][..],
+            &[AnalysisUncertain, FileChanged, MergedThreeWay],
+            &[AnalysisUncertain, MentionChanged, MergedThreeWay],
+        ] {
+            let settled = settle(verdict(Decision::Refresh, "w1", codes));
+            assert_eq!(settled.decision, Decision::Continue, "{codes:?}");
+            assert_eq!(settled.reasons.len(), codes.len() - 1);
+        }
+        for codes in [
+            &[AnalysisUncertain, FileChanged, FactBroken][..],
+            &[FileChanged, SameSymbolEdited, MergedThreeWay],
+            &[MentionChanged, PatchConflict],
+        ] {
+            let settled = settle(verdict(Decision::Refresh, "w1", codes));
+            assert_eq!(settled.decision, Decision::Refresh, "{codes:?}");
+        }
+    }
+
     fn unreadable_spec(root: &std::path::Path) -> WatchSpec {
         WatchSpec {
             source: root.join("missing-source"),
