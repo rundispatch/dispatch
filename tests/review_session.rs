@@ -52,6 +52,10 @@ impl Fixture {
             fs::write(source.join("before rename.txt"), "same bytes\n")?;
             fs::write(source.join("image.bin"), [0, 1, 2, 3])?;
         }
+        if shape == "held" {
+            let notes: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+            fs::write(source.join("notes.md"), notes)?;
+        }
         let agent = root.join("codex");
         executable(
             &agent,
@@ -86,6 +90,12 @@ if shape == 'large':
     (long_path / '-- leading λ file.rs').write_text('// unusual path\n' + 'x' * 20000 + '\n')
 elif shape == 'huge':
     pathlib.Path('src/lib.rs').write_text(''.join(f'// delivered row {i} ' + 'x' * 180 + '\n' for i in range(16000)))
+elif shape == 'held':
+    # Line 2 of notes.md here, while someone else edits line 19 of the source's.
+    for notes, line in ((pathlib.Path('notes.md'), 1), (root / 'source/notes.md', 18)):
+        lines = notes.read_text().splitlines(keepends=True)
+        lines[line] = f'line {line + 1}, edited\n'
+        notes.write_text(''.join(lines))
 print('{"type":"result","model":"light-model"}')
 "#,
         )?;
@@ -313,6 +323,14 @@ fn auto_apply_goal_applies_a_ready_result_without_recording_review() -> Result<(
 fn auto_apply_aa_records_human_review_then_turns_the_mode_on() -> Result<()> {
     let fixture = Fixture::new("tiny")?;
     auto_apply_pty(&fixture, "auto_apply_aa")
+}
+
+/// An edited file the source changed during the work: the merged checks pass,
+/// and the session leaves the result held for review.
+#[test]
+fn auto_apply_holds_a_result_whose_edited_file_changed_for_review() -> Result<()> {
+    let fixture = Fixture::new("held")?;
+    auto_apply_pty(&fixture, "auto_apply_held")
 }
 
 #[test]

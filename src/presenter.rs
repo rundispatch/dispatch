@@ -2090,6 +2090,11 @@ async fn auto_apply_goal(
         }
         ApplyOutcome::Blocked { reason, validity } => {
             let notice = match &validity {
+                // Nothing refused it: an edited file changed, and only a
+                // person lands that.
+                Some(validity) if run.outcome.application == ApplicationState::HeldForReview => {
+                    format!("Held for review: {}", coherence_text(validity))
+                }
                 Some(validity) => format!("Auto-apply blocked: {}", coherence_text(validity)),
                 None => format!("Auto-apply blocked: {reason}"),
             };

@@ -94,6 +94,15 @@ try:
         send(b'Add tests in src/lib.rs\r');wait('[y/N]');send(b'y\r')
         wait('Auto-apply skipped: no checks configured');wait('Leave pending')
         send(b'n\r');wait('accomplish?');send(b'\x04')
+    elif scenario=='auto_apply_held':
+        send(b'\x1b[Z');wait('auto-apply on')
+        send(b'Add tests in src/lib.rs\r');wait('[y/N]');send(b'y\r')
+        # The verdict, then the notice that it is held, each with the edited
+        # file's reason; redrawn rows keep only the cells that changed, so the
+        # notice's first words may not be whole in the transcript.
+        wait('edited file notes.md changed since the work started');wait('edited file notes.md changed since the work started')
+        wait('Leave pending');assert 'Auto-apply blocked' not in clean,clean[-3000:]
+        send(b'n\r');wait('accomplish?');send(b'\x04')
     else:
         if scenario=='natural': send(b"Let's adjust the size of the bouncing ball to make it twice as big.\r")
         elif scenario=='plain': send(b'Add tests in src/lib.rs\n')
@@ -168,6 +177,14 @@ try:
         elif scenario=='drift':assert run['outcome']['application']=='blocked_by_source_drift'
         elif scenario in ('reject','recovery','concurrent','natural'):assert run['outcome']['review']=='rejected'
         elif scenario=='auto_apply_skipped':assert run['outcome']['application']=='not_applied'
+        elif scenario=='auto_apply_held':
+            assert run['outcome']['application']=='held_for_review',diagnosis(run)
+            assert run['outcome']['review']=='pending'
+            with sqlite3.connect(os.path.join(state,'dispatch.db')) as db:
+                held=db.execute("select payload_json from events where run_id=? and event_type='auto_apply.blocked'",(run['id'],)).fetchall()
+            assert [json.loads(p)['reason'] for (p,) in held]==['file_changed_requires_review'],held
+            notes=open(os.path.join(source,'notes.md')).read()
+            assert 'line 19, edited' in notes and 'line 2, edited' not in notes,notes
         elif scenario=='auto_apply_goal':
             assert run['outcome']['application']=='applied'
             assert run['outcome']['applied_by']=='auto_apply'
