@@ -2898,6 +2898,48 @@ impl Attached {
         Ok(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&patch)))
     }
 
+    /// `propose_landing` through `dispatch mcp`, as an orchestrating agent
+    /// asks it: one `initialize`, then the call, over a pipe.
+    fn propose_landing(&self) -> Result<Value> {
+        use std::io::{BufRead, BufReader, Write};
+        let mut mcp = Command::new(assert_cmd::cargo_bin!("dispatch"))
+            .arg("--state-dir")
+            .arg(&self.state)
+            .arg("mcp")
+            .current_dir(&self.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let mut stdin = mcp.stdin.take().context("stdin is piped")?;
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                              "clientInfo": {"name": "test", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "propose_landing", "arguments": {}}}),
+        ] {
+            writeln!(stdin, "{message}")?;
+        }
+        let stdout = BufReader::new(mcp.stdout.take().context("stdout is piped")?);
+        let mut answer = None;
+        for line in stdout.lines() {
+            let message: Value = serde_json::from_str(&line?)?;
+            if message["id"] == 2 {
+                answer = Some(message);
+                break;
+            }
+        }
+        drop(stdin);
+        mcp.wait()?;
+        let answer = answer.context("dispatch mcp answered no propose_landing")?;
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .with_context(|| format!("{answer}"))?;
+        Ok(serde_json::from_str(text)?)
+    }
+
     fn auto_apply(&self, id: &str) -> Result<dispatch::orchestrator::ApplyOutcome> {
         dispatch::orchestrator::auto_apply(
             &dispatch::state::State {
@@ -3295,6 +3337,25 @@ fn a_merged_check_failure_behind_many_weak_facts_stays_the_verdict() -> Result<(
         );
         let status = f.json(&["status", &id, "--json"])?;
         assert_eq!(status["coherence"]["decision"], "refresh", "{status}");
+        // The lone landing proposal judges it as `check` does: not landable.
+        let proposal = f.propose_landing()?;
+        let [alone] = &proposal["left_out"].as_array().context("left_out")?[..] else {
+            panic!("{code} {count}: one result, left out: {proposal}");
+        };
+        assert_eq!(alone["id"], id.as_str(), "{proposal}");
+        assert_eq!(alone["decision"], "refresh", "{code} {count}: {proposal}");
+        assert!(
+            alone["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("integration_check_failed: ")))),
+            "{code} {count}: {proposal}"
+        );
+        assert!(
+            alone["accept"].is_null() && proposal["accept"].is_null(),
+            "{proposal}"
+        );
         assert_eq!(f.metadata(&id)?["outcome"]["review"], "pending");
 
         // A new accept runs the checks again, on the source as it is now.
