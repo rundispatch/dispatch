@@ -1388,6 +1388,7 @@ impl Owner {
                 run_id: run.id.clone(),
                 delta_sha256: digest,
                 analysis,
+                names: Some(footprint.names),
                 unresolved: footprint.unresolved,
             });
             works.push((run.id.clone(), footprint));

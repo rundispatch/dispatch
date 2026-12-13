@@ -87,6 +87,11 @@ pub struct Counterpart {
     #[serde(flatten)]
     pub identity: Identity,
     pub analysis: Analysis,
+    /// How many names its footprint tried to bind, `unresolved` of them in
+    /// vain: unknown (`None`) in a landing recorded before 0.6.1, and when
+    /// zero, no share of them is defined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<u32>,
     pub unresolved: u32,
     pub prior: Option<Prior>,
     pub interactions: Vec<Interaction>,

@@ -3545,6 +3545,7 @@ mod tests {
             run_id: run.id.clone(),
             delta_sha256: String::new(),
             analysis: Analysis::Analyzed,
+            names: None,
             unresolved: 0,
         };
         Projection {

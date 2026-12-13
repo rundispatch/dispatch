@@ -1757,7 +1757,9 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         ]);
         let derived = repo.derive(&[("src/handler.rs", Some(HANDLER_DELTA))]);
         assert!(subjects(&derived.facts, FactOrigin::Referenced).is_empty());
-        assert_eq!(derived.unbound, 1);
+        // `validate` and `request` were looked up; `validate` is ambiguous,
+        // and `request` declares nothing.
+        assert_eq!((derived.names, derived.unbound), (2, 1));
     }
 
     #[test]
@@ -1768,7 +1770,11 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         let delta = "pub fn handle(request: &str) -> bool {\n    let ok = get(request) + ab(1);\n    ok\n}\n";
         let derived = repo.derive(&[("src/handler.rs", Some(delta))]);
         assert!(subjects(&derived.facts, FactOrigin::Referenced).is_empty());
-        assert_eq!(derived.unbound, 0);
+        assert_eq!((derived.names, derived.unbound), (1, 0));
+        // Nothing the added lines use could bind: none was looked up.
+        let delta = "pub fn handle(request: &str) -> bool {\n    let ok = get(ab(1));\n    ok\n}\n";
+        let derived = repo.derive(&[("src/handler.rs", Some(delta))]);
+        assert_eq!((derived.names, derived.unbound), (0, 0));
     }
 
     #[test]
