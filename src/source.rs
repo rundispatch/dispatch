@@ -46,13 +46,68 @@ pub struct SourceSnapshot {
 pub struct ApplyReport {
     pub candidate_label: String,
     pub files_changed: u64,
-    /// What landed instead of Δ, merged 3-way from S0 (`LANDED_PATCH`).
+    /// The frozen Δ's digest, read before anything was applied.
+    pub delta_digest: String,
+    /// What landed instead of Δ: Δ merged 3-way from S0 (`LANDED_PATCH`),
+    /// or a batch's one patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_patch: Option<PathBuf>,
+    /// The digest of `landed_patch`, read before it was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_digest: Option<String>,
     /// The paths it changed that did not hold the merge right after it
     /// landed (`unlanded`): the landing is not confirmed there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<PathBuf>,
+    pub trees: Trees,
+}
+
+/// The working tree of a landing's source as Git saw it right before and
+/// right after the landing (`world_tree`), and the tree the applied patch
+/// makes of the first, staged apart from it: `None` for a plain directory,
+/// and for each that could not be seen. An editor can write under
+/// Dispatch's lock, so `after` is observed, never taken from `expected`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trees {
+    pub before: Option<String>,
+    pub expected: Option<String>,
+    pub after: Option<String>,
+}
+
+impl Trees {
+    /// `run`'s source before `patch` lands on it.
+    pub(crate) fn before(run: &RunRecord, patch: &Path) -> Self {
+        let before = observed_tree(run);
+        let expected = before.as_deref().and_then(|tree| {
+            let git = || git_command(&run.source_path);
+            match stage(&git, tree, &[Patch::new(patch, &run.baseline_path)], false) {
+                Ok(Stage::Staged { tree }) => Some(tree),
+                _ => None,
+            }
+        });
+        Self {
+            before,
+            expected,
+            after: None,
+        }
+    }
+
+    /// Whether the source right after is the tree the patch makes of it
+    /// before: `None` when either is unknown.
+    pub fn matches(&self) -> Option<bool> {
+        Some(self.after.as_ref()? == self.expected.as_ref()?)
+    }
+}
+
+/// The tree of `run`'s source as it is now (`world_tree`), or `None` for a
+/// plain directory or when it cannot be seen.
+pub(crate) fn observed_tree(run: &RunRecord) -> Option<String> {
+    if matches!(run.source_kind, SourceKind::Directory) {
+        return None;
+    }
+    world_tree(&run.source_path)
+        .inspect_err(|error| tracing::debug!("could not observe the source's tree: {error:#}"))
+        .ok()
 }
 
 /// Resolve an explicit source directory, or the current directory when omitted.

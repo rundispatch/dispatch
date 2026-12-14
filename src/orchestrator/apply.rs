@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     AnalysisLevel, ApplicationState, AppliedBy, CoherenceRecord, Decision, EventRecord,
-    LifecycleState, ReasonCode, ReviewState, RunPhase, RunRecord, RunStatus, Validity,
+    LifecycleState, ReasonCode, ReviewState, RunMode, RunPhase, RunRecord, RunStatus, Validity,
     VerificationState, WorkResult,
     coherence::{
         AcceptGate, CoherenceBlocked,
@@ -178,7 +178,10 @@ pub(crate) fn source_lock_path(state: &State, run: &RunRecord) -> PathBuf {
 /// merged checks passed on (`verified`): the patch from the world to it,
 /// written beside the run (`source::LANDED_PATCH`) and applied through the
 /// same fence. Δ itself stays as frozen. Once applied it has landed, so paths
-/// that do not hold the merge right after are reported, not refused.
+/// that do not hold the merge right after are reported, not refused. The
+/// digests of Δ and of what lands instead are read before anything is
+/// applied, and the source's tree is observed right before and after
+/// (`source::Trees`).
 pub(super) fn land(
     state: &State,
     run: &RunRecord,
@@ -187,34 +190,40 @@ pub(super) fn land(
     fence: ExpectedWorld,
     verified: Option<&str>,
 ) -> Result<ApplyReport> {
-    let candidate_label = sole_candidate(run)?.label.clone();
+    let candidate = sole_candidate(run)?;
+    let delta_digest = super::delta_digest(&candidate.diff_path)?;
     let merged = validity.is_some_and(|validity| {
         validity
             .reasons
             .iter()
             .any(|reason| reason.code == ReasonCode::MergedThreeWay)
     });
-    if !merged {
-        let paths = source::apply_checked(run, patch, fence)?;
-        return Ok(ApplyReport {
-            candidate_label,
-            files_changed: paths.len() as u64,
-            landed_patch: None,
-            unconfirmed: Vec::new(),
-        });
-    }
-    let verified = verified.context(
-        "a 3-way merge lands only as the tree its merged checks verified, and none was; \
-         the source was left unchanged",
-    )?;
-    let landed = state.run_dir(&run.id).join(source::LANDED_PATCH);
-    let tree = source::write_landed_patch(run, patch, &landed, verified)?;
-    let paths = source::apply_checked(run, &landed, fence)?;
+    let (applied, tree) = if merged {
+        let verified = verified.context(
+            "a 3-way merge lands only as the tree its merged checks verified, and none was; \
+             the source was left unchanged",
+        )?;
+        let landed = state.run_dir(&run.id).join(source::LANDED_PATCH);
+        let tree = source::write_landed_patch(run, patch, &landed, verified)?;
+        (landed, Some(tree))
+    } else {
+        (patch.to_owned(), None)
+    };
+    let landed_digest = tree
+        .is_some()
+        .then(|| super::delta_digest(&applied))
+        .transpose()?;
+    let mut trees = source::Trees::before(run, &applied);
+    let paths = source::apply_checked(run, &applied, fence)?;
+    trees.after = source::observed_tree(run);
     Ok(ApplyReport {
-        candidate_label,
+        candidate_label: candidate.label.clone(),
         files_changed: paths.len() as u64,
-        unconfirmed: source::unlanded(run, &paths, &tree),
-        landed_patch: Some(landed),
+        delta_digest,
+        unconfirmed: tree.map_or_else(Vec::new, |tree| source::unlanded(run, &paths, &tree)),
+        landed_digest,
+        landed_patch: merged.then_some(applied),
+        trees,
     })
 }
 
@@ -227,41 +236,105 @@ fn fence(validity: Option<&Validity>) -> ExpectedWorld<'_> {
     }
 }
 
-/// Set the shared "applied" outcome fields and commit `result.applied`.
-/// Shared by the human path (`apply_locked`) and the policy path
-/// (`auto_apply`); only the authority, and whether a validity is present,
-/// differ. `applied_by` is added to the payload only for a policy
-/// application, and the digests and whether it was confirmed only for a
-/// 3-way landing, so the human path's event otherwise stays byte-for-byte
-/// what it was before auto-apply existed. After it, still under the source
-/// lock: `interaction.landed`, `refs/dispatch/source` and the workspace
-/// release. Work that landed in the batch `batch` names it, and the batch
-/// records `refs/dispatch/source` once for all of its Work.
+/// What became of the merged checks at `gate`, when it got to them.
+fn gate_checks(gate: &AcceptGate) -> Option<&MergedChecks> {
+    match gate {
+        AcceptGate::Legacy(_) => None,
+        AcceptGate::Compatible { checks, .. } | AcceptGate::Overridden { checks, .. } => {
+            Some(checks)
+        }
+        AcceptGate::Blocked { checks, .. } => checks.as_ref(),
+    }
+}
+
+/// How the gate let `run` land, for its `result.applied`: its `path`
+/// (`legacy`, the fingerprint rules alone, with no verdict; `compatible`; or
+/// `overridden`), the verdict it landed on when the source had not moved (a
+/// moved one's is the event's `coherence`), the REFRESH a person overrode,
+/// and the merged checks (`checks_evidence`).
+pub(super) fn gate_evidence(
+    run: &RunRecord,
+    validity: Option<&Validity>,
+    overridden: Option<&Validity>,
+    checks: &MergedChecks,
+) -> serde_json::Value {
+    let path = match (validity, overridden) {
+        (None, _) => "legacy",
+        (Some(_), None) => "compatible",
+        (Some(_), Some(_)) => "overridden",
+    };
+    let mut gate = serde_json::json!({"path": path, "checks": checks_evidence(run, checks)});
+    if let Some(validity) = validity.filter(|validity| !validity.world_changed) {
+        gate["validity"] = serde_json::json!(validity);
+    }
+    if let Some(overridden) = overridden {
+        gate["overridden"] = serde_json::json!(overridden);
+    }
+    gate
+}
+
+/// What became of the merged checks, linked to their evidence: the tree they
+/// ran on, whether they passed, and their logs, as the `coherence.merged_checks`
+/// or `checks.reused` beside it records them, with the run a reused pass came
+/// from; checks that could not run have none, and the verdict's reasons say
+/// why. Or why they did not run, and when that is because what lands is
+/// taken as the Work's own tree, its own checks' outcome and whether that is
+/// shown (`own_tree`): a launched run's fingerprint, or an evaluation, shows
+/// its source is its S0, while attached Work's fingerprint is its root's at
+/// attach, which need not be.
+pub(super) fn checks_evidence(run: &RunRecord, checks: &MergedChecks) -> serde_json::Value {
+    match checks {
+        MergedChecks::Skipped(skipped) => {
+            let mut evidence = serde_json::json!({"skipped": skipped.to_string()});
+            let unmoved = matches!(skipped, ChecksSkipped::Unmoved { .. });
+            if unmoved || matches!(skipped, ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable)
+            {
+                evidence["own_checks"] = serde_json::json!(run.outcome.verification);
+                evidence["own_tree"] = serde_json::json!(unmoved || run.mode != RunMode::Attached);
+            }
+            evidence
+        }
+        MergedChecks::Passed(ran) | MergedChecks::Failed(Some(ran)) => serde_json::json!({
+            "passed": ran.passed(),
+            "tree": ran.tree_id,
+            "logs": ran.logs,
+            "reused_run": ran.reused.as_ref().map(|entry| &entry.run_id),
+        }),
+        MergedChecks::Failed(None) => serde_json::json!({"passed": false}),
+    }
+}
+
+/// Set the shared "applied" outcome fields and commit them with
+/// `result.applied`, in one transaction. Shared by the human path
+/// (`apply_locked`), the policy path (`auto_apply`) and each member of a
+/// batch; the authority, the verdict and how it was decided (`gate`, from
+/// `gate_evidence` or the batch) differ. The event keeps what it always
+/// carried: `files_changed`, `coherence` only when the world had moved (its
+/// `decision` is what the documented queries read as a verdict), `applied_by`
+/// only for a policy application, and `batch`. It adds Δ's digest; `gate`;
+/// `trees`, the source's tree before and after, the tree expected and
+/// whether they `matches`; and for a 3-way or batch landing, what landed
+/// instead of Δ, its digest and whether its paths were confirmed. Once the
+/// source has changed a failure here says so: the Work must never be applied
+/// again. After it, still under the source lock: `interaction.landed`,
+/// `refs/dispatch/source` and the workspace release. Work that landed in the
+/// batch `batch` names it, and the batch records `refs/dispatch/source` once
+/// for all of its Work.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn persist_applied(
     state: &State,
     mut run: RunRecord,
-    candidate_label: &str,
     report: &ApplyReport,
     validity: Option<&Validity>,
     authority: ApplyAuthority,
     landing: Option<Landing>,
     batch: Option<&str>,
+    gate: serde_json::Value,
 ) -> Result<RunRecord> {
-    // Δ is what the person reviewed; a 3-way merge of it is what landed. The
-    // source has changed either way, so a digest that cannot be read is null.
-    let landed = match &report.landed_patch {
-        Some(landed) => Some((
-            landed,
-            super::delta_digest(&sole_candidate(&run)?.diff_path).ok(),
-            super::delta_digest(landed).ok(),
-        )),
-        None => None,
-    };
     if let Some(validity) = validity {
         remember_validity(&mut run, validity);
     }
-    run.applied_candidate = Some(candidate_label.to_owned());
+    run.applied_candidate = Some(report.candidate_label.clone());
     run.status = RunStatus::Applied;
     if authority == ApplyAuthority::Human {
         run.outcome.review = ReviewState::Accepted;
@@ -269,38 +342,45 @@ pub(super) fn persist_applied(
     run.outcome.application = ApplicationState::Applied;
     run.outcome.applied_by = Some(authority.applied_by());
     run.outcome.phase = RunPhase::Finished;
-    let mut db = Database::open(state.db_path())?;
-    db.sync_run(&run)?;
+    let mut trees = serde_json::json!(report.trees);
+    trees["matches"] = serde_json::json!(report.trees.matches());
     let mut payload = serde_json::json!({
         "files_changed": report.files_changed,
         "coherence": validity.filter(|validity| validity.world_changed),
+        "delta_digest": report.delta_digest,
+        "gate": gate,
+        "trees": trees,
     });
     if authority == ApplyAuthority::AutoApply {
         payload["applied_by"] = serde_json::json!("auto_apply");
     }
-    if let Some((patch, delta, merged)) = landed {
-        payload["delta_digest"] = serde_json::json!(delta);
+    if let Some(patch) = &report.landed_patch {
         payload["landed_patch"] = serde_json::json!(patch);
-        payload["landed_digest"] = serde_json::json!(merged);
+        payload["landed_digest"] = serde_json::json!(report.landed_digest);
         payload["confirmed"] = serde_json::json!(report.unconfirmed.is_empty());
         payload["unconfirmed"] = serde_json::json!(report.unconfirmed);
     }
     if let Some(batch) = batch {
         payload["batch"] = serde_json::json!(batch);
     }
-    persist_event(
-        state,
-        &db,
-        EventRecord {
-            run_id: run.id.clone(),
-            candidate_label: Some(candidate_label.to_owned()),
-            event_type: "result.applied".into(),
-            timestamp: Utc::now(),
-            payload,
-            ..EventRecord::default()
-        },
-        &mut run,
-    )?;
+    let applied = EventRecord {
+        run_id: run.id.clone(),
+        candidate_label: Some(report.candidate_label.clone()),
+        event_type: "result.applied".into(),
+        timestamp: Utc::now(),
+        payload,
+        ..EventRecord::default()
+    };
+    let unrecorded = format!(
+        "Work {} was applied to {}, but recording that failed; look at the source before anything else, and do not accept it again",
+        run.id,
+        run.source_path.display()
+    );
+    let mut db = Database::open(state.db_path()).context(unrecorded.clone())?;
+    let committed = db
+        .commit_run_transition(&mut run, applied)
+        .context(unrecorded)?;
+    super::publish_event(state, committed, &run)?;
     if let Some(landing) = landing
         && let Err(error) = record_landing(state, &db, &mut run, landing)
     {
@@ -509,14 +589,28 @@ pub(super) fn apply_locked(
         "another operation is using this source",
         Duration::from_secs(run.environment.timeout_secs),
     )?;
-    let applied = crate::coherence::gate(
+    let gate = crate::coherence::gate(
         &run,
         &normalized_label,
         &state.run_dir(&run.id),
         despite_refresh,
         &source_lock,
-    )
-    .and_then(|gate| {
+    );
+    // Each merged-check run is recorded with its per-command durations, or
+    // as the reuse of an earlier pass, before anything lands, whatever
+    // becomes of the accept.
+    if let Some(ran) = gate
+        .as_ref()
+        .ok()
+        .and_then(gate_checks)
+        .and_then(MergedChecks::ran)
+    {
+        let digest = super::delta_digest(&sole_candidate(&run)?.diff_path)?;
+        let database = Database::open(state.db_path())?;
+        let (kind, payload) = ran.event("accept", &digest);
+        transition(state, &database, &mut run, kind, payload)?;
+    }
+    let applied = gate.and_then(|gate| {
         let (validity, overridden, checks) = match gate {
             AcceptGate::Legacy(skipped) => (None, None, MergedChecks::Skipped(skipped)),
             AcceptGate::Compatible { validity, checks } => (Some(validity), None, checks),
@@ -553,13 +647,19 @@ pub(super) fn apply_locked(
             println!("Merged checks: {checks}");
             print_check_lines(&checks);
         }
-        // The merged result is the Work's own tree, so its own checks are
-        // that tree's, and no override sets them aside.
+        // Nothing but its own checks checks what would land, and no
+        // override sets them aside.
         if let MergedChecks::Skipped(skipped) = &checks
             && let Some(why) = refused_for_own_checks(&run, skipped)
         {
+            let instead = match skipped {
+                ChecksSkipped::Unmoved { .. } => {
+                    "the merged result is the Work's own tree, so they are its checks"
+                }
+                _ => "strict accept runs no merged checks in their place",
+            };
             return Err(OwnChecksRefused(format!(
-                "{id} was not applied: {why}, and the merged result is the Work's own tree, so they are its checks. Nothing was applied and no review was recorded. Next: {}.",
+                "{id} was not applied: {why}, and {instead}. Nothing was applied and no review was recorded. Next: {}.",
                 own_checks_step(&run.id),
                 id = run.id
             ))
@@ -583,21 +683,6 @@ pub(super) fn apply_locked(
         })?;
         Ok((report, validity, overridden, landing, checks))
     });
-    // Each merged-check run is recorded with its per-command durations, or
-    // as the reuse of an earlier pass, whatever became of the accept.
-    let ran = match &applied {
-        Ok((.., checks)) => checks.ran(),
-        Err(error) => error
-            .downcast_ref::<CoherenceBlocked>()
-            .and_then(|blocked| blocked.checks.as_ref())
-            .and_then(MergedChecks::ran),
-    };
-    if let Some(ran) = ran.cloned() {
-        let digest = super::delta_digest(&sole_candidate(&run)?.diff_path)?;
-        let database = Database::open(state.db_path())?;
-        let (kind, payload) = ran.event("accept", &digest);
-        transition(state, &database, &mut run, kind, payload)?;
-    }
     let (report, validity, overridden, landing, checks) = match applied {
         Ok(applied) => applied,
         Err(error) if error.is::<OwnChecksRefused>() => return Err(error),
@@ -636,15 +721,16 @@ pub(super) fn apply_locked(
             })
             .overridden = Some(overridden.clone());
     }
+    let gate = gate_evidence(&run, validity.as_ref(), overridden.as_ref(), &checks);
     let run = persist_applied(
         state,
         run,
-        &normalized_label,
         &report,
         validity.as_ref(),
         authority,
         landing,
         None,
+        gate,
     )?;
     if !quiet {
         println!(
@@ -682,30 +768,57 @@ pub(super) fn own_checks_failed(run: &RunRecord) -> Option<&'static str> {
 }
 
 /// Why accept refuses `run` for its own checks when the merged checks do not
-/// run because of `skipped`: its own checks did not pass, and the merged
-/// result is the Work's own tree, as it is on a source that has not moved and
-/// on the only source strict accept, or a frozen configuration that cannot be
-/// read, applies onto.
+/// run because of `skipped`: its own checks did not pass, and nothing else
+/// checks what would land. On a source that has not moved the merged result
+/// is the Work's own tree. Strict accept, or a frozen configuration that
+/// cannot be read, runs no merged checks and lands only onto the source as
+/// it was fingerprinted when the Work began, which for attached Work need not
+/// be its S0; on any other source the refusal is that it changed
+/// (`strict_drift`), not the Work's checks.
 pub(super) fn refused_for_own_checks(
     run: &RunRecord,
     skipped: &ChecksSkipped,
 ) -> Option<&'static str> {
     match skipped {
-        ChecksSkipped::Unmoved { .. } | ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable => {
-            own_checks_failed(run)
+        ChecksSkipped::Unmoved { .. } => own_checks_failed(run),
+        ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable => {
+            own_checks_failed(run).filter(|_| !strict_drift(run, skipped))
         }
         _ => None,
     }
 }
 
-/// Whether accept would refuse `run` for its own checks as it stands, with
+/// Whether strict accept, or a frozen configuration that cannot be read
+/// (`skipped`), refuses `run` because the source is not as it was
+/// fingerprinted when the Work began.
+pub(super) fn strict_drift(run: &RunRecord, skipped: &ChecksSkipped) -> bool {
+    matches!(
+        skipped,
+        ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable
+    ) && source::fingerprint_for_run(run).ok().as_ref() != Some(&run.source_fingerprint)
+}
+
+/// What accept refuses a CONTINUE for before landing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The source changed, and accept is strict for it (`strict_drift`).
+    Drift,
+    /// Its own checks (`refused_for_own_checks`).
+    OwnChecks,
+}
+
+/// What accept would refuse `run` for as it stands, before landing it, with
 /// `world_changed` as `integration::checks_skipped` takes it.
-pub(super) fn refuses_own_checks(run: &RunRecord, world_changed: Option<bool>) -> bool {
+pub(super) fn refused(run: &RunRecord, world_changed: Option<bool>) -> Option<Refused> {
     let skipped = crate::coherence::run_directory(run).and_then(|run_dir| {
         let label = &sole_candidate(run).ok()?.label;
         integration::checks_skipped(run, label, run_dir, world_changed).ok()?
-    });
-    skipped.is_some_and(|skipped| refused_for_own_checks(run, &skipped).is_some())
+    })?;
+    if refused_for_own_checks(run, &skipped).is_some() {
+        Some(Refused::OwnChecks)
+    } else {
+        strict_drift(run, &skipped).then_some(Refused::Drift)
+    }
 }
 
 /// The next step for a result accept refuses for its own checks.
@@ -762,8 +875,9 @@ fn persist_skip(state: &State, mut run: RunRecord, reason: &str) -> Result<Apply
 /// an edited file changed underneath it (`file_changed`).
 const HELD_FOR_REVIEW: &str = "file_changed_requires_review";
 
-/// Commit `auto_apply.blocked {reason, coherence}`: the gate, or the
-/// authorization predicate on top of it, refused. The source stays
+/// Commit `auto_apply.blocked {reason, coherence, checks}`: the gate, or the
+/// authorization predicate on top of it, refused, with what became of the
+/// merged checks when it got to them (`checks_evidence`). The source stays
 /// untouched and the run remains reviewable. A result held for review is no
 /// drift: it is left `HeldForReview`, which no policy retries.
 fn persist_blocked(
@@ -771,7 +885,9 @@ fn persist_blocked(
     mut run: RunRecord,
     reason: String,
     validity: Option<Validity>,
+    checks: Option<&MergedChecks>,
 ) -> Result<ApplyOutcome> {
+    let checks = checks.map(|checks| checks_evidence(&run, checks));
     if let Some(validity) = &validity {
         remember_validity(&mut run, validity);
     }
@@ -796,6 +912,7 @@ fn persist_blocked(
             payload: serde_json::json!({
                 "reason": reason.clone(),
                 "coherence": validity.clone(),
+                "checks": checks,
             }),
             ..EventRecord::default()
         },
@@ -827,15 +944,34 @@ fn persist_apply_failed(
     Ok(ApplyOutcome::Failed { error })
 }
 
-/// What the gate authorizes, ahead of the actual `git apply`. Kept separate
-/// from the apply call itself so a fence failure during the apply can be
-/// re-decided against a fresh gate rather than reusing a stale digest.
-enum Authorization {
-    /// Byte-identical world: the fingerprint fence applies.
-    Fingerprint,
-    /// A moved world whose evidence is complete for this run's exact digest,
-    /// and the tree its merged checks passed on, if they ran.
-    Digest(Validity, Option<String>),
+/// What the gate and the authorization predicate decide, ahead of the actual
+/// `git apply`. Kept separate from the apply call itself so a fence failure
+/// during the apply can be re-decided against a fresh gate rather than
+/// reusing a stale digest.
+enum Decided {
+    /// Fenced by the moved world `validity` judged, whose evidence is
+    /// complete for this run's exact digest, or with none, by the
+    /// fingerprint of a byte-identical world.
+    Authorized {
+        validity: Option<Validity>,
+        checks: MergedChecks,
+    },
+    /// Why automatic application refuses, with the verdict, and the merged
+    /// checks when the gate got to them.
+    Refused {
+        reason: &'static str,
+        validity: Option<Validity>,
+        checks: Option<MergedChecks>,
+    },
+}
+
+impl Decided {
+    fn checks(&self) -> Option<&MergedChecks> {
+        match self {
+            Self::Authorized { checks, .. } => Some(checks),
+            Self::Refused { checks, .. } => checks.as_ref(),
+        }
+    }
 }
 
 /// Stage 2: `coherence::gate` plus the stricter authorization predicate for
@@ -846,18 +982,27 @@ fn decide(
     candidate_label: &str,
     run_dir: &Path,
     source_lock: &OperationLock,
-) -> Result<Result<Authorization, (String, Option<Validity>)>> {
+) -> Result<Decided> {
+    let refused = |reason, validity, checks| Decided::Refused {
+        reason,
+        validity,
+        checks,
+    };
     Ok(
         // A policy never overrides a verdict.
         match crate::coherence::gate(run, candidate_label, run_dir, false, source_lock)? {
             // `config_unreadable` was already ruled out in stage 1: a config
             // that was readable there and is unreadable here would be an
             // extraordinary race, not a case this predicate distinguishes.
-            AcceptGate::Legacy(_) => {
+            AcceptGate::Legacy(skipped) => {
+                let checks = MergedChecks::Skipped(skipped);
                 if source::fingerprint_for_run(run)? == run.source_fingerprint {
-                    Ok(Authorization::Fingerprint)
+                    Decided::Authorized {
+                        validity: None,
+                        checks,
+                    }
                 } else {
-                    Err(("strict_mode_drift".into(), None))
+                    refused("strict_mode_drift", None, Some(checks))
                 }
             }
             AcceptGate::Compatible { validity, checks } => {
@@ -868,29 +1013,34 @@ fn decide(
                     .iter()
                     .any(|reason| reason.code == ReasonCode::FileChanged)
                 {
-                    Err((HELD_FOR_REVIEW.into(), Some(validity)))
+                    refused(HELD_FOR_REVIEW, Some(validity), Some(checks))
                 } else if !validity.world_changed || validity.analysis == AnalysisLevel::Integration
                 {
-                    let verified = checks.ran().map(|ran| ran.tree_id.clone());
-                    Ok(Authorization::Digest(validity, verified))
+                    Decided::Authorized {
+                        validity: Some(validity),
+                        checks,
+                    }
                 } else {
-                    Err(("integration_evidence_missing".into(), Some(validity)))
+                    refused("integration_evidence_missing", Some(validity), Some(checks))
                 }
             }
-            AcceptGate::Blocked { validity, .. }
-            | AcceptGate::Overridden {
-                overridden: validity,
-                ..
-            } => {
-                let reason = if validity.decision == Decision::Stop {
-                    "verdict_stop"
-                } else {
-                    "verdict_refresh"
-                };
-                Err((reason.into(), Some(validity)))
+            AcceptGate::Blocked { validity, checks } => {
+                refused(verdict_refusal(&validity), Some(validity), checks)
             }
+            AcceptGate::Overridden {
+                overridden, checks, ..
+            } => refused(verdict_refusal(&overridden), Some(overridden), Some(checks)),
         },
     )
+}
+
+/// Why automatic application refuses a verdict that is not CONTINUE.
+fn verdict_refusal(validity: &Validity) -> &'static str {
+    if validity.decision == Decision::Stop {
+        "verdict_stop"
+    } else {
+        "verdict_refresh"
+    }
 }
 
 /// The typed fence texts `source::apply_checked` raises when the world moves
@@ -929,7 +1079,7 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
         });
     };
 
-    let run = state.load_run(&resolved_run_id)?;
+    let mut run = state.load_run(&resolved_run_id)?;
     let run_dir = state.run_dir(&run.id);
 
     // A run that is not a pending, unapplied delivery may still be owned by a
@@ -1002,15 +1152,24 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
     let Ok(source_lock) = source_lock else {
         return persist_skip(state, run, "source_busy");
     };
+    let delta = super::delta_digest(&sole_candidate(&run)?.diff_path)?;
     let mut retried = false;
     loop {
-        let authorization = match decide(&run, &candidate_label, &run_dir, &source_lock)? {
-            Ok(authorization) => authorization,
-            Err((reason, validity)) => return persist_blocked(state, run, reason, validity),
-        };
-        let (validity, verified) = match authorization {
-            Authorization::Fingerprint => (None, None),
-            Authorization::Digest(validity, verified) => (Some(validity), verified),
+        let decided = decide(&run, &candidate_label, &run_dir, &source_lock)?;
+        // Each attempted verification is recorded once, as accept records
+        // its own, an attempt the fence below sends round again too.
+        if let Some(ran) = decided.checks().and_then(MergedChecks::ran) {
+            let database = Database::open(state.db_path())?;
+            let (kind, payload) = ran.event("auto_apply", &delta);
+            transition(state, &database, &mut run, kind, payload)?;
+        }
+        let (validity, checks) = match decided {
+            Decided::Authorized { validity, checks } => (validity, checks),
+            Decided::Refused {
+                reason,
+                validity,
+                checks,
+            } => return persist_blocked(state, run, reason.into(), validity, checks.as_ref()),
         };
         let landing = observe_landing(state, &run, ApplyAuthority::AutoApply, validity.as_ref());
         let applied = land(
@@ -1019,19 +1178,20 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
             validity.as_ref(),
             &sole_candidate(&run)?.diff_path,
             fence(validity.as_ref()),
-            verified.as_deref(),
+            checks.ran().map(|ran| ran.tree_id.as_str()),
         );
         match applied {
             Ok(report) => {
+                let gate = gate_evidence(&run, validity.as_ref(), None, &checks);
                 persist_applied(
                     state,
                     run,
-                    &candidate_label,
                     &report,
                     validity.as_ref(),
                     ApplyAuthority::AutoApply,
                     landing,
                     None,
+                    gate,
                 )?;
                 return Ok(ApplyOutcome::Applied { report, validity });
             }
@@ -1047,6 +1207,7 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
                         run,
                         "world_moved_during_validation".into(),
                         validity,
+                        Some(&checks),
                     );
                 }
                 return persist_apply_failed(state, run, &candidate_label, message);
