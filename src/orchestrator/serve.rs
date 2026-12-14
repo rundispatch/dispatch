@@ -936,6 +936,7 @@ impl Owner {
                 &self.root,
                 runs,
                 projection,
+                &tick.integrating,
                 &mut self.told,
                 Utc::now(),
             );

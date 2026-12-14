@@ -2185,4 +2185,73 @@ mod tests {
             &["commit", "--quiet", "-m", &format!("add {file}")],
         );
     }
+
+    /// The trial's sequence on a noted target: live Claude Code Work is told
+    /// that other Work changes the signature of `build_parser` in cli.py,
+    /// which it uses, and once that Work lands, merges it. What the merge
+    /// brings in there is never the agent's touch of it: not while the merge
+    /// is uncommitted, nor for a restarted owner, nor once it is aborted, nor
+    /// once it is committed and S0 holds `build_parser` as it is. The agent's
+    /// own change there afterwards is recorded, once.
+    #[tokio::test]
+    async fn a_merge_never_touches_a_noted_target_for_its_agent() {
+        let project = Project::new();
+        let root = &project.root;
+        let cli = "def build_parser():\n    return []\n";
+        fs::write(root.join("cli.py"), cli).unwrap();
+        git(root, &["add", "cli.py"]);
+        git(root, &["commit", "--quiet", "-m", "cli"]);
+        let workspace = project.worktree("agent");
+        let discovered =
+            registration::discovered(&project.state, root, &workspace, session("s1"), None);
+        let work = discovered.unwrap().unwrap();
+        let run = "from cli import build_parser\n\n\ndef run():\n    return build_parser()\n";
+        commit_new(&workspace, "run.py", run);
+        let landing = project.worktree("landing");
+        let landed = project.attach(&landing).id;
+        let changed = "def build_parser(prog):\n    return [prog]\n";
+        fs::write(landing.join("cli.py"), changed).unwrap();
+        let mut owner = project.owner();
+        owner.tick(&project.state);
+        assert_eq!(
+            notes_naming(&project, &work, "build_parser (cli.py)").len(),
+            1
+        );
+        attach::finish(&project.state, &landed, true).await.unwrap();
+        owner.tick(&project.state);
+        project.approve(&landed);
+        owner.tick(&project.state);
+        let record = project.recorded()[0].clone();
+        let touched = || project.of(&work, &["note.touched"]);
+        let merge = || {
+            let merge = ["merge", "--quiet", "--no-ff", "--no-commit", &record.commit];
+            git(&workspace, &merge);
+        };
+
+        merge();
+        owner.tick(&project.state);
+        assert!(touched().is_empty(), "mid-merge");
+        let mut owner = project.owner();
+        owner.tick(&project.state);
+        assert!(touched().is_empty(), "mid-merge, to a restarted owner");
+        git(&workspace, &["merge", "--abort"]);
+        owner.tick(&project.state);
+        assert!(touched().is_empty(), "aborted");
+        merge();
+        owner.tick(&project.state);
+        git(&workspace, &["commit", "--quiet", "--no-edit"]);
+        owner.tick(&project.state);
+        assert_eq!(project.events(&work).len(), 1, "S0 moved");
+        assert!(touched().is_empty(), "committed");
+
+        let own = changed.replace("[prog]", "[prog, 1]");
+        fs::write(workspace.join("cli.py"), &own).unwrap();
+        owner.tick(&project.state);
+        fs::write(workspace.join("cli.py"), own.replace("1]", "2]")).unwrap();
+        owner.tick(&project.state);
+        let touched = touched();
+        assert_eq!(touched.len(), 1, "once");
+        let key = touched[0].payload["key"].as_str().unwrap();
+        assert!(key.contains("\"cli.py\",\"build_parser\""), "{key}");
+    }
 }

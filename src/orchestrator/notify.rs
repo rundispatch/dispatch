@@ -6,7 +6,7 @@
 //! change its Δ makes there afterwards is recorded once, `note.touched`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -62,13 +62,16 @@ pub(super) type Signatures = BTreeMap<Target, (String, String)>;
 /// Leave each live Work in `runs` the note `compose` gives it at `now`, from
 /// `projection` and the landings recorded at `root` since the oldest of them
 /// began and after its own S0 (`after_s0`), and record what changed at the
-/// targets of notes already written. Busy Work keeps what it was sent and is
-/// tried again on a later tick.
+/// targets of notes already written, except in Work whose workspace is
+/// `integrating` (`s0::integrating`): its files hold what that brings in, so
+/// the first look once it is done decides. Busy Work keeps what it was sent
+/// and is tried again on a later tick.
 pub(crate) fn tell(
     state: &State,
     root: &Path,
     runs: &[RunRecord],
     projection: &Projection,
+    integrating: &HashSet<String>,
     told: &mut Told,
     now: DateTime<Utc>,
 ) -> Vec<anyhow::Error> {
@@ -136,6 +139,7 @@ pub(crate) fn tell(
         let digest = projection.participants.iter().find(|p| p.run_id == run.id);
         if let Some(digest) = digest.map(|p| &p.delta_sha256)
             && told.looked.get(&run.id) != Some(digest)
+            && !integrating.contains(&run.id)
         {
             match touched(state, run, kept) {
                 Ok(true) => {
@@ -477,7 +481,16 @@ mod tests {
 
         /// The owner's step at `now`, which must not fail.
         fn tell(&self, view: &Projection, told: &mut Told, now: DateTime<Utc>) {
-            let errors = tell(&self.state, &self.root, &self.runs(), view, told, now);
+            let none = HashSet::new();
+            let errors = tell(
+                &self.state,
+                &self.root,
+                &self.runs(),
+                view,
+                &none,
+                told,
+                now,
+            );
             assert!(errors.is_empty(), "{errors:?}");
         }
 
