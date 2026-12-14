@@ -1291,8 +1291,20 @@ fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
     assert!(patch(&old).contains("+    2"), "{}", patch(&old));
     assert!(patch(&new).contains("+    3"), "{}", patch(&new));
 
-    // Only the replacement waits now.
-    f.dispatch_in_root(&["accept"]).success();
+    // Only the replacement waits now: off a terminal, a bare accept names it
+    // and decides nothing; the command it gives lands it.
+    let preview = f.dispatch_in_root(&["accept"]).failure();
+    let said = Fixture::stderr(&preview);
+    let command = format!("dispatch accept {new} --expect ");
+    let digest = said
+        .split(&command)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"))
+        .trim()
+        .to_owned();
+    assert_eq!(f.metadata(&new)["outcome"]["application"], "not_applied");
+    f.dispatch_in_root(&["accept", &new, "--expect", &digest])
+        .success();
     assert_eq!(f.metadata(&new)["outcome"]["application"], "applied");
     assert_eq!(f.metadata(&old)["outcome"]["application"], "not_applied");
     assert_eq!(
