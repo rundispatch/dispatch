@@ -1522,7 +1522,8 @@ impl Owner {
     }
 
     /// Record the missing outcomes of `landed`'s landing; `true` once none is
-    /// missing, or the landing is older than a day, or there is none.
+    /// missing, or the landing is older than a day, or there is none and
+    /// none is being recorded.
     fn measure_landing(
         &mut self,
         state: &State,
@@ -1533,7 +1534,17 @@ impl Owner {
     ) -> Result<bool> {
         let events = database.events_for_run(&landed.id)?;
         let Some(event) = events.iter().find(|e| e.event_type == measure::LANDED) else {
-            return Ok(true);
+            // A landing saves its run Applied before it records what it saw,
+            // all under the run's lock: there is none only if, the lock
+            // free, there is still none.
+            let Ok(_lock) = OperationLock::acquire(
+                &run_lock_path(state, &landed.id),
+                "run has a foreground owner",
+            ) else {
+                return Ok(false); // busy: try again on the next tick
+            };
+            let events = database.events_for_run(&landed.id)?;
+            return Ok(!events.iter().any(|e| e.event_type == measure::LANDED));
         };
         if Utc::now() - event.timestamp > chrono::Duration::hours(24) {
             return Ok(true);
@@ -2406,6 +2417,85 @@ mod tests {
         let runs = [waiting, reviewed];
         let rows: Vec<&str> = view_rows(&runs).iter().map(|run| run.id.as_str()).collect();
         assert_eq!(rows, ["waiting"]);
+    }
+
+    /// A landing saves its run Applied, then records `interaction.landed`,
+    /// all under the run's lock. The owner measuring in between finds the
+    /// lock busy and looks again on its next tick, which records each
+    /// counterpart's outcome once the landing is recorded. With the lock free
+    /// and still no landing, there is none to measure.
+    #[test]
+    fn a_landing_still_being_recorded_is_measured_once_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::discover(Some(temp.path().join("state"))).unwrap();
+        state.initialize().unwrap();
+        let applied = |id: &str| {
+            let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+                "id": id, "task": "t", "exact_prompt": "t",
+                "source_path": "/source", "source_kind": "directory", "source_git_head": null,
+                "source_fingerprint": "f", "baseline_path": "/baseline", "baseline_commit": "abc",
+                "status": "ready_for_evaluation", "created_at": "2026-12-14T00:00:00Z",
+                "completed_at": "2026-12-14T00:10:00Z",
+                "environment": {"dispatch_version":"test","os":"test","architecture":"test","execution_backend":"local","timeout_secs":30,"cpus":1.0,"memory":"1g","max_parallel":1},
+                "evaluation": null, "applied_candidate": null
+            }))
+            .unwrap();
+            run.outcome.lifecycle = LifecycleState::Finished;
+            run.outcome.application = ApplicationState::Applied;
+            fs::create_dir_all(state.run_dir(id)).unwrap();
+            state.save_run(&run).unwrap();
+            Database::open(state.db_path())
+                .unwrap()
+                .sync_run(&run)
+                .unwrap();
+            run
+        };
+        let runs = [applied("LANDING"), applied("UNRECORDED")];
+        let mut owner = Owner::new(PathBuf::from("/source"), SourceKind::Directory).unwrap();
+        let mut tick = Tick::default();
+        let held = OperationLock::acquire(&run_lock_path(&state, "LANDING"), "a landing").unwrap();
+
+        owner.measure(&state, &runs, &mut tick);
+        assert!(!owner.measured.contains("LANDING"), "still being recorded");
+        assert!(
+            owner.measured.contains("UNRECORDED"),
+            "none, and none being recorded"
+        );
+
+        let counterpart = |id: &str| {
+            serde_json::json!({"run_id": id, "s0": null, "delta_sha256": "",
+                "analysis": "analyzed", "unresolved": 0, "prior": null, "interactions": []})
+        };
+        let landing = serde_json::json!({
+            "version": 1, "status": "observed", "detail": null,
+            "landed": {"run_id": "LANDING", "s0": "abc", "delta_sha256": "", "applied_by": "human"},
+            "world_before": null, "world_after": null, "projection_computed_at": null,
+            "counterparts": [counterpart("C1"), counterpart("C2")],
+        });
+        let db = Database::open(state.db_path()).unwrap();
+        let event = EventRecord {
+            run_id: "LANDING".into(),
+            event_type: measure::LANDED.into(),
+            timestamp: Utc::now(),
+            payload: landing,
+            ..EventRecord::default()
+        };
+        persist_event(&state, &db, event, &mut state.load_run("LANDING").unwrap()).unwrap();
+        drop(held);
+        owner.measure(&state, &runs, &mut tick);
+        owner.measure(&state, &runs, &mut tick);
+
+        assert_eq!(tick.error, None);
+        assert!(owner.measured.contains("LANDING"));
+        let outcomes = |id: &str| -> Vec<String> {
+            let events = db.events_for_run(id).unwrap().into_iter();
+            events
+                .filter(|event| event.event_type == measure::OUTCOME)
+                .map(|event| event.payload["counterpart_run_id"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(outcomes("LANDING"), ["C1", "C2"]);
+        assert_eq!(outcomes("UNRECORDED"), Vec::<String>::new());
     }
 
     /// From the moment a session's reopen is noted, the Work it reopened is

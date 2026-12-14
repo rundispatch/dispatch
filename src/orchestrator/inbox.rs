@@ -704,11 +704,14 @@ mod tests {
         assert!(files(&state.root.join("inbox/delivered"), "json").is_empty());
         assert!(!tick(&state, &run), "nothing more to record");
         // Busy Work is written later: nothing now, and the owner never waits.
+        // It returns while the lock is held, so it did not wait for it to be
+        // free; within `SEND_WAIT`, the shortest wait Dispatch takes for a
+        // run's lock (`send`, typed commands), so it did not wait as they do.
         let _busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
         let started = std::time::Instant::now();
         assert!(!write(&state, &run.id, &notes(&[("n4", "four")])).unwrap());
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < SEND_WAIT,
             "the owner waited {:?} for a busy run",
             started.elapsed()
         );
@@ -1120,12 +1123,15 @@ mod tests {
             },
         )
         .unwrap();
-        // A typed command holds the run's lock, as `finish` does through its checks.
+        // A typed command holds the run's lock, as `finish` does through its
+        // checks. The pass returns while it is held, and within `SEND_WAIT`,
+        // the shortest wait Dispatch takes for a run's lock: it waits neither
+        // for the lock to be free nor as `send` and typed commands do.
         let busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
         let started = std::time::Instant::now();
         pass(&state, &run);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < SEND_WAIT,
             "the pass waited {:?} for a busy run",
             started.elapsed()
         );
