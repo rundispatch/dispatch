@@ -235,6 +235,8 @@ enum Command {
     },
     /// Accept and safely apply a result; without an ID, the only one waiting,
     /// or, when several can land together, all of them behind one approval.
+    /// Off a terminal, without an ID or --expect, it only shows what it would
+    /// land and the command that lands it.
     Accept(AcceptArgs),
     /// Reject a result without changing the source tree; without an ID, the
     /// only one waiting.

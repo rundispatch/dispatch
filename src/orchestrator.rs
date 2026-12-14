@@ -1000,17 +1000,22 @@ fn print_review_commands(state: &State, run: &RunRecord, validity: Option<&crate
 }
 
 /// `next_step` for a result waiting for review as it stands (`validity`;
-/// `None` reads as CONTINUE), unless accept would refuse it for its own
-/// checks (`apply::refused_for_own_checks`): then that refusal's own step.
+/// `None` reads as CONTINUE), unless accept would refuse a CONTINUE before
+/// landing it (`apply::refused`): for its own checks, that refusal's own
+/// step; on a source strict accept no longer lands it onto, REFRESH's.
 fn review_step(
     state: &State,
     run: &RunRecord,
     validity: Option<&crate::Validity>,
 ) -> (String, Option<String>) {
-    let decision = validity.map_or(Decision::Continue, |validity| validity.decision);
+    let mut decision = validity.map_or(Decision::Continue, |validity| validity.decision);
     let world_changed = validity.map(|validity| validity.world_changed);
-    if decision == Decision::Continue && apply::refuses_own_checks(run, world_changed) {
-        return (apply::own_checks_step(&run.id), None);
+    if decision == Decision::Continue {
+        match apply::refused(run, world_changed) {
+            Some(apply::Refused::OwnChecks) => return (apply::own_checks_step(&run.id), None),
+            Some(apply::Refused::Drift) => decision = Decision::Refresh,
+            None => {}
+        }
     }
     next_step(run, decision, newest_source(state, run).as_ref(), None)
 }
@@ -2297,7 +2302,9 @@ pub enum ReviewDecision {
 /// `dispatch accept`. With no id, when two or more results here can land
 /// together, the batch is proposed (`batch::offer`), and `expect` is a hex
 /// prefix of its digest. Confirming the proposal is `accept --expect <batch
-/// digest>`, run from the start. Otherwise, as `accept_or_reject_latest`.
+/// digest>`, run from the start. Off a terminal, naming neither a result
+/// nor a digest decides nothing for one result either (`preview`).
+/// Otherwise, as `accept_or_reject_latest`.
 #[allow(clippy::too_many_arguments)]
 pub async fn accept(
     state: &State,
@@ -2325,6 +2332,9 @@ pub async fn accept(
             return batch::land(state, eligible, expected, reasons, explanation).await;
         }
     }
+    if run_id.is_none() && expect.is_none() && !crate::presenter::suitable() {
+        return preview(state, source_path);
+    }
     accept_or_reject_latest(
         state,
         run_id,
@@ -2334,6 +2344,28 @@ pub async fn accept(
         explanation,
         expect.as_deref(),
     )
+}
+
+/// What an accept that names no result shows off a terminal instead of
+/// deciding: the one result waiting for review, judged as accept would land
+/// it alone (`batch::judged_alone`), and the command that lands it when it
+/// can. A process that can type a command can also read the digest it
+/// needs, so this only prevents an accident. Nothing is recorded.
+fn preview(state: &State, source_path: &Path) -> Result<()> {
+    let run = sole_awaiting_review(state, source_path, "accept")?;
+    let (decision, reasons, accept) = batch::judged_alone(&run, None);
+    println!("{}  {}", run.id, one_line(&run.task, 60));
+    println!(
+        "  Coherence: {}",
+        decision.map_or("not known now", crate::coherence::verdict)
+    );
+    for reason in &reasons {
+        println!("  {}", one_line(reason, 200));
+    }
+    match accept {
+        Some(command) => bail!("nothing was decided: to land it, run {command}"),
+        None => bail!("it cannot land now, so nothing was decided"),
+    }
 }
 
 /// `expect` (`accept --expect`) is a hex prefix of the Δ the person

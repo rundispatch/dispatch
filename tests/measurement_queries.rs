@@ -4,7 +4,8 @@
 //! `tests/fixtures/measurement/events.jsonl`, the note queries
 //! (`docs/queries/notes-measured.sql`) from `notes.jsonl` beside it, and the
 //! catch-up and batch queries (`catchup-measured.sql`, `batches-measured.sql`)
-//! from `catchup.jsonl` and `batches.jsonl`.
+//! from `catchup.jsonl` and `batches.jsonl`, and the landing queries
+//! (`file-changed.sql`) from `file-changed.jsonl`.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -596,5 +597,234 @@ fn the_batch_queries_report_nothing_without_batches_or_accepts() {
         let dir = tempfile::tempdir().unwrap();
         let sets = run_queries(&state_with(dir.path(), events), BATCH_QUERIES);
         assert_eq!(sets, vec![Vec::<Vec<String>>::new(); 3]);
+    }
+}
+
+/// What 0.6.1 records beside a landing, at `at` on `run_id`: the merged
+/// checks automatic application ran, or a pass it reused, and a
+/// `result.applied` whose verdicts in `gate` are not the event's
+/// `coherence`, each a STOP that would show if a query read it as one.
+fn recorded_since_0_6_1(run_id: &str, at: &str, reused: bool) -> String {
+    let stop = serde_json::json!({"decision": "stop", "evaluated_at": at,
+        "world_digest": "w", "world_changed": false, "reasons": [], "analysis": "symbols"});
+    let checks = if reused {
+        (
+            "checks.reused",
+            serde_json::json!({"by": "auto_apply", "reused_run": "M1",
+            "logs": "/runs/M1/memo", "passed_at": at, "key": "k", "tree": "t",
+            "source": {"git": {"head": "h", "dirty": true}}, "delta_digest": "d", "passed": true}),
+        )
+    } else {
+        (
+            "coherence.merged_checks",
+            serde_json::json!({"by": "auto_apply",
+            "source": {"git": {"head": "h", "dirty": true}}, "delta_digest": "d", "passed": true,
+            "duration_ms": 1, "results": [], "logs": format!("/runs/{run_id}/m"), "tree_id": "t",
+            "warm": true, "load_average": null}),
+        )
+    };
+    let applied = serde_json::json!({"files_changed": 1, "coherence": null,
+        "delta_digest": "d", "applied_by": "auto_apply",
+        "gate": {"path": "overridden", "validity": stop, "overridden": stop,
+            "checks": {"passed": true, "tree": "t", "logs": "/m", "reused_run": null}},
+        "trees": {"before": "a", "expected": "b", "after": "b", "matches": true}});
+    [checks, ("result.applied", applied)]
+        .into_iter()
+        .map(|(kind, payload)| {
+            serde_json::json!({"run_id": run_id, "event_type": kind, "timestamp": at,
+                "payload": payload})
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The note, catch-up and batch queries read only `coherence.decision` as a
+/// verdict and only `batch.*` events as batches: with what 0.6.1 records
+/// beside a landing mixed in after each delivery and S0 move they measure,
+/// no next verdict changes and no batch row appears; the batch query counts
+/// the two Works landed automatically, the suite run and the reuse.
+#[test]
+fn the_older_queries_read_no_verdict_or_batch_in_what_0_6_1_records() {
+    let queried = |events: &str, queries: &str, working: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_with(dir.path(), events);
+        if let Some(id) = working {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE runs SET outcome_json = '{\"lifecycle\": \"working\"}' WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+        }
+        run_queries(&path, queries)
+    };
+    let mixed = |events: &str, added: &[(&str, &str)]| {
+        let mut events = events.trim_end().to_owned();
+        for (run, at) in added {
+            events = format!("{events}\n{}", recorded_since_0_6_1(run, at, false));
+        }
+        events
+    };
+
+    let working = Some("01J9NOTEW30000000000000000");
+    let notes = mixed(
+        NOTE_EVENTS,
+        &[
+            ("01J9NOTEW10000000000000000", "2026-11-05T10:02:00Z"),
+            ("01J9NOTEW10000000000000000", "2026-11-05T10:35:00Z"),
+        ],
+    );
+    assert_eq!(
+        queried(&notes, NOTE_QUERIES, working),
+        queried(NOTE_EVENTS, NOTE_QUERIES, working)
+    );
+
+    let catchup = mixed(
+        CATCHUP_EVENTS,
+        &[
+            ("W2", "2026-11-05T10:08:30Z"),
+            ("W5", "2026-11-05T11:12:00.5Z"),
+        ],
+    );
+    let sets = queried(&catchup, CATCHUP_QUERIES, None);
+    assert_eq!(sets, queried(CATCHUP_EVENTS, CATCHUP_QUERIES, None));
+    assert_eq!(sets[1][2][7], "refresh");
+    assert_eq!(sets[1][4][7], "continue");
+
+    let batches = format!(
+        "{}\n{}\n{}",
+        BATCH_EVENTS.trim_end(),
+        recorded_since_0_6_1("X8", "2026-11-07T10:00:00Z", true),
+        recorded_since_0_6_1("X9", "2026-11-07T10:05:00Z", false)
+    );
+    let sets = queried(&batches, BATCH_QUERIES, None);
+    let before = queried(BATCH_EVENTS, BATCH_QUERIES, None);
+    assert_eq!(sets[..2], before[..2]);
+    // landed_works, in_batches, batches, approvals, suite_runs, reuses; the
+    // suite runs without the `checks` rows the batch test adds.
+    assert_eq!(before[2], rows(&["landing_counts 14 10 5 8 16 4"]));
+    assert_eq!(sets[2], rows(&["landing_counts 16 10 5 8 17 5"]));
+}
+
+const FILE_CHANGED_QUERIES: &str = include_str!("../docs/queries/file-changed.sql");
+const FILE_CHANGED_EVENTS: &str = include_str!("fixtures/measurement/file-changed.jsonl");
+
+/// Derivation from `file-changed.jsonl`. Every run with an event is applied
+/// but E1 and B3; I2 and M1 have no `result.applied`.
+///
+/// Reconciliation: N1 names batch bu, which recorded no `batch.landed`; bi's
+/// lists I2, which has none; R1 has two; E1's is on Work not applied.
+///
+/// Counted, by where the reasons are:
+///   `coherence`: Z1 0, H1 1 (beside a mention), C1 3 of 20 (a lower bound),
+///     D1 0, T1 1 (merged 3-way), A1 0, R1 1 (its first of two);
+///   `gate.validity`: U1 0 (unmoved, automatic), B1 and B2 1 each, the same
+///     path, I1 0, N1 0;
+///   `gate.overridden`: O1 2, not its verified CONTINUE's 0;
+///   none: L1 `legacy` (inapplicable), K1 before 0.6.1, M1 and I2 without an
+///     event (unknown).
+/// Landings: 12 alone; bb 2 Works, 2 reasons; bi unknown for I2; bu 1 Work.
+/// So 17 Works, 15 landings, 6 with a hit (C1, H1, O1, R1, T1, bb); 10 exact,
+/// 1 lower bound, 1 inapplicable, 3 unknown (K1, M1, bi); A1's tree differs
+/// from what its patch makes; D1's, K1's and M1's were not seen.
+#[test]
+fn the_file_changed_queries_give_the_hand_derived_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_with(dir.path(), FILE_CHANGED_EVENTS);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET status = 'ready_for_evaluation' WHERE id IN ('E1', 'B3')",
+            [],
+        )
+        .unwrap();
+    let sets = run_queries(&path, FILE_CHANGED_QUERIES);
+    assert_eq!(sets.len(), 4);
+    assert_eq!(
+        sets[0],
+        rows(&[
+            // problem, run_id, batch, applied_events
+            "applied_reconciliation batch_member_unlisted   N1 bu   1",
+            "applied_reconciliation batch_member_unrecorded I2 bi   0",
+            "applied_reconciliation duplicate_events        R1 NULL 2",
+            "applied_reconciliation missing_event           I2 NULL 0",
+            "applied_reconciliation missing_event           M1 NULL 0",
+            "applied_reconciliation orphan_event            E1 NULL 1",
+        ])
+    );
+    assert_eq!(
+        sets[1],
+        rows(&[
+            // run_id, landing, applied_by, path, file_changed, coverage,
+            // reasons_from, trees_match
+            "file_changed_by_work A1 A1 auto_apply compatible 0    exact        $.coherence        0",
+            "file_changed_by_work C1 C1 human      compatible 3    lower_bound  $.coherence        1",
+            "file_changed_by_work D1 D1 human      compatible 0    exact        $.coherence        NULL",
+            "file_changed_by_work H1 H1 human      compatible 1    exact        $.coherence        1",
+            "file_changed_by_work K1 K1 human      NULL       NULL unknown      NULL               NULL",
+            "file_changed_by_work L1 L1 human      legacy     NULL inapplicable NULL               1",
+            "file_changed_by_work M1 M1 NULL       NULL       NULL unknown      NULL               NULL",
+            "file_changed_by_work O1 O1 human      overridden 2    exact        $.gate.overridden  1",
+            "file_changed_by_work R1 R1 human      compatible 1    exact        $.coherence        1",
+            "file_changed_by_work T1 T1 human      compatible 1    exact        $.coherence        1",
+            "file_changed_by_work U1 U1 auto_apply compatible 0    exact        $.gate.validity    1",
+            "file_changed_by_work Z1 Z1 human      compatible 0    exact        $.coherence        1",
+            "file_changed_by_work B1 bb human      batch      1    exact        $.gate.validity    1",
+            "file_changed_by_work B2 bb human      batch      1    exact        $.gate.validity    1",
+            "file_changed_by_work I1 bi human      batch      0    exact        $.gate.validity    1",
+            "file_changed_by_work I2 bi NULL       NULL       NULL unknown      NULL               NULL",
+            "file_changed_by_work N1 bu human      batch      0    exact        $.gate.validity    1",
+        ])
+    );
+    assert_eq!(
+        sets[2],
+        rows(&[
+            // landing, kind, works, works_with_hit, file_changed, coverage,
+            // patch_digest, trees_match
+            "file_changed_by_landing A1 single 1 0 0    exact        d-A1 0",
+            "file_changed_by_landing C1 single 1 1 3    lower_bound  d-C1 1",
+            "file_changed_by_landing D1 single 1 0 0    exact        d-D1 NULL",
+            "file_changed_by_landing H1 single 1 1 1    exact        d-H1 1",
+            "file_changed_by_landing K1 single 1 0 NULL unknown      NULL NULL",
+            "file_changed_by_landing L1 single 1 0 NULL inapplicable d-L1 1",
+            "file_changed_by_landing M1 single 1 0 NULL unknown      NULL NULL",
+            "file_changed_by_landing O1 single 1 1 2    exact        l-O1 1",
+            "file_changed_by_landing R1 single 1 1 1    exact        d-R1 1",
+            "file_changed_by_landing T1 single 1 1 1    exact        l-T1 1",
+            "file_changed_by_landing U1 single 1 0 0    exact        d-U1 1",
+            "file_changed_by_landing Z1 single 1 0 0    exact        d-Z1 1",
+            "file_changed_by_landing bb batch  2 2 2    exact        pb   1",
+            "file_changed_by_landing bi batch  2 0 NULL unknown      pi   1",
+            "file_changed_by_landing bu batch  1 0 0    exact        pu   1",
+        ])
+    );
+    // landed_works, landings, landings_with_hit, exact, lower_bound,
+    // inapplicable, unknown, trees_differ, trees_unseen
+    assert_eq!(sets[3], rows(&["file_changed_totals 17 15 6 10 1 1 3 1 3"]));
+}
+
+/// Without landings: no disagreement, no Work and no landing, and totals of
+/// zero, also beside other events.
+#[test]
+fn the_file_changed_queries_report_zeros_without_landings() {
+    for events in ["", EVENTS] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_with(dir.path(), events);
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE runs SET status = 'ready_for_evaluation'", [])
+            .unwrap();
+        let sets = run_queries(&path, FILE_CHANGED_QUERIES);
+        assert_eq!(
+            sets,
+            [
+                vec![],
+                vec![],
+                vec![],
+                rows(&["file_changed_totals 0 0 0 0 0 0 0 0 0"])
+            ]
+        );
     }
 }
