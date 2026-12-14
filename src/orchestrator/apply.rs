@@ -1220,3 +1220,80 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The applied state and `result.applied` are one transaction: when it
+    /// cannot be committed, here because another writer committed a newer
+    /// revision, neither is recorded, and the error says the source changed
+    /// and must not be accepted again.
+    #[test]
+    fn a_landing_that_cannot_be_recorded_says_so_and_records_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State {
+            root: temp.path().to_owned(),
+        };
+        let run: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "R", "task": "t", "exact_prompt": "t", "source_path": "/s",
+            "source_kind": "git", "source_git_head": null, "source_fingerprint": "f",
+            "baseline_path": "/b", "baseline_commit": "c", "status": "ready_for_evaluation",
+            "created_at": "2026-12-13T00:00:00Z", "completed_at": "2026-12-13T00:01:00Z",
+            "environment": {"dispatch_version": "test", "os": "test", "architecture": "test",
+                "execution_backend": "local", "timeout_secs": 30, "cpus": 1.0,
+                "memory": "1g", "max_parallel": 1},
+            "evaluation": null, "applied_candidate": null,
+        }))
+        .unwrap();
+        let mut db = Database::open(state.db_path()).unwrap();
+        db.sync_run(&run).unwrap();
+        let checked = EventRecord {
+            run_id: run.id.clone(),
+            event_type: "coherence.checked".into(),
+            timestamp: Utc::now(),
+            ..EventRecord::default()
+        };
+        db.commit_transition(&mut run.clone(), checked).unwrap();
+        let report = ApplyReport {
+            candidate_label: "A".into(),
+            files_changed: 1,
+            delta_digest: "d".into(),
+            landed_patch: None,
+            landed_digest: None,
+            unconfirmed: Vec::new(),
+            trees: source::Trees::default(),
+        };
+
+        let error = persist_applied(
+            &state,
+            run,
+            &report,
+            None,
+            ApplyAuthority::Human,
+            None,
+            None,
+            serde_json::json!({"path": "legacy"}),
+        )
+        .unwrap_err();
+
+        let error = format!("{error:#}");
+        assert!(
+            error.starts_with(
+                "Work R was applied to /s, but recording that failed; look at the source before anything else, and do not accept it again: "
+            ) && error.ends_with("refusing to overwrite a newer committed run projection"),
+            "{error}"
+        );
+        let committed = db.committed_run_projection("R").unwrap().unwrap();
+        assert_eq!(committed.status, RunStatus::ReadyForEvaluation);
+        assert_eq!(committed.outcome.application, ApplicationState::NotApplied);
+        let events = db.events_for_run("R").unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["coherence.checked"]
+        );
+    }
+}

@@ -458,6 +458,11 @@ fn unmoved_source_applies_exactly_as_before() {
 
     assert!(fixture.source.join("dispatch-fake-good.txt").is_file());
     assert!(fixture.metadata()["coherence"].is_null());
+    // A plain directory has no Git trees to observe.
+    assert_eq!(
+        fixture.applied()["trees"],
+        serde_json::json!({"before": null, "expected": null, "after": null, "matches": null})
+    );
 }
 
 /// Off a terminal, an accept that names neither a result nor a digest

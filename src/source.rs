@@ -4057,6 +4057,44 @@ mod tests {
         assert_eq!(unlanded(&run, &paths, &"0".repeat(40)), paths);
     }
 
+    /// A landing's trees are what Git sees: the tree after is the tree Δ
+    /// makes of the one before, until an editor writes an unrelated file
+    /// under the lock; a source Git cannot read, or a plain directory, has
+    /// none, and nothing is said to match.
+    #[test]
+    fn a_landings_trees_are_observed_and_compared_only_when_seen() {
+        let temp = TempDir::new().unwrap();
+        let source = twenty_line_source(&temp);
+        let run = edited_run(&temp, &source, "agent", "a.txt");
+        let delta = run.candidates[0].diff_path.clone();
+
+        let mut trees = Trees::before(&run, &delta);
+        let before = trees.before.clone().unwrap();
+        assert_eq!(before, run_git(&source, &["rev-parse", "HEAD^{tree}"]));
+        apply_through_world(&run, &delta);
+        trees.after = observed_tree(&run);
+        assert_eq!(trees.matches(), Some(true));
+        assert_ne!(trees.after.as_deref(), Some(before.as_str()));
+
+        write(&source.join("b.txt"), "an editor's\n");
+        trees.after = observed_tree(&run);
+        assert_eq!(trees.matches(), Some(false));
+
+        let unreadable = RunRecord {
+            source_path: temp.path().join("not-a-checkout"),
+            ..run.clone()
+        };
+        fs::create_dir(&unreadable.source_path).unwrap();
+        assert_eq!(observed_tree(&unreadable), None);
+        trees.after = None;
+        assert_eq!(trees.matches(), None);
+        let plain = RunRecord {
+            source_kind: SourceKind::Directory,
+            ..run
+        };
+        assert_eq!(Trees::before(&plain, &delta), Trees::default());
+    }
+
     /// `patch` applied to `run`'s source through the digest of its world now.
     fn apply_through_world(run: &RunRecord, patch: &Path) -> Vec<PathBuf> {
         let digest = crate::coherence::world::observe(
