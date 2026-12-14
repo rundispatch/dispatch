@@ -286,11 +286,16 @@ pub(super) fn checks_evidence(run: &RunRecord, checks: &MergedChecks) -> serde_j
     match checks {
         MergedChecks::Skipped(skipped) => {
             let mut evidence = serde_json::json!({"skipped": skipped.to_string()});
-            let unmoved = matches!(skipped, ChecksSkipped::Unmoved { .. });
-            if unmoved || matches!(skipped, ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable)
-            {
+            let own_tree = match skipped {
+                ChecksSkipped::Unmoved { .. } => Some(true),
+                ChecksSkipped::Strict | ChecksSkipped::ConfigUnreadable => {
+                    Some(run.mode != RunMode::Attached)
+                }
+                _ => None,
+            };
+            if let Some(own_tree) = own_tree {
                 evidence["own_checks"] = serde_json::json!(run.outcome.verification);
-                evidence["own_tree"] = serde_json::json!(unmoved || run.mode != RunMode::Attached);
+                evidence["own_tree"] = serde_json::json!(own_tree);
             }
             evidence
         }
