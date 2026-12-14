@@ -206,18 +206,37 @@ fn workspace_head(attachment: &AttachmentRecord) -> Result<Option<(String, bool)
     let [git_dir, head, branch] = output.lines().collect::<Vec<_>>()[..] else {
         bail!("Git described the workspace's HEAD unexpectedly: {output}");
     };
-    // Not `REBASE_HEAD`: Git leaves it behind when a stopped rebase is done,
-    // so a rebase's own directories say whether it is still going.
-    let busy = [
+    let forward = attachment.began_detached || branch.starts_with("refs/heads/");
+    Ok((!in_progress(Path::new(git_dir))).then(|| (head.to_owned(), forward)))
+}
+
+/// Whether a merge, rebase or cherry-pick is in progress in the worktree
+/// whose own Git directory is `git_dir`. Not `REBASE_HEAD`: Git leaves it
+/// behind when a stopped rebase is done, so a rebase's own directories say
+/// whether it is still going.
+fn in_progress(git_dir: &Path) -> bool {
+    [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
         "rebase-merge",
         "rebase-apply",
     ]
     .iter()
-    .any(|name| Path::new(git_dir).join(name).exists());
-    let forward = attachment.began_detached || branch.starts_with("refs/heads/");
-    Ok((!busy).then(|| (head.to_owned(), forward)))
+    .any(|name| git_dir.join(name).exists())
+}
+
+/// Whether `attachment`'s workspace is mid-merge, mid-rebase or
+/// mid-cherry-pick: its Δ against S0 then holds what it is integrating,
+/// which is not its agent's own. A plain directory never is.
+pub(super) fn integrating(attachment: &AttachmentRecord) -> Result<bool> {
+    if attachment.repo_key.is_none() {
+        return Ok(false);
+    }
+    let mut command = source::git_command(&attachment.workspace);
+    command.args(["rev-parse", "--absolute-git-dir"]);
+    let output = source::checked_output(command, "failed to find the workspace's Git directory")?;
+    let git_dir = String::from_utf8_lossy(&output.stdout);
+    Ok(in_progress(Path::new(git_dir.trim())))
 }
 
 /// Whether `workspace`'s HEAD is detached, as Work beginning there records
@@ -654,6 +673,11 @@ mod tests {
 
         async fn accept(&self, id: &str) {
             attach::finish(&self.state, id, true).await.unwrap();
+            self.approve(id);
+        }
+
+        /// Accept the finished Work `id`.
+        fn approve(&self, id: &str) {
             accept_or_reject_latest(
                 &self.state,
                 Some(id),
@@ -673,12 +697,25 @@ mod tests {
         }
 
         fn events(&self, id: &str) -> Vec<EventRecord> {
+            self.of(id, &["attach.s0_moved"])
+        }
+
+        /// `id`'s events of the kinds `kinds`, in the order recorded.
+        fn of(&self, id: &str, kinds: &[&str]) -> Vec<EventRecord> {
             Database::open_read_only(self.state.db_path())
                 .unwrap()
                 .events_for_run(id)
                 .unwrap()
                 .into_iter()
-                .filter(|event| event.event_type == "attach.s0_moved")
+                .filter(|event| kinds.contains(&event.event_type.as_str()))
+                .collect()
+        }
+
+        /// The verdicts the owner stored on `id`, in the order stored.
+        fn verdicts(&self, id: &str) -> Vec<crate::Validity> {
+            self.of(id, &["coherence.checked", "coherence.invalidated"])
+                .into_iter()
+                .map(|event| serde_json::from_value(event.payload["coherence"].clone()).unwrap())
                 .collect()
         }
 
@@ -1761,5 +1798,391 @@ mod tests {
             project.recorded()[1].commit
         );
         assert_eq!(paths(&delta(&run)), ["a.txt"]);
+    }
+
+    /// Each mark Git leaves while a merge, rebase or cherry-pick is in
+    /// progress, in the linked worktree's own Git directory, makes it
+    /// integrating, and only until it is done. `REBASE_HEAD` left behind
+    /// does not, nor a merge in another worktree, nor a plain directory.
+    #[test]
+    fn a_workspace_is_integrating_only_while_git_marks_it_so() {
+        let project = Project::new();
+        let workspace = project.worktree("agent");
+        let attachment = project.attach(&workspace).attachment.unwrap();
+        let integrating = || integrating(&attachment).unwrap();
+        assert!(!integrating(), "a healthy linked worktree");
+        commit(&workspace, "a.txt", "agent\n");
+        git(&workspace, &["branch", "side", "main"]);
+        git(&workspace, &["checkout", "--quiet", "side"]);
+        commit(&workspace, "a.txt", "side\n");
+        git(&workspace, &["checkout", "--quiet", "agent"]);
+        let marked = |name: &str| {
+            let path = git(&workspace, &["rev-parse", "--git-path", name]);
+            workspace.join(path).exists()
+        };
+        for (start, mark, abort) in [
+            (&["merge", "side"][..], "MERGE_HEAD", "merge"),
+            (&["cherry-pick", "side"], "CHERRY_PICK_HEAD", "cherry-pick"),
+            (&["rebase", "--merge", "side"], "rebase-merge", "rebase"),
+            (&["rebase", "--apply", "side"], "rebase-apply", "rebase"),
+        ] {
+            let stopped = source::git_command(&workspace)
+                .args(start)
+                .output()
+                .unwrap();
+            assert!(!stopped.status.success(), "{start:?} stops at the conflict");
+            assert!(marked(mark), "{start:?} leaves {mark}");
+            assert!(integrating(), "{start:?}");
+            git(&workspace, &[abort, "--abort"]);
+            assert!(!integrating(), "{start:?} aborted");
+        }
+
+        // Another worktree's merge is its own.
+        let root = &project.root;
+        git(
+            root,
+            &["merge", "--quiet", "--no-ff", "--no-commit", "side"],
+        );
+        assert!(!integrating(), "the root is merging");
+        git(root, &["merge", "--abort"]);
+
+        let stopped = source::git_command(&workspace)
+            .args(["rebase", "side"])
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success());
+        fs::write(workspace.join("a.txt"), "both\n").unwrap();
+        git(&workspace, &["add", "a.txt"]);
+        git(&workspace, &["rebase", "--continue"]);
+        assert!(marked("REBASE_HEAD"), "Git leaves REBASE_HEAD behind");
+        assert!(!integrating(), "a rebase that is done");
+
+        let plain = AttachmentRecord {
+            workspace: project._temp.path().to_owned(),
+            repo_key: None,
+            ..attachment.clone()
+        };
+        assert!(!super::integrating(&plain).unwrap(), "a plain directory");
+    }
+
+    const CLI: &str = "def main():\n    return 1\n\n\ndef helper():\n    return 0\n";
+    const NOTES: &str = "# Notes\n\n- one\n";
+
+    /// Live Claude Code Work in the middle of the trial's merge, and the
+    /// owner that last looked at it.
+    struct Merging {
+        workspace: PathBuf,
+        work: String,
+        owner: Owner,
+        /// The Δ the owner named the Work by before it merged.
+        before: String,
+        /// The source it merges.
+        record: Recorded,
+        _watched: OperationLock,
+    }
+
+    /// `id` in `owner`'s interaction view.
+    fn participant(owner: &Owner, id: &str) -> crate::coherence::interactions::Participant {
+        let shown = owner.projection().unwrap();
+        let found = shown.participants.iter().find(|p| p.run_id == id);
+        found.unwrap().clone()
+    }
+
+    /// What the owner wrote `id`'s agent that names `path`.
+    fn notes_naming(project: &Project, id: &str, path: &str) -> Vec<String> {
+        project
+            .of(id, &["note.written"])
+            .into_iter()
+            .filter_map(|event| event.payload["text"].as_str().map(str::to_owned))
+            .filter(|text| text.contains(path))
+            .collect()
+    }
+
+    /// The trial's sequence: live Claude Code Work merges a landing without
+    /// committing it (`git merge --no-ff --no-commit`). The merge stops on
+    /// notes.md, which both changed, and brings in a change to `main` in
+    /// cli.py, which other live Work changes too. While it merges, what its
+    /// workspace holds is not its agent's: no note names cli.py, no verdict
+    /// is stored, S0 stays, and a landing meanwhile records an outcome
+    /// derived from nothing; so too after a restart with no footprint of it.
+    async fn merging(project: &Project) -> Merging {
+        let root = &project.root;
+        fs::write(root.join("cli.py"), CLI).unwrap();
+        fs::write(root.join("notes.md"), NOTES).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "cli"]);
+        // Watched, so that a landing lists the Work in progress.
+        let watched = crate::orchestrator::background::acquire(&project.state, root).unwrap();
+        crate::orchestrator::background::write_record(&project.state, root, true).unwrap();
+        let workspace = project.worktree("agent");
+        let discovered =
+            registration::discovered(&project.state, root, &workspace, session("s1"), None);
+        let work = discovered.unwrap().unwrap();
+        commit(&workspace, "notes.md", &format!("{NOTES}- the agent's\n"));
+        let other = project.worktree("other");
+        project.attach(&other);
+        fs::write(other.join("cli.py"), CLI.replace("return 1", "return 3")).unwrap();
+        let mut owner = project.owner();
+        owner.tick(&project.state);
+        let landing = project.worktree("landing");
+        let landed = project.attach(&landing).id;
+        fs::write(landing.join("cli.py"), CLI.replace("return 1", "return 2")).unwrap();
+        fs::write(
+            landing.join("notes.md"),
+            format!("{NOTES}- the landing's\n"),
+        )
+        .unwrap();
+        project.accept(&landed).await;
+        let tick = owner.tick(&project.state);
+        assert_eq!(tick.error, None);
+        let before = participant(&owner, &work).delta_sha256;
+        let verdicts = project.verdicts(&work);
+        let record = project.recorded()[0].clone();
+        let stopped = source::git_command(&workspace)
+            .args(["merge", "--no-ff", "--no-commit", &record.commit])
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success(), "the merge stops on notes.md");
+        let attachment = project.run(&work).attachment.unwrap();
+        assert!(integrating(&attachment).unwrap());
+        let quiet = || {
+            assert!(project.events(&work).is_empty(), "S0 stays");
+            assert_eq!(project.verdicts(&work), verdicts, "no verdict is stored");
+            assert_eq!(notes_naming(project, &work, "cli.py"), Vec::<String>::new());
+        };
+
+        let tick = owner.tick(&project.state);
+        assert_eq!(tick.error, None);
+        quiet();
+        let kept = participant(&owner, &work).delta_sha256;
+        assert_eq!(kept, before, "its footprint stands");
+
+        // Another Work lands meanwhile, seen by the owner first.
+        let second = project.worktree("second");
+        let landed = project.attach(&second).id;
+        fs::write(second.join("c.txt"), "landed\n").unwrap();
+        attach::finish(&project.state, &landed, true).await.unwrap();
+        owner.tick(&project.state);
+        project.approve(&landed);
+        let tick = owner.tick(&project.state);
+        assert_eq!(tick.error, None);
+        let outcomes = project.of(&landed, &[crate::coherence::measure::OUTCOME]);
+        let outcome = &outcomes
+            .iter()
+            .find(|event| event.payload["counterpart_run_id"] == work.as_str())
+            .unwrap()
+            .payload;
+        assert_eq!(outcome["class"], "evaluation_failed", "{outcome}");
+        assert_eq!(
+            outcome["error"],
+            "its workspace was mid-merge, mid-rebase or mid-cherry-pick"
+        );
+        for unobserved in ["world_evaluated", "counterpart_delta_sha256", "decision"] {
+            let value = &outcome[unobserved];
+            assert_eq!(*value, serde_json::Value::Null, "{unobserved}");
+        }
+        quiet();
+
+        let mut owner = project.owner();
+        let tick = owner.tick(&project.state);
+        assert_eq!(tick.error, None);
+        let restarted = participant(&owner, &work);
+        assert_eq!(
+            (restarted.analysis, restarted.delta_sha256.as_str()),
+            (crate::coherence::interactions::Analysis::Pending, ""),
+            "nothing is claimed"
+        );
+        quiet();
+        Merging {
+            workspace,
+            work,
+            owner,
+            before,
+            record,
+            _watched: watched,
+        }
+    }
+
+    /// Committed, the merge moves S0 to the source it merged, once, and the
+    /// Work's Δ is its agent's again: its first verdict there is stored, and
+    /// the next identical one is not.
+    #[tokio::test]
+    async fn a_merge_committed_moves_s0_once_and_analysis_resumes_on_the_agents_delta() {
+        let project = Project::new();
+        let mut merging = merging(&project).await;
+        let (work, workspace) = (&merging.work, &merging.workspace);
+        let stored = project.verdicts(work).len();
+        let resolved = format!("{NOTES}- the landing's\n- the agent's\n");
+        fs::write(workspace.join("notes.md"), resolved).unwrap();
+        git(workspace, &["add", "notes.md"]);
+        git(workspace, &["commit", "--quiet", "--no-edit"]);
+
+        let tick = merging.owner.tick(&project.state);
+        merging.owner.tick(&project.state);
+
+        assert_eq!(tick.error, None);
+        let run = project.run(work);
+        let record = &merging.record;
+        assert_eq!(project.events(work).len(), 1);
+        assert_eq!(run.s0_commit(), Some((record.commit.as_str(), record.at)));
+        assert_eq!(paths(&delta(&run)), ["notes.md"]);
+        let resumed = participant(&merging.owner, work);
+        let analyzed = crate::coherence::interactions::Analysis::Analyzed;
+        assert_eq!(resumed.analysis, analyzed);
+        assert_ne!(resumed.delta_sha256, merging.before);
+        let shown = merging.owner.projection().unwrap();
+        let edges = &shown.edges;
+        let alone = edges.iter().all(|edge| edge.a != *work && edge.b != *work);
+        assert!(alone, "{edges:?}");
+        let verdicts = project.verdicts(work);
+        assert_eq!(verdicts.len(), stored + 1);
+        assert!(verdicts[stored].evaluated_at > run.baseline_history[0].moved_at);
+        assert_eq!(verdicts[stored].decision, Decision::Continue);
+        project.owner().tick(&project.state);
+        assert_eq!(project.verdicts(work).len(), stored + 1);
+        assert_eq!(notes_naming(&project, work, "cli.py"), Vec::<String>::new());
+    }
+
+    /// Aborted, the merge leaves S0 where it was, and the Work's Δ is its
+    /// agent's again: looked at on the next pass, though the world has not
+    /// moved since.
+    #[tokio::test]
+    async fn a_merge_aborted_keeps_s0_and_analysis_resumes_on_the_agents_delta() {
+        let project = Project::new();
+        let mut merging = merging(&project).await;
+        let work = &merging.work;
+        let stored = project.verdicts(work).len();
+        git(&merging.workspace, &["merge", "--abort"]);
+
+        let tick = merging.owner.tick(&project.state);
+
+        assert_eq!(tick.error, None);
+        assert_eq!(tick.cost.evaluated, 1);
+        let run = project.run(work);
+        assert!(run.baseline_history.is_empty());
+        assert!(project.events(work).is_empty());
+        assert_eq!(paths(&delta(&run)), ["notes.md"]);
+        let resumed = participant(&merging.owner, work);
+        let analyzed = crate::coherence::interactions::Analysis::Analyzed;
+        assert_eq!(resumed.analysis, analyzed);
+        assert_eq!(resumed.delta_sha256, merging.before);
+        // Its own Δ conflicts with the landing, at the world as it is now.
+        let verdicts = project.verdicts(work);
+        assert_eq!(verdicts.len(), stored + 1);
+        let codes: Vec<_> = verdicts[stored].reasons.iter().map(|r| r.code).collect();
+        assert_eq!(codes, [crate::ReasonCode::PatchConflict]);
+        assert_eq!(notes_naming(&project, work, "cli.py"), Vec::<String>::new());
+    }
+
+    const LIB: &str = "pub fn scale(n: i32) -> i32 {\n    n * 2\n}\n\n\
+                       pub fn shift(n: i32) -> i32 {\n    n + 2\n}\n";
+
+    /// Each stored verdict on `id`: its reasons' codes and paths.
+    fn reasons(project: &Project, id: &str) -> Vec<Vec<(crate::ReasonCode, Option<String>)>> {
+        let reasons = |validity: crate::Validity| {
+            let reasons = validity.reasons.into_iter();
+            reasons.map(|reason| (reason.code, reason.path)).collect()
+        };
+        project.verdicts(id).into_iter().map(reasons).collect()
+    }
+
+    /// ot-09b's REFRESH, `patch_conflict` and then `fact_broken`, at one
+    /// world, and then `fact_broken` for another declaration in the same
+    /// file: each is stored once, and the next identical one is not.
+    #[tokio::test]
+    async fn a_refresh_for_other_reasons_at_one_world_is_stored_once() {
+        use crate::ReasonCode::{FactBroken, PatchConflict};
+        let project = Project::new();
+        let root = &project.root;
+        fs::write(root.join("lib.rs"), LIB).unwrap();
+        git(root, &["add", "lib.rs"]);
+        git(root, &["commit", "--quiet", "-m", "lib"]);
+        let workspace = project.worktree("agent");
+        let work = project.attach(&workspace).id;
+        let changed = LIB.replace("(n: i32)", "(n: i32, by: i32)");
+        fs::write(root.join("lib.rs"), changed).unwrap();
+        let mut owner = project.owner();
+
+        let conflicting = LIB.replace("scale(n: i32) -> i32", "scale(n: i64) -> i64");
+        fs::write(workspace.join("lib.rs"), conflicting).unwrap();
+        owner.tick(&project.state);
+        fs::write(workspace.join("lib.rs"), LIB).unwrap();
+        let report = "pub fn report() -> i32 {\n    crate::scale(3)\n}\n";
+        fs::write(workspace.join("report.rs"), report).unwrap();
+        owner.tick(&project.state);
+        let shifted = report.replace("scale", "shift");
+        fs::write(workspace.join("report.rs"), shifted).unwrap();
+        owner.tick(&project.state);
+        project.owner().tick(&project.state);
+
+        let lib = Some("lib.rs".to_owned());
+        assert_eq!(
+            reasons(&project, &work),
+            [
+                vec![(PatchConflict, lib.clone())],
+                vec![(FactBroken, lib.clone())],
+                vec![(FactBroken, lib)],
+            ]
+        );
+        let verdicts = project.verdicts(&work);
+        let facts: Vec<_> = verdicts
+            .iter()
+            .map(|v| v.reasons[0].fact_id.clone())
+            .collect();
+        assert!(facts[1].is_some() && facts[1] != facts[2], "{facts:?}");
+        assert!(verdicts.iter().all(|v| v.decision == Decision::Refresh));
+        let world = &verdicts[0].world_digest;
+        assert!(verdicts.iter().all(|v| v.world_digest == *world));
+    }
+
+    /// A REFRESH that holds as it was after S0 moves, the person's own change
+    /// not being in the source the Work merged: the first verdict since the
+    /// move is stored, and the next identical one is not.
+    #[tokio::test]
+    async fn an_unchanged_refresh_after_s0_moves_is_stored_once() {
+        let project = Project::new();
+        let root = &project.root;
+        let lib = "pub fn scale(n: i32) -> i32 {\n    n * 2\n}\n";
+        fs::write(root.join("lib.rs"), lib).unwrap();
+        git(root, &["add", "lib.rs"]);
+        git(root, &["commit", "--quiet", "-m", "lib"]);
+        let workspace = project.worktree("agent");
+        let work = project.attach(&workspace).id;
+        let report = "pub fn report() -> i32 {\n    crate::scale(3)\n}\n";
+        commit_new(&workspace, "report.rs", report);
+        project.land("landing", "b.txt", "landed\n").await;
+        let changed = lib.replace("(n: i32)", "(n: i32, by: i32)");
+        fs::write(root.join("lib.rs"), changed).unwrap();
+        let mut owner = project.owner();
+        owner.tick(&project.state);
+        assert_eq!(project.verdicts(&work).len(), 1);
+
+        git(
+            &workspace,
+            &["merge", "--quiet", "--no-edit", source::SOURCE_REF],
+        );
+        owner.tick(&project.state);
+        owner.tick(&project.state);
+        project.owner().tick(&project.state);
+
+        let run = project.run(&work);
+        assert_eq!(run.baseline_history.len(), 1);
+        let verdicts = project.verdicts(&work);
+        assert_eq!(verdicts.len(), 2);
+        assert!(verdicts[1].evaluated_at > run.baseline_history[0].moved_at);
+        let same = |v: &crate::Validity| (v.decision, v.world_digest.clone(), v.reasons.clone());
+        assert_eq!(same(&verdicts[0]), same(&verdicts[1]));
+        assert_eq!(verdicts[1].decision, Decision::Refresh);
+    }
+
+    /// Add `file` with `text` and commit it, as the agent in `workspace`
+    /// would.
+    fn commit_new(workspace: &Path, file: &str, text: &str) {
+        fs::write(workspace.join(file), text).unwrap();
+        git(workspace, &["add", file]);
+        git(
+            workspace,
+            &["commit", "--quiet", "-m", &format!("add {file}")],
+        );
     }
 }

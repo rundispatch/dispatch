@@ -2236,6 +2236,44 @@ fn wait_answers_a_needs_you() {
     mcp.close();
 }
 
+/// A needs-you reaches a wait without the owner's tick: with a tick far
+/// longer than the wait, only the owner's fast pass can record it. Prints
+/// the time from the mark to the client's answer.
+#[test]
+fn wait_answers_a_needs_you_before_the_owners_next_tick() {
+    let p = Project::new(&[]);
+    fs::write(
+        p.root.join("dispatch.yml"),
+        "coherence:\n  poll_secs: 3600\n",
+    )
+    .unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "a tick of an hour"]);
+    p.start();
+    let worktree = p.claude_worktree("x", false);
+    let id = p.session_start(&worktree);
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.tool("work", json!({}));
+    let wait = mcp.request(
+        "tools/call",
+        json!({"name": "wait", "arguments": {"timeout_s": 60}}),
+    );
+    p.notification(
+        &worktree,
+        "permission_prompt",
+        "Claude needs your permission",
+    );
+    let marked = Instant::now();
+    let (answered, answer) = mcp.answer(&wait);
+    eprintln!(
+        "needs-you: {} ms from the mark to the client's answer",
+        (answered - marked).as_millis()
+    );
+    let woke = result(&answer);
+    assert_eq!(woke["woke"], "needs_you", "{woke}");
+    assert_eq!(woke["work"][0]["run_id"], id);
+    mcp.close();
+}
+
 #[test]
 fn wait_answers_a_verdict_change() {
     let p = Project::new(&[]);
