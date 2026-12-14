@@ -708,8 +708,8 @@ fn stat(path: &Path) -> Option<(u64, SystemTime)> {
 }
 
 /// The states of a row whose Work is finished (`WorkLine::state`).
-const FINISHED: [&str; 6] = [
-    "ready", "blocked", "finished", "applied", "rejected", "closed",
+const FINISHED: [&str; 7] = [
+    "ready", "held", "blocked", "finished", "applied", "rejected", "closed",
 ];
 
 /// Why `now` wakes a wait whose client was last given its row as `then`

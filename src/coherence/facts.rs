@@ -7,11 +7,12 @@
 //! the added lines use and that bind by the unique-name rule (exactly one
 //! declaration of that base name in the baseline, and not a name the work
 //! itself declares); `File` facts cover files without symbol support and files
-//! the new code names by path. A name in a comment or docstring makes no fact;
-//! one in test code or in a file without symbol support is a weak `Mentioned`
-//! fact. Work is proportional to the delta: only the delta's files and the few
-//! files `git grep` finds for its identifiers are read or parsed, all from the
-//! baseline commit through the hardened Git wrappers.
+//! the new code names by path. A file without symbol support that the work
+//! edits is a weak `Edited` fact. A name in a comment or docstring makes no
+//! fact; one in test code or in a file without symbol support is a weak
+//! `Mentioned` fact. Work is proportional to the delta: only the delta's files
+//! and the few files `git grep` finds for its identifiers are read or parsed,
+//! all from the baseline commit through the hardened Git wrappers.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -42,6 +43,9 @@ const GREP_CHUNK: usize = 50;
 const MAX_GROUP_FILES: usize = 40;
 const MAX_FILES_PER_NAME: usize = 8;
 const MAX_DISPLAY_CHARS: usize = 100;
+/// How far before the first difference each side of a broken declaration
+/// starts.
+const DISPLAY_LEAD_CHARS: usize = 20;
 
 /// Names too common to say anything about a specific declaration.
 const DENYLIST: &[&str] = &[
@@ -117,6 +121,9 @@ struct HunkLine {
 #[derive(Debug, Default)]
 pub struct Derived {
     pub facts: Vec<MustHold>,
+    /// Names the added lines use that could bind: bindable, and not declared
+    /// by the work itself. `unbound` of them did not.
+    pub names: u32,
     /// Referenced names left unbound because they were ambiguous or too common.
     pub unbound: u32,
     /// Delta files whose S0 or post-image could not be analyzed.
@@ -623,11 +630,15 @@ impl Memo {
 }
 
 /// What `delta` assumes about the baseline. Modified facts come first, then
-/// Referenced, then File; ids are unique and the set is capped.
+/// Referenced, then File, strong before weak; ids are unique and the set is
+/// capped, except that every file the work edits without symbol support keeps
+/// its `Edited` fact: a change to any of them decides the merged checks and
+/// automatic application, so none may fall to the cap.
 pub fn derive_facts(work: &WorkView, delta: &[DeltaFile]) -> Result<Derived> {
     let mut derived = Derived::default();
     let mut modified = Vec::new();
     let mut file_facts = Vec::new();
+    let mut edited = Vec::new();
     let mut names = BTreeSet::new();
     let mut introduced = BTreeSet::new();
     let mut posts = HashMap::new();
@@ -643,7 +654,7 @@ pub fn derive_facts(work: &WorkView, delta: &[DeltaFile]) -> Result<Derived> {
         };
         let Some(lang) = lang else {
             if file.status != DeltaStatus::Added {
-                file_facts.push(file_fact(&file.path, &s0));
+                edited.push(file_fact_with_origin(&file.path, &s0, FactOrigin::Edited));
             }
             continue;
         };
@@ -746,12 +757,15 @@ pub fn derive_facts(work: &WorkView, delta: &[DeltaFile]) -> Result<Derived> {
         }
     }
     names.retain(|name| !introduced.contains(name));
+    derived.names = u32::try_from(names.len()).unwrap_or(u32::MAX);
     let skip: HashSet<(String, String)> = modified
         .iter()
         .map(|fact| (fact.path.clone(), fact.subject.clone()))
         .collect();
     let (referenced, unbound) = bind_names(work, &names, &skip, None)?;
     derived.unbound = unbound;
+    // The delta's parse fallbacks, then the files its code names, strong
+    // ones first, then its weak mentions: the cap takes from the end.
     file_facts.extend(mentioned_files(work, delta, &posts)?);
 
     let mut seen = HashSet::new();
@@ -761,6 +775,7 @@ pub fn derive_facts(work: &WorkView, delta: &[DeltaFile]) -> Result<Derived> {
         .chain(file_facts)
         .filter(|fact| seen.insert(fact.id.clone()))
         .take(MAX_FACTS)
+        .chain(edited)
         .collect();
     Ok(derived)
 }
@@ -1181,11 +1196,14 @@ pub fn evaluate_facts(
         .iter()
         .filter(|fact| changed.contains(fact.path.as_str()))
         .collect();
+    // Strong facts first, then edited files before mentions: at the cap an
+    // edited file's change is never hidden behind mentions.
     ordered.sort_by_key(|fact| match fact.origin {
         FactOrigin::Modified => 0,
         FactOrigin::Referenced => 1,
         FactOrigin::FileFallback => 2,
-        FactOrigin::Mentioned => 3,
+        FactOrigin::Edited => 3,
+        FactOrigin::Mentioned => 4,
     });
     let mut reasons = Vec::new();
     let mut parsed: HashMap<&str, Option<FileSymbols>> = HashMap::new();
@@ -1201,11 +1219,16 @@ pub fn evaluate_facts(
             detail,
         };
         if fact.kind == FactKind::File {
-            let (missing, broken, prefix) = if fact.origin == FactOrigin::Mentioned {
-                let code = ReasonCode::MentionChanged;
-                (code, code, "mentioned file ")
-            } else {
-                (ReasonCode::FactMissing, ReasonCode::FactBroken, "")
+            let (missing, broken, prefix) = match fact.origin {
+                FactOrigin::Mentioned => {
+                    let code = ReasonCode::MentionChanged;
+                    (code, code, "mentioned file ")
+                }
+                FactOrigin::Edited => {
+                    let code = ReasonCode::FileChanged;
+                    (code, code, "edited file ")
+                }
+                _ => (ReasonCode::FactMissing, ReasonCode::FactBroken, ""),
             };
             match &bytes {
                 None => reasons.push(reason(
@@ -1277,19 +1300,46 @@ pub fn evaluate_facts(
         }) {
             reasons.push(reason(
                 ReasonCode::FactBroken,
-                format!(
-                    "{} => {}",
-                    truncate(&fact.display),
-                    truncate(&decls[0].display)
-                ),
+                contrast(&fact.display, &decls[0].display),
             ));
         }
     }
     Ok(reasons)
 }
 
-fn truncate(text: &str) -> String {
-    text.chars().take(MAX_DISPLAY_CHARS).collect()
+/// `old => new`, each side at most `MAX_DISPLAY_CHARS` long, from the start
+/// or, when they first differ further in, from a little before that, so that
+/// the change is in view however far into the declaration it is.
+/// Declarations whose fingerprints differ can still show the same, when they
+/// differ in what a display leaves out.
+fn contrast(old: &str, new: &str) -> String {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let first = match old.iter().zip(&new).position(|(a, b)| a != b) {
+        Some(at) => at,
+        None if old.len() == new.len() => 0,
+        None => old.len().min(new.len()),
+    };
+    let from = if first + DISPLAY_LEAD_CHARS < MAX_DISPLAY_CHARS {
+        0
+    } else {
+        first - DISPLAY_LEAD_CHARS
+    };
+    let side = |text: &[char]| -> String {
+        let shown = text.iter().skip(from);
+        if from == 0 {
+            shown.take(MAX_DISPLAY_CHARS).collect()
+        } else {
+            std::iter::once(&'…')
+                .chain(shown.take(MAX_DISPLAY_CHARS - 1))
+                .collect()
+        }
+    };
+    let (old, new) = (side(&old), side(&new));
+    if old == new {
+        format!("{old} => {new}, which differ beyond what is shown")
+    } else {
+        format!("{old} => {new}")
+    }
 }
 
 /// The bytes of the regular file at `path` in the source, `None` when there is
@@ -1703,7 +1753,9 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         ]);
         let derived = repo.derive(&[("src/handler.rs", Some(HANDLER_DELTA))]);
         assert!(subjects(&derived.facts, FactOrigin::Referenced).is_empty());
-        assert_eq!(derived.unbound, 1);
+        // `validate` and `request` were looked up; `validate` is ambiguous,
+        // and `request` declares nothing.
+        assert_eq!((derived.names, derived.unbound), (2, 1));
     }
 
     #[test]
@@ -1714,7 +1766,11 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         let delta = "pub fn handle(request: &str) -> bool {\n    let ok = get(request) + ab(1);\n    ok\n}\n";
         let derived = repo.derive(&[("src/handler.rs", Some(delta))]);
         assert!(subjects(&derived.facts, FactOrigin::Referenced).is_empty());
-        assert_eq!(derived.unbound, 0);
+        assert_eq!((derived.names, derived.unbound), (1, 0));
+        // Nothing the added lines use could bind: none was looked up.
+        let delta = "pub fn handle(request: &str) -> bool {\n    let ok = get(ab(1));\n    ok\n}\n";
+        let derived = repo.derive(&[("src/handler.rs", Some(delta))]);
+        assert_eq!((derived.names, derived.unbound), (0, 0));
     }
 
     #[test]
@@ -1793,8 +1849,112 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         assert_eq!(reasons[0].code, ReasonCode::FactBroken);
     }
 
+    /// A comment inside a header used to hide the rest of it from the call
+    /// comparison, so an optional parameter after one broke the call. With
+    /// comments left out of the display it holds, and a required parameter
+    /// after a comment still breaks it.
     #[test]
-    fn a_file_without_symbol_support_gets_a_file_fact() {
+    fn a_comment_in_a_python_header_does_not_decide_whether_calls_still_hold() {
+        let textutil = "def format_user(user):\n    return user['name']\n";
+        let repo = Repo::new(&[("textutil.py", textutil)]);
+        let labels = "from textutil import format_user\n\n\ndef user_label(user):\n    return format_user(user)\n";
+        let derived = repo.derive(&[("labels.py", Some(labels))]);
+        let header = "def format_user(user,  # the account\n                brackets";
+        let optional = repo.world(&[(
+            "textutil.py",
+            Some(&format!("{header}=\"()\"):\n    return user['name']\n")),
+        )]);
+        assert_eq!(
+            evaluate_facts(&repo.work(), &optional, &derived.facts).unwrap(),
+            []
+        );
+        let required = repo.world(&[(
+            "textutil.py",
+            Some(&format!("{header}):\n    return user['name']\n")),
+        )]);
+        let reasons = evaluate_facts(&repo.work(), &required, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert_eq!(
+            reasons[0].detail,
+            "def format_user(user): => def format_user(user, brackets):"
+        );
+    }
+
+    /// The calibration's case: a variant added behind two doc-comment lines is
+    /// what the reason shows, and none of the comment.
+    #[test]
+    fn a_broken_declaration_shows_what_changed_and_no_comment() {
+        let models = "#[derive(Debug, Clone, Copy)]\npub enum FactOrigin {\n    Modified,\n    Referenced,\n    FileFallback,\n    Mentioned,\n}\n";
+        let repo = Repo::new(&[
+            ("src/models.rs", models),
+            ("src/lib.rs", "pub fn weak() {}\n"),
+        ]);
+        let uses =
+            "pub fn weak(origin: FactOrigin) -> bool {\n    origin == FactOrigin::Mentioned\n}\n";
+        let derived = repo.derive(&[("src/lib.rs", Some(uses))]);
+        let added = models.replace(
+            "    Mentioned,\n",
+            "    /// A file the work edits without symbol support: weak, like\n    /// `Mentioned`.\n    Edited,\n    Mentioned,\n",
+        );
+        let world = repo.world(&[("src/models.rs", Some(&added))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert_eq!(
+            reasons[0].detail,
+            "pub enum FactOrigin { Modified, Referenced, FileFallback, Mentioned, } => \
+             pub enum FactOrigin { Modified, Referenced, FileFallback, Edited, Mentioned, }"
+        );
+    }
+
+    /// Each side starts a little before where the two first differ, however
+    /// far in that is, within the bound; declarations that differ where no
+    /// display looks say so.
+    #[test]
+    fn a_broken_declaration_shows_its_change_past_the_first_hundred_characters() {
+        let variants: String = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+            .iter()
+            .map(|name| format!("    {name}{name}{name},\n"))
+            .collect();
+        let shape = format!("pub enum Shape {{\n{variants}}}\n");
+        let repo = Repo::new(&[("src/shape.rs", &shape), ("src/lib.rs", "pub fn f() {}\n")]);
+        let derived = repo.derive(&[("src/lib.rs", Some("pub fn f(_: Shape) {}\n"))]);
+        let wider = shape.replace("}\n", "    Golf,\n}\n");
+        let world = repo.world(&[("src/shape.rs", Some(&wider))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        let (old, new) = reasons[0].detail.split_once(" => ").unwrap();
+        assert_eq!(old, "…trotFoxtrotFoxtrot, }");
+        assert_eq!(new, "…trotFoxtrotFoxtrot, Golf, }");
+
+        let world = repo.world(&[("src/shape.rs", Some(&format!("#[non_exhaustive]\n{shape}")))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
+        assert!(
+            reasons[0]
+                .detail
+                .starts_with("pub enum Shape { AlphaAlphaAlpha,")
+                && reasons[0]
+                    .detail
+                    .ends_with(", which differ beyond what is shown"),
+            "{}",
+            reasons[0].detail
+        );
+        let (old, new) = reasons[0].detail.split_once(" => ").unwrap();
+        assert_eq!(old.chars().count(), MAX_DISPLAY_CHARS);
+        assert!(new.starts_with(old));
+    }
+
+    #[test]
+    fn contrast_counts_characters_not_bytes() {
+        let old = format!("fn ü({}) -> ü", "é, ".repeat(40));
+        let new = format!("fn ü({}) -> ö", "é, ".repeat(40));
+        let shown = contrast(&old, &new);
+        let (a, b) = shown.split_once(" => ").unwrap();
+        assert_eq!(a.chars().count(), DISPLAY_LEAD_CHARS + 2);
+        assert!(a.starts_with('…') && a.ends_with("-> ü") && b.ends_with("-> ö"));
+    }
+
+    #[test]
+    fn a_file_without_symbol_support_gets_an_edited_file_fact() {
         let repo = Repo::new(&[
             ("config.toml", "retries = 3\n"),
             ("src/a.rs", "fn a() {}\n"),
@@ -1803,7 +1963,8 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         assert_eq!(derived.facts.len(), 1);
         let fact = &derived.facts[0];
         assert_eq!(fact.kind, FactKind::File);
-        assert_eq!(fact.origin, FactOrigin::FileFallback);
+        assert_eq!(fact.origin, FactOrigin::Edited);
+        assert_eq!(serde_json::to_value(fact.origin).unwrap(), "edited");
         assert_eq!(fact.path, "config.toml");
         assert_eq!(fact.subject, "");
         assert_eq!(fact.sig_fp, hex::encode(Sha256::digest(b"retries = 3\n")));
@@ -1811,6 +1972,7 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         let derived = repo.derive(&[("config.toml", None), ("new.toml", Some("a = 1\n"))]);
         assert_eq!(derived.facts.len(), 1);
         assert_eq!(derived.facts[0].path, "config.toml");
+        assert_eq!(derived.facts[0].origin, FactOrigin::Edited);
     }
 
     #[test]
@@ -2008,10 +2170,88 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         let yaml = format!("name: CI\nmentions: {}\n", weak.join(" "));
         let rust = "pub fn load() { let _ = include_str!(\"zz.json\"); }\n";
         let derived = repo.derive(&[("workflow.yml", Some(&yaml)), ("src/main.rs", Some(rust))]);
-        assert_eq!(derived.facts.len(), MAX_FACTS);
+        // The edited workflow keeps its fact beyond the cap.
+        assert_eq!(derived.facts.len(), MAX_FACTS + 1);
+        assert_eq!(
+            find(&derived.facts, "workflow.yml", "").unwrap().origin,
+            FactOrigin::Edited
+        );
         assert_eq!(
             find(&derived.facts, "zz.json", "").unwrap().origin,
             FactOrigin::FileFallback
+        );
+    }
+
+    /// Two hundred edited Markdown files evict neither the file the work's
+    /// Rust code names nor a baseline that does not parse, and a change to
+    /// the last of them, past the cap, is still found.
+    #[test]
+    fn the_fact_cap_keeps_strong_file_facts_and_every_edited_file() {
+        let docs: Vec<String> = (0..MAX_FACTS).map(|n| format!("docs/d{n:03}.md")).collect();
+        let mut files: Vec<(&str, &str)> =
+            docs.iter().map(|path| (path.as_str(), "text\n")).collect();
+        files.extend([
+            ("src/broken.rs", "pub fn a( {\n    1\n}\n"),
+            ("src/main.rs", "pub fn load() {}\n"),
+            ("zz.json", "{}\n"),
+        ]);
+        let repo = Repo::new(&files);
+        let rust = "pub fn load() { let _ = include_str!(\"../zz.json\"); }\n";
+        let mut edits: Vec<(&str, Option<&str>)> = docs
+            .iter()
+            .map(|path| (path.as_str(), Some("edited\n")))
+            .collect();
+        edits.extend([
+            ("src/broken.rs", Some("pub fn a( {\n    2\n}\n")),
+            ("src/main.rs", Some(rust)),
+        ]);
+        let derived = repo.derive(&edits);
+        for strong in ["zz.json", "src/broken.rs"] {
+            let fact = find(&derived.facts, strong, "").unwrap();
+            assert_eq!(fact.origin, FactOrigin::FileFallback, "{strong}");
+        }
+        let edited = derived
+            .facts
+            .iter()
+            .filter(|f| f.origin == FactOrigin::Edited);
+        assert_eq!(edited.count(), MAX_FACTS);
+
+        let last = docs.last().unwrap();
+        let world = repo.world(&[(last.as_str(), Some("changed underneath\n"))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FileChanged]);
+        assert_eq!(reasons[0].path.as_deref(), Some(last.as_str()));
+    }
+
+    /// An edited file that changed comes before the mentions that did: more
+    /// than the reasons kept never hide it.
+    #[test]
+    fn an_edited_file_that_changed_is_never_behind_the_mentions_that_did() {
+        let named: Vec<String> = (0..=MAX_REASONS).map(|n| format!("m{n:02}.txt")).collect();
+        let mut files: Vec<(&str, &str)> = named
+            .iter()
+            .map(|path| (path.as_str(), "before\n"))
+            .collect();
+        files.extend([("NOTES.md", "notes\n"), ("zz.md", "z\n")]);
+        let repo = Repo::new(&files);
+        let notes = format!("notes\n{}\n", named.join("\n"));
+        let derived = repo.derive(&[("NOTES.md", Some(&notes)), ("zz.md", Some("z, edited\n"))]);
+        let mut moved: Vec<(&str, Option<&str>)> = named
+            .iter()
+            .map(|path| (path.as_str(), Some("after\n")))
+            .collect();
+        moved.push(("zz.md", Some("z, moved\n")));
+        let world = repo.world(&moved);
+
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+
+        assert_eq!(reasons.len(), MAX_REASONS);
+        assert_eq!(reasons[0].code, ReasonCode::FileChanged);
+        assert_eq!(reasons[0].path.as_deref(), Some("zz.md"));
+        assert!(
+            reasons[1..]
+                .iter()
+                .all(|reason| reason.code == ReasonCode::MentionChanged)
         );
     }
 
@@ -2036,7 +2276,7 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
             source.push_str(&format!("pub fn item_{n}() {{\n    1\n}}\n\n"));
             delta.push_str(&format!("pub fn item_{n}() {{\n    2\n}}\n\n"));
         }
-        let repo = Repo::new(&[("src/big.rs", &source)]);
+        let repo = Repo::new(&[("src/big.rs", &source), ("zz.md", "text\n")]);
         let derived = repo.derive(&[("src/big.rs", Some(&delta))]);
         assert_eq!(derived.facts.len(), MAX_FACTS);
         assert!(
@@ -2047,6 +2287,14 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         );
         let ids: HashSet<_> = derived.facts.iter().map(|fact| &fact.id).collect();
         assert_eq!(ids.len(), MAX_FACTS);
+
+        // A file the work edits is still checked, however full the cap.
+        let derived = repo.derive(&[("src/big.rs", Some(&delta)), ("zz.md", Some("edited\n"))]);
+        assert_eq!(derived.facts.len(), MAX_FACTS + 1);
+        assert_eq!(derived.facts[MAX_FACTS].origin, FactOrigin::Edited);
+        let world = repo.world(&[("zz.md", Some("changed underneath\n"))]);
+        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+        assert_eq!(codes(&reasons), [ReasonCode::FileChanged]);
     }
 
     #[test]
@@ -2179,28 +2427,53 @@ diff --git a/y.rs b/y.rs\nindex 1..2 100644\n--- a/y.rs\n+++ b/y.rs\n\
         assert_eq!(codes(&reasons), [ReasonCode::FactMissing]);
     }
 
+    /// A file the work edits is weak: it changed or vanished underneath. One
+    /// its production code names is strong.
     #[test]
     fn a_file_fact_breaks_when_the_file_changes_or_vanishes() {
-        let repo = Repo::new(&[("config.toml", "retries = 3\n")]);
-        let derived = repo.derive(&[("config.toml", Some("retries = 5\n"))]);
-        let world = repo.world(&[("config.toml", Some("retries = 4\n"))]);
-        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
-        assert_eq!(codes(&reasons), [ReasonCode::FactBroken]);
-        assert_eq!(
-            reasons[0].detail,
-            "config.toml changed since the work started"
-        );
-        let world = repo.world(&[("config.toml", None)]);
-        let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
-        assert_eq!(codes(&reasons), [ReasonCode::FactMissing]);
-        // Rewritten with identical bytes is not a change.
-        let world = repo.world(&[("config.toml", Some("retries = 3\n"))]);
-        assert!(world.changes.is_empty());
-        assert!(
-            evaluate_facts(&repo.work(), &world, &derived.facts)
-                .unwrap()
-                .is_empty()
-        );
+        let repo = Repo::new(&[
+            ("config.toml", "retries = 3\n"),
+            ("src/load.rs", "pub fn load() {}\n"),
+        ]);
+        let cited = "pub fn load() { let _ = include_str!(\"../config.toml\"); }\n";
+        for (delta, code, missing, prefix) in [
+            (
+                ("config.toml", "retries = 5\n"),
+                ReasonCode::FileChanged,
+                ReasonCode::FileChanged,
+                "edited file ",
+            ),
+            (
+                ("src/load.rs", cited),
+                ReasonCode::FactBroken,
+                ReasonCode::FactMissing,
+                "",
+            ),
+        ] {
+            let derived = repo.derive(&[(delta.0, Some(delta.1))]);
+            let world = repo.world(&[("config.toml", Some("retries = 4\n"))]);
+            let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+            assert_eq!(codes(&reasons), [code]);
+            assert_eq!(
+                reasons[0].detail,
+                format!("{prefix}config.toml changed since the work started")
+            );
+            let world = repo.world(&[("config.toml", None)]);
+            let reasons = evaluate_facts(&repo.work(), &world, &derived.facts).unwrap();
+            assert_eq!(codes(&reasons), [missing]);
+            assert_eq!(
+                reasons[0].detail,
+                format!("{prefix}config.toml no longer exists")
+            );
+            // Rewritten with identical bytes is not a change.
+            let world = repo.world(&[("config.toml", Some("retries = 3\n"))]);
+            assert!(world.changes.is_empty());
+            assert!(
+                evaluate_facts(&repo.work(), &world, &derived.facts)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

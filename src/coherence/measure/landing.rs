@@ -64,6 +64,7 @@ pub fn capture(
                     delta_sha256: participant.delta_sha256.clone(),
                 },
                 analysis: participant.analysis,
+                names: participant.names,
                 unresolved: participant.unresolved,
                 prior: run
                     .and_then(|run| run.coherence.as_ref()?.validity.as_ref())
@@ -137,7 +138,8 @@ mod tests {
             run_id: run_id.into(),
             delta_sha256: delta.into(),
             analysis: Analysis::Analyzed,
-            unresolved: 0,
+            names: Some(4),
+            unresolved: 1,
         };
         let mut participants = vec![participant("B", "bb"), participant("C", "cc")];
         if let Some(delta) = landed_delta {
@@ -193,5 +195,42 @@ mod tests {
         let unwatched = capture(OwnerView::Unwatched);
         assert_eq!(unwatched.status, LandingStatus::Unwatched);
         assert!(unwatched.detail.is_none() && unwatched.counterparts.is_empty());
+    }
+
+    /// A counterpart says how many names its footprint tried to bind beside
+    /// how many it could not; a view written before that was counted leaves
+    /// it unknown, and the payload then has no such key.
+    #[test]
+    fn a_counterpart_carries_the_names_its_footprint_tried_to_bind() {
+        let patch = b"--- a/x\n+++ b/x\n";
+        let landed = run("A", None);
+        let landing = capture(&landed, AppliedBy::Human, patch, None, view(None), &[]);
+        let counted = &landing.counterparts[0];
+        assert_eq!((counted.names, counted.unresolved), (Some(4), 1));
+        let payload = serde_json::to_value(&landing).unwrap();
+        assert_eq!(payload["counterparts"][0]["names"], 4);
+        assert_eq!(payload["counterparts"][0]["unresolved"], 1);
+
+        let old: Projection = serde_json::from_value(serde_json::json!({
+            "version": 1, "computed_at": "2026-10-06T09:00:00Z", "edges": [],
+            "participants": [{"run_id": "B", "delta_sha256": "bb",
+                "analysis": "analyzed", "unresolved": 2}],
+        }))
+        .unwrap();
+        let landing = capture(
+            &landed,
+            AppliedBy::Human,
+            patch,
+            None,
+            OwnerView::Watched(old),
+            &[],
+        );
+        let unknown = &landing.counterparts[0];
+        assert_eq!((unknown.names, unknown.unresolved), (None, 2));
+        let payload = serde_json::to_value(&landing).unwrap();
+        assert!(
+            payload["counterparts"][0].get("names").is_none(),
+            "{payload}"
+        );
     }
 }

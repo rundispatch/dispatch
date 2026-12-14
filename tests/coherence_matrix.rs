@@ -2725,6 +2725,706 @@ fn scenario_matrix_reports_and_enforces_gates() {
 }
 
 // ---------------------------------------------------------------------------
+// A file the work edits without symbol support: `file_changed`
+
+/// Twenty numbered lines, `edits` replacing some: an edit near one end still
+/// applies to the file edited near the other.
+fn doc(edits: &[(usize, &str)]) -> String {
+    (1..=20)
+        .map(|n| match edits.iter().find(|(at, _)| *at == n) {
+            Some((_, line)) => format!("{line}\n"),
+            None => format!("line {n}\n"),
+        })
+        .collect()
+}
+
+const WORK_LINE: (usize, &str) = (2, "line 2, the work's");
+const ROOT_LINE: (usize, &str) = (19, "line 19, the root's");
+
+/// `sh <script> <dir> <path>`: one more run in `<dir>/count`, and a copy of
+/// the `<path>` it saw as `<dir>/seen-<run>`.
+const RECORD: &str = "n=$(cat \"$1/count\" 2>/dev/null || echo 0); n=$((n+1)); \
+                      echo $n > \"$1/count\"; cp \"$2\" \"$1/seen-$n\"\n";
+
+/// A Git root, and linked worktrees whose Work is attached and finished as an
+/// agent Dispatch did not launch would leave it. `{record}` in the
+/// configuration is a check that keeps a copy of the file named after it.
+struct Attached {
+    _temp: TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    seen: PathBuf,
+}
+
+impl Attached {
+    fn new(files: &[(&str, &str)], config: &str) -> Result<Self> {
+        let temp = TempDir::new()?;
+        let base = fs::canonicalize(temp.path())?;
+        let script = base.join("record.sh");
+        fs::write(&script, RECORD)?;
+        let seen = base.join("seen");
+        fs::create_dir(&seen)?;
+        let record = format!("sh {} {}", script.display(), seen.display());
+        let root = base.join("root");
+        for (path, contents) in files {
+            write_file(&root.join(path), contents)?;
+        }
+        write_file(
+            &root.join("dispatch.yml"),
+            &config.replace("{record}", &record),
+        )?;
+        commit_all(&root)?;
+        Ok(Self {
+            root,
+            state: base.join("state"),
+            seen,
+            _temp: temp,
+        })
+    }
+
+    fn dispatch(&self, args: &[&str]) -> Result<std::process::Output> {
+        Ok(cargo_bin_cmd!("dispatch")
+            .arg("--state-dir")
+            .arg(&self.state)
+            .current_dir(&self.root)
+            .args(args)
+            .output()?)
+    }
+
+    fn ok(&self, args: &[&str]) -> Result<String> {
+        let output = self.dispatch(args)?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// The refusal of `args`: it must fail, and what it says on stderr.
+    fn refused(&self, args: &[&str]) -> Result<String> {
+        let output = self.dispatch(args)?;
+        ensure!(
+            !output.status.success(),
+            "{args:?} succeeded: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    fn json(&self, args: &[&str]) -> Result<Value> {
+        Ok(serde_json::from_str(&self.ok(args)?)?)
+    }
+
+    /// Work in the worktree `name`, attached with `attach`'s extra flags,
+    /// that writes `edits` and finishes.
+    fn finished(&self, name: &str, flags: &[&str], edits: &[(&str, &str)]) -> Result<String> {
+        let workspace = self.root.with_file_name(name);
+        git(
+            &self.root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                name,
+                workspace.to_str().unwrap(),
+            ],
+        )?;
+        let mut attach = vec![
+            "attach",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--root",
+            self.root.to_str().unwrap(),
+        ];
+        attach.extend_from_slice(flags);
+        let id = self
+            .ok(&attach)?
+            .lines()
+            .find_map(|line| line.strip_prefix("ATTACHED "))
+            .context("attach prints ATTACHED <id>")?
+            .to_owned();
+        for (path, contents) in edits {
+            write_file(&workspace.join(path), contents)?;
+        }
+        self.ok(&["finish", &id])?;
+        Ok(id)
+    }
+
+    /// Someone else's change lands in the root, committed.
+    fn land(&self, edits: &[(&str, &str)]) -> Result<()> {
+        for (path, contents) in edits {
+            write_file(&self.root.join(path), contents)?;
+        }
+        git(&self.root, &["commit", "--quiet", "-am", "someone else"])
+    }
+
+    fn read(&self, path: &str) -> Result<String> {
+        Ok(fs::read_to_string(self.root.join(path))?)
+    }
+
+    /// The file the recording check saw on its last run.
+    fn last_seen(&self) -> Result<String> {
+        let count = fs::read_to_string(self.seen.join("count"))?;
+        Ok(fs::read_to_string(
+            self.seen.join(format!("seen-{}", count.trim())),
+        )?)
+    }
+
+    fn metadata(&self, id: &str) -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            self.state.join("runs").join(id).join("metadata.json"),
+        )?)?)
+    }
+
+    fn events(&self, id: &str, kind: &str) -> Result<Vec<Value>> {
+        let db = rusqlite::Connection::open(self.state.join("dispatch.db"))?;
+        let mut statement = db.prepare(
+            "SELECT payload_json FROM events WHERE run_id = ?1 AND event_type = ?2 ORDER BY sequence",
+        )?;
+        let payloads = statement
+            .query_map([id, kind], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(payloads
+            .iter()
+            .map(|payload| serde_json::from_str(payload))
+            .collect::<serde_json::Result<_>>()?)
+    }
+
+    fn digest(&self, id: &str) -> Result<String> {
+        let patch = fs::read(self.state.join("runs").join(id).join("delta.patch"))?;
+        Ok(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&patch)))
+    }
+
+    /// `propose_landing` through `dispatch mcp`, as an orchestrating agent
+    /// asks it: one `initialize`, then the call, over a pipe.
+    fn propose_landing(&self) -> Result<Value> {
+        use std::io::{BufRead, BufReader, Write};
+        let mut mcp = Command::new(assert_cmd::cargo_bin!("dispatch"))
+            .arg("--state-dir")
+            .arg(&self.state)
+            .arg("mcp")
+            .current_dir(&self.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let mut stdin = mcp.stdin.take().context("stdin is piped")?;
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                              "clientInfo": {"name": "test", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "propose_landing", "arguments": {}}}),
+        ] {
+            writeln!(stdin, "{message}")?;
+        }
+        let stdout = BufReader::new(mcp.stdout.take().context("stdout is piped")?);
+        let mut answer = None;
+        for line in stdout.lines() {
+            let message: Value = serde_json::from_str(&line?)?;
+            if message["id"] == 2 {
+                answer = Some(message);
+                break;
+            }
+        }
+        drop(stdin);
+        mcp.wait()?;
+        let answer = answer.context("dispatch mcp answered no propose_landing")?;
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .with_context(|| format!("{answer}"))?;
+        Ok(serde_json::from_str(text)?)
+    }
+
+    fn auto_apply(&self, id: &str) -> Result<dispatch::orchestrator::ApplyOutcome> {
+        dispatch::orchestrator::auto_apply(
+            &dispatch::state::State {
+                root: self.state.clone(),
+            },
+            id,
+        )
+    }
+}
+
+fn codes(validity: &Value) -> Vec<&str> {
+    validity["reasons"]
+        .as_array()
+        .map(|reasons| reasons.iter().filter_map(|r| r["code"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// The work and the root change one file without symbol support in lines
+/// apart: CONTINUE `file_changed`, for the merged checks to decide.
+/// Automatic application holds it for a person, quietly, and the person lands
+/// the tree the checks verified.
+#[test]
+fn disjoint_edits_of_an_unsupported_file_continue_and_a_person_lands_them() -> Result<()> {
+    for path in ["README.md", "web/app.ts"] {
+        let f = Attached::new(
+            &[(path, &doc(&[]))],
+            &format!("checks:\n  verify:\n    - {{record}} {path}\n"),
+        )?;
+        let id = f.finished(
+            "wt",
+            &["--allow-unsafe-local"],
+            &[(path, &doc(&[WORK_LINE]))],
+        )?;
+        f.land(&[(path, &doc(&[ROOT_LINE]))])?;
+
+        let check = f.json(&["check", &id, "--json"])?;
+        assert_eq!(check["validity"]["decision"], "continue", "{check}");
+        assert_eq!(
+            check["validity"]["reasons"],
+            json!([{
+                "code": "file_changed",
+                "fact_id": check["validity"]["reasons"][0]["fact_id"],
+                "path": path,
+                "detail": format!("edited file {path} changed since the work started"),
+            }]),
+            "{check}"
+        );
+        let text = f.ok(&["check", &id])?;
+        assert!(
+            text.contains(&format!(
+                "\n  file_changed: edited file {path} changed since the work started\n\
+                 At accept: merged checks will run"
+            )),
+            "{text}"
+        );
+
+        // The merged checks pass, and still nothing lands by itself.
+        let outcome = f.auto_apply(&id)?;
+        let dispatch::orchestrator::ApplyOutcome::Blocked { reason, validity } = &outcome else {
+            panic!("{path}: held, not {outcome:?}");
+        };
+        assert_eq!(reason, "file_changed_requires_review");
+        let validity = validity.as_ref().context("the verdict it held")?;
+        assert_eq!(validity.decision, Decision::Continue);
+        assert_eq!(validity.analysis, dispatch::AnalysisLevel::Integration);
+        assert_eq!(f.read(path)?, doc(&[ROOT_LINE]));
+        let metadata = f.metadata(&id)?;
+        assert_eq!(metadata["outcome"]["application"], "held_for_review");
+        assert_eq!(metadata["outcome"]["review"], "pending");
+        assert!(
+            f.ok(&["status", &id])?.contains("Status           held\n"),
+            "{path}"
+        );
+        // Quiet: nothing retries it.
+        assert!(
+            matches!(f.auto_apply(&id)?, dispatch::orchestrator::ApplyOutcome::Skipped { reason } if reason == "not_ready")
+        );
+        assert_eq!(f.events(&id, "auto_apply.blocked")?.len(), 1);
+
+        let merged = doc(&[WORK_LINE, ROOT_LINE]);
+        f.ok(&["accept", &id, "--expect", &f.digest(&id)?])?;
+        assert_eq!(f.last_seen()?, merged, "{path}");
+        assert_eq!(f.read(path)?, merged, "{path}");
+        let metadata = f.metadata(&id)?;
+        assert_eq!(metadata["outcome"]["application"], "applied");
+        assert_eq!(metadata["outcome"]["applied_by"], "human");
+        assert_eq!(metadata["outcome"]["review"], "accepted");
+    }
+    Ok(())
+}
+
+/// The same edits with merged checks that fail: REFRESH
+/// `integration_check_failed`, the source and the review unchanged, and the
+/// next `check` still says so.
+#[test]
+fn disjoint_edits_refresh_when_the_merged_checks_fail() -> Result<()> {
+    let f = Attached::new(
+        &[("README.md", &doc(&[]))],
+        "checks:\n  verify:\n    - \"! grep -q root README.md\"\n",
+    )?;
+    let id = f.finished(
+        "wt",
+        &["--allow-unsafe-local"],
+        &[("README.md", &doc(&[WORK_LINE]))],
+    )?;
+    f.land(&[("README.md", &doc(&[ROOT_LINE]))])?;
+
+    let refused = f.refused(&["accept", &id])?;
+
+    assert!(
+        refused.contains("check `! grep -q root README.md` failed (exit 1)"),
+        "{refused}"
+    );
+    assert_eq!(f.read("README.md")?, doc(&[ROOT_LINE]));
+    assert_eq!(f.metadata(&id)?["outcome"]["review"], "pending");
+    let check = f.json(&["check", &id, "--json"])?;
+    assert_eq!(check["validity"]["decision"], "refresh", "{check}");
+    assert_eq!(
+        codes(&check["validity"]),
+        ["file_changed", "integration_check_failed"]
+    );
+    Ok(())
+}
+
+/// Merged checks that cannot pass refuse the result with the reason they
+/// cannot, and an override cannot stand in for the pass it lacks.
+#[test]
+fn a_file_changed_without_merged_checks_is_refused_with_why_even_overridden() -> Result<()> {
+    let verify = "checks:\n  verify: ['true']\n";
+    let cases: [(&str, String, &[&str], &str, &str); 4] = [
+        (
+            "absent",
+            String::new(),
+            &["--allow-unsafe-local"],
+            "merged checks cannot run — no checks are configured (checks.verify is empty)",
+            "none ran",
+        ),
+        (
+            "disabled",
+            format!("{verify}coherence:\n  integration_checks: false\n"),
+            &["--allow-unsafe-local"],
+            "merged checks cannot run — they are turned off (coherence.integration_checks: false)",
+            "none ran",
+        ),
+        (
+            "unauthorized",
+            String::new(),
+            &[],
+            "merged checks cannot run — this Work has no recorded permission to run commands on the host (--allow-unsafe-local)",
+            "none ran",
+        ),
+        (
+            "unable to start",
+            verify.to_owned(),
+            &["--allow-unsafe-local"],
+            "integration checks could not run: failed to build the merged check workspace",
+            "The override was refused: it needs the checks to pass on the merged tree, and they did not.",
+        ),
+    ];
+    for (name, config, flags, why, overridden) in cases {
+        let f = Attached::new(&[("README.md", &doc(&[]))], &config)?;
+        let id = f.finished("wt", flags, &[("README.md", &doc(&[WORK_LINE]))])?;
+        f.land(&[("README.md", &doc(&[ROOT_LINE]))])?;
+        if name == "unauthorized" {
+            // Checks granted after the fact to Work that never recorded the
+            // acknowledgement: accept must not run them.
+            let snapshot = f.state.join("runs").join(&id).join("config.snapshot.yml");
+            let text = fs::read_to_string(&snapshot)?;
+            ensure!(text.contains("verify: []"), "{text}");
+            fs::write(&snapshot, text.replace("verify: []", "verify:\n  - 'true'"))?;
+        }
+        if name == "unable to start" {
+            // Where the merged tree is built is not a directory.
+            let workspaces = f.state.join("check-workspaces");
+            if workspaces.exists() {
+                fs::remove_dir_all(&workspaces)?;
+            }
+            fs::write(&workspaces, "")?;
+        }
+
+        let refused = f.refused(&["accept", &id])?;
+        assert!(refused.contains(why), "{name}: {refused}");
+        let refused = f.refused(&[
+            "accept",
+            &id,
+            "--despite-refresh",
+            "--explanation",
+            "I read it",
+        ])?;
+        assert!(
+            refused.contains(why) && refused.contains(overridden),
+            "{name}: {refused}"
+        );
+
+        assert_eq!(f.read("README.md")?, doc(&[ROOT_LINE]), "{name}");
+        let metadata = f.metadata(&id)?;
+        assert_eq!(metadata["outcome"]["review"], "pending", "{name}");
+        assert_ne!(metadata["outcome"]["application"], "applied", "{name}");
+        assert!(f.events(&id, "coherence.overridden")?.is_empty(), "{name}");
+        let check = f.json(&["check", &id, "--json"])?;
+        assert_eq!(check["validity"]["decision"], "refresh", "{name}: {check}");
+    }
+    Ok(())
+}
+
+/// A batch leaves out a result whose merged checks cannot run, with why.
+#[test]
+fn a_batch_leaves_out_a_file_changed_whose_merged_checks_cannot_run() -> Result<()> {
+    let f = Attached::new(
+        &[("a.md", &doc(&[])), ("b.md", &doc(&[]))],
+        "checks:\n  verify: ['true']\ncoherence:\n  integration_checks: false\n",
+    )?;
+    let a = f.finished(
+        "wa",
+        &["--allow-unsafe-local"],
+        &[("a.md", &doc(&[WORK_LINE]))],
+    )?;
+    let b = f.finished(
+        "wb",
+        &["--allow-unsafe-local"],
+        &[("b.md", &doc(&[WORK_LINE]))],
+    )?;
+    f.land(&[("a.md", &doc(&[ROOT_LINE])), ("b.md", &doc(&[ROOT_LINE]))])?;
+
+    let output = f.dispatch(&["accept"])?;
+
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.matches("merged checks cannot run — they are turned off")
+            .count()
+            >= 2,
+        "{said}"
+    );
+    for (id, path) in [(&a, "a.md"), (&b, "b.md")] {
+        assert_eq!(f.read(path)?, doc(&[ROOT_LINE]));
+        assert_eq!(f.metadata(id)?["outcome"]["review"], "pending");
+    }
+    Ok(())
+}
+
+/// Edits Git cannot merge stay `patch_conflict`, and an identical edit
+/// already in the source stays STOP.
+#[test]
+fn overlapping_edits_of_a_markdown_file_conflict_and_an_applied_one_stops() -> Result<()> {
+    for (root_line, decision, code) in [
+        ((2, "line 2, the root's"), "refresh", "patch_conflict"),
+        (WORK_LINE, "stop", "already_applied"),
+    ] {
+        let f = Attached::new(&[("README.md", &doc(&[]))], "checks:\n  verify: ['true']\n")?;
+        let id = f.finished(
+            "wt",
+            &["--allow-unsafe-local"],
+            &[("README.md", &doc(&[WORK_LINE]))],
+        )?;
+        f.land(&[("README.md", &doc(&[root_line]))])?;
+        let check = f.json(&["check", &id, "--json"])?;
+        assert_eq!(check["validity"]["decision"], decision, "{check}");
+        assert_eq!(codes(&check["validity"]), [code], "{check}");
+    }
+    Ok(())
+}
+
+/// A file the work edits, and a clean 3-way merge from S0: CONTINUE until the
+/// merged checks decide, and what lands is the tree they verified.
+#[test]
+fn a_file_changed_merged_3_way_lands_the_tree_the_merged_checks_verified() -> Result<()> {
+    let f = Attached::new(
+        &[("README.md", &doc(&[]))],
+        "checks:\n  verify:\n    - {record} README.md\n",
+    )?;
+    let id = f.finished(
+        "wt",
+        &["--allow-unsafe-local"],
+        &[("README.md", &doc(&[(10, "line 10, the work's")]))],
+    )?;
+    // A context line of the work's hunk: Δ no longer applies as it is.
+    f.land(&[("README.md", &doc(&[(8, "line 8, the root's")]))])?;
+
+    let check = f.json(&["check", &id, "--json"])?;
+    assert_eq!(check["validity"]["decision"], "continue", "{check}");
+    assert_eq!(
+        codes(&check["validity"]),
+        ["file_changed", "merged_three_way"]
+    );
+    let accepted = f.ok(&["accept", &id, "--expect", &f.digest(&id)?])?;
+    let merged = doc(&[(8, "line 8, the root's"), (10, "line 10, the work's")]);
+    assert!(accepted.contains("Merged 3-way from S0"), "{accepted}");
+    assert_eq!(f.last_seen()?, merged);
+    assert_eq!(f.read("README.md")?, merged);
+    Ok(())
+}
+
+/// A supported baseline that does not parse keeps its strong file fact: the
+/// same disjoint edits refresh.
+#[test]
+fn a_supported_baseline_that_does_not_parse_stays_strong() -> Result<()> {
+    let broken = doc(&[(1, "pub fn a( {")]);
+    let ctx = build(
+        true,
+        &[("src/broken.rs", &broken)],
+        &[],
+        &[("src/broken.rs", &doc(&[(1, "pub fn a( {"), WORK_LINE]))],
+        &[Op::Write(
+            "src/broken.rs",
+            &doc(&[(1, "pub fn a( {"), ROOT_LINE]),
+        )],
+    )?;
+    let verdict = verdict(&ctx)?;
+    assert_eq!(verdict.decision, Refresh);
+    assert_eq!(verdict.reason, "FactBroken");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Twenty reasons: what accept found stays what `check` shows
+
+/// `count` weak facts that changed underneath, all `file_changed` (files the
+/// work edits, the root edits them lines apart) or all `mention_changed`
+/// (files the work names in Markdown, the pinned reproducer's `before` and
+/// `after`), and merged checks that fail on the first of them. With `strong`,
+/// the work's Rust code names `zz.json` as well, which also changes.
+fn weak_hits(code: &str, count: usize, strong: bool) -> Result<(Attached, String)> {
+    let edited = code == "file_changed";
+    let names: Vec<String> = (0..count).map(|n| format!("file{n:02}.txt")).collect();
+    let (s0, moved, check) = if edited {
+        (doc(&[]), doc(&[ROOT_LINE]), "grep -qx 'line 19' file00.txt")
+    } else {
+        (
+            "before\n".to_owned(),
+            "after\n".to_owned(),
+            "grep -q before file00.txt",
+        )
+    };
+    let mut files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), s0.as_str())).collect();
+    files.extend([
+        ("NOTES.md", "notes\n"),
+        ("src/lib.rs", "pub fn load() {}\n"),
+        ("zz.json", "{}\n"),
+    ]);
+    let f = Attached::new(&files, &format!("checks:\n  verify:\n    - {check}\n"))?;
+    let work = doc(&[WORK_LINE]);
+    let notes = format!("notes\n{}\n", names.join("\n"));
+    let mut edits: Vec<(&str, &str)> = if edited {
+        names.iter().map(|n| (n.as_str(), work.as_str())).collect()
+    } else {
+        vec![("NOTES.md", notes.as_str())]
+    };
+    if strong {
+        edits.push((
+            "src/lib.rs",
+            "pub fn load() { let _ = include_str!(\"../zz.json\"); }\n",
+        ));
+    }
+    let id = f.finished("wt", &["--allow-unsafe-local"], &edits)?;
+    let mut land: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), moved.as_str())).collect();
+    land.push(("zz.json", "{\"moved\": true}\n"));
+    f.land(&land)?;
+    Ok((f, id))
+}
+
+/// The 0.6.0 reproducer and its neighbours: however many weak facts changed,
+/// a refused accept's merged-check failure stays among the reasons, so
+/// `check` and `status` keep the REFRESH on that world, and a new accept
+/// evaluates afresh.
+#[test]
+fn a_merged_check_failure_behind_many_weak_facts_stays_the_verdict() -> Result<()> {
+    for (code, count) in [
+        ("mention_changed", 2),
+        ("mention_changed", 20),
+        ("mention_changed", 21),
+        ("file_changed", 20),
+        ("file_changed", 21),
+    ] {
+        let (f, id) = weak_hits(code, count, false)?;
+        let before = f.json(&["check", &id, "--json"])?;
+        assert_eq!(before["validity"]["decision"], "continue", "{code} {count}");
+
+        let refused = f.refused(&["accept", &id])?;
+
+        assert!(refused.contains("file00.txt` failed (exit 1)"), "{refused}");
+        let check = f.json(&["check", &id, "--json"])?;
+        let validity = &check["validity"];
+        assert_eq!(validity["decision"], "refresh", "{code} {count}: {check}");
+        let found = codes(validity);
+        assert_eq!(found.len(), (count + 1).min(20), "{found:?}");
+        assert_eq!(found.last(), Some(&"integration_check_failed"));
+        assert!(
+            found[..found.len() - 1].iter().all(|c| *c == code),
+            "{found:?}"
+        );
+        let status = f.json(&["status", &id, "--json"])?;
+        assert_eq!(status["coherence"]["decision"], "refresh", "{status}");
+        // The lone landing proposal judges it as `check` does: not landable.
+        let proposal = f.propose_landing()?;
+        let [alone] = &proposal["left_out"].as_array().context("left_out")?[..] else {
+            panic!("{code} {count}: one result, left out: {proposal}");
+        };
+        assert_eq!(alone["id"], id.as_str(), "{proposal}");
+        assert_eq!(alone["decision"], "refresh", "{code} {count}: {proposal}");
+        assert!(
+            alone["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("integration_check_failed: ")))),
+            "{code} {count}: {proposal}"
+        );
+        assert!(
+            alone["accept"].is_null() && proposal["accept"].is_null(),
+            "{proposal}"
+        );
+        assert_eq!(f.metadata(&id)?["outcome"]["review"], "pending");
+
+        // A new accept runs the checks again, on the source as it is now.
+        let s0 = if code == "file_changed" {
+            doc(&[])
+        } else {
+            "before\n".to_owned()
+        };
+        f.land(&[("file00.txt", &s0)])?;
+        f.ok(&["accept", &id])?;
+        assert_eq!(f.metadata(&id)?["outcome"]["application"], "applied");
+    }
+    Ok(())
+}
+
+/// A strong fact among many weak ones refuses before the merged checks. An
+/// override runs them, and what they found, a failure or a failure to start,
+/// stays among the reasons kept and is what `check` shows next.
+#[test]
+fn an_override_keeps_what_the_merged_checks_found_among_many_reasons() -> Result<()> {
+    for (start, said) in [
+        (true, "file00.txt` failed (exit 1)"),
+        (
+            false,
+            "integration checks could not run: failed to build the merged check workspace",
+        ),
+    ] {
+        let (f, id) = weak_hits("mention_changed", 21, true)?;
+        let check = f.json(&["check", &id, "--json"])?;
+        assert_eq!(check["validity"]["decision"], "refresh", "{check}");
+        assert_eq!(codes(&check["validity"]).len(), 20, "{check}");
+        assert_eq!(codes(&check["validity"])[0], "fact_broken", "{check}");
+        let refused = f.refused(&["accept", &id])?;
+        assert!(refused.contains("Merged checks: not run"), "{refused}");
+        if !start {
+            // Where the merged tree is built is not a directory.
+            let workspaces = f.state.join("check-workspaces");
+            if workspaces.exists() {
+                fs::remove_dir_all(&workspaces)?;
+            }
+            fs::write(&workspaces, "")?;
+        }
+
+        let refused = f.refused(&["accept", &id, "--despite-refresh", "--explanation", "read"])?;
+
+        assert!(refused.contains(said), "{refused}");
+        assert!(
+            refused.contains("The override was refused: it needs the checks to pass"),
+            "{refused}"
+        );
+        let check = f.json(&["check", &id, "--json"])?;
+        let found = codes(&check["validity"]);
+        assert_eq!(found.len(), 20, "{check}");
+        assert_eq!(found[0], "fact_broken");
+        assert_eq!(
+            found.last(),
+            Some(if start {
+                &"integration_check_failed"
+            } else {
+                &"analysis_uncertain"
+            })
+        );
+        assert_eq!(f.metadata(&id)?["outcome"]["review"], "pending");
+        assert!(f.events(&id, "coherence.overridden")?.is_empty());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Performance report (run with `cargo test --test coherence_matrix -- --ignored --nocapture`)
 
 #[test]

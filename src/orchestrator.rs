@@ -3040,6 +3040,11 @@ pub(crate) fn work_line(run: &RunRecord, validity: Option<&crate::Validity>) -> 
         match run.outcome.application {
             ApplicationState::Applied => "applied",
             ApplicationState::BlockedBySourceDrift | ApplicationState::Failed => "blocked",
+            ApplicationState::HeldForReview if run.outcome.review == ReviewState::Rejected => {
+                "rejected"
+            }
+            // Automatic application held it: an edited file changed.
+            ApplicationState::HeldForReview => "held",
             ApplicationState::NotApplied if run.outcome.work_result != WorkResult::Ready => {
                 "finished"
             }
@@ -4229,6 +4234,14 @@ mod tests {
         let stale = work_line(&run, Some(&validity_with(Decision::Refresh, 1)));
         assert_eq!((stale.verdict, stale.state), ("REFRESH", "blocked"));
         assert!(stale.reason.is_some());
+
+        // Held for a person by automatic application, until they decide.
+        run.outcome.application = ApplicationState::HeldForReview;
+        let held = work_line(&run, Some(&validity_with(Decision::Continue, 1)));
+        assert_eq!((held.verdict, held.state), ("CONTINUE", "held"));
+        run.outcome.review = ReviewState::Rejected;
+        assert_eq!(work_line(&run, None).state, "rejected");
+        run.outcome.review = ReviewState::Pending;
 
         run.outcome.application = ApplicationState::Applied;
         run.outcome.applied_by = Some(AppliedBy::AutoApply);

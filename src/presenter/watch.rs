@@ -558,6 +558,12 @@ fn next(
             "Its checks failed. d review the output, then a accept or r reject.".into(),
             vec![REVIEW, ACCEPT, REJECT],
         ),
+        "held" => (
+            format!(
+                "Held for you: an edited file changed underneath it. a accept: runs your checks on the merged result, then applies it to {root}."
+            ),
+            vec![ACCEPT, REVIEW, REJECT],
+        ),
         _ if line.verdict == "CONTINUE" && integration && !commands.is_empty() => (
             format!(
                 "a accept: runs your checks on the merged result, then applies it to {root}."
@@ -2313,6 +2319,8 @@ mod tests {
         applied.outcome.applied_by = Some(crate::AppliedBy::Human);
         let mut rejected = ready(run(id, "t", 1), None);
         rejected.outcome.review = ReviewState::Rejected;
+        let mut held = ready(run(id, "t", 1), Some((Decision::Continue, true)));
+        held.outcome.application = ApplicationState::HeldForReview;
         let mut closed = ready(run(id, "t", 1), Some((Decision::Stop, true)));
         closed.outcome.review = ReviewState::NotRequested;
         closed.outcome.closed = Some(crate::Closure {
@@ -2356,6 +2364,13 @@ mod tests {
                 "ready",
                 "not checked",
                 "a accept: Dispatch checks it against the source first.",
+                &[ACCEPT, REVIEW, REJECT],
+            ),
+            (
+                held,
+                "held",
+                "CONTINUE",
+                "Held for you: an edited file changed underneath it. a accept: runs your checks on the merged result, then applies it to tinyauth.",
                 &[ACCEPT, REVIEW, REJECT],
             ),
             (
@@ -3545,6 +3560,7 @@ mod tests {
             run_id: run.id.clone(),
             delta_sha256: String::new(),
             analysis: Analysis::Analyzed,
+            names: None,
             unresolved: 0,
         };
         Projection {

@@ -126,6 +126,9 @@ pub fn label(run: &RunRecord, event: Option<&EventRecord>) -> &'static str {
     if o.application == ApplicationState::BlockedBySourceDrift {
         return "Application blocked: source changed";
     }
+    if o.application == ApplicationState::HeldForReview && o.review == ReviewState::Pending {
+        return "Held for review: an edited file changed";
+    }
     if o.application == ApplicationState::Failed {
         return "Application failed";
     }
@@ -2087,6 +2090,11 @@ async fn auto_apply_goal(
         }
         ApplyOutcome::Blocked { reason, validity } => {
             let notice = match &validity {
+                // Nothing refused it: an edited file changed, and only a
+                // person lands that.
+                Some(validity) if run.outcome.application == ApplicationState::HeldForReview => {
+                    format!("Held for review: {}", coherence_text(validity))
+                }
                 Some(validity) => format!("Auto-apply blocked: {}", coherence_text(validity)),
                 None => format!("Auto-apply blocked: {reason}"),
             };
@@ -2307,6 +2315,10 @@ mod tests {
         }
         r.outcome.application = ApplicationState::BlockedBySourceDrift;
         assert_eq!(label(&r, None), "Application blocked: source changed");
+        r.outcome.application = ApplicationState::HeldForReview;
+        assert_eq!(label(&r, None), "Held for review: an edited file changed");
+        r.outcome.review = ReviewState::Rejected;
+        assert_eq!(label(&r, None), "Rejected");
     }
 
     fn attachment() -> AttachmentRecord {
