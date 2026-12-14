@@ -1,7 +1,9 @@
 //! Acceptance against a source that moved after the run's snapshot: harmless
 //! drift no longer blocks apply, invalidating drift still does, and strict mode
-//! keeps the old any-drift refusal. Uses the built-in `fake-good` harness, which
-//! creates one empty file, `dispatch-fake-good.txt`.
+//! keeps the old any-drift refusal. Also what a bare accept off a terminal
+//! shows, and what a landing, by a person or automatically, records of the
+//! checks it landed on. Uses the built-in `fake-good` harness, which creates
+//! one empty file, `dispatch-fake-good.txt`.
 #![cfg(unix)]
 
 use std::{

@@ -1161,8 +1161,8 @@ pub fn auto_apply(state: &State, run_id: &str) -> Result<ApplyOutcome> {
     let mut retried = false;
     loop {
         let decided = decide(&run, &candidate_label, &run_dir, &source_lock)?;
-        // Each attempted verification is recorded once, as accept records
-        // its own, an attempt the fence below sends round again too.
+        // Each attempt's merged checks are recorded once, as accept records
+        // its own, also those of an attempt the fence below discards.
         if let Some(ran) = decided.checks().and_then(MergedChecks::ran) {
             let database = Database::open(state.db_path())?;
             let (kind, payload) = ran.event("auto_apply", &delta);

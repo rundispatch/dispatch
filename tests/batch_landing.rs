@@ -2,7 +2,9 @@
 //! Git project wait for review. The fixture is a Git repository (`root`) with
 //! real Rust declarations, so footprints, edges and verdicts are real; each
 //! piece of Work is a linked worktree attached as foreign work that the test
-//! edits directly, playing an agent Dispatch did not launch.
+//! edits directly, playing an agent Dispatch did not launch. The same fixture
+//! covers what accept with no id does with one result, and what every kind of
+//! landing records, read by `docs/queries/file-changed.sql`.
 #![cfg(unix)]
 
 use std::{

@@ -1198,6 +1198,7 @@ mod tests {
                     "its verdict could not be judged against the source now",
                     "its own checks failed",
                     "it cannot be applied",
+                    "its Δ cannot be read",
                     "The worktree is gone; nothing was kept.",
                 ],
                 "accept": null,
