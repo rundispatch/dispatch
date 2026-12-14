@@ -1774,6 +1774,14 @@ fn propose_landing_is_the_batch_accept_proposes_and_records_nothing() {
     mcp.close();
 }
 
+/// The command that lands `id` alone: its accept, with the digest of its
+/// frozen Δ.
+fn lands_alone(p: &Project, id: &str) -> String {
+    let delta = fs::read(p.state.join("runs").join(id).join("delta.patch")).unwrap();
+    let digest = hex::encode(Sha256::digest(delta));
+    format!("dispatch accept {id} --expect {}", &digest[..12])
+}
+
 #[test]
 fn propose_landing_with_one_result_is_its_accept() {
     let p = Project::new(&[]);
@@ -1790,10 +1798,13 @@ fn propose_landing_with_one_result_is_its_accept() {
     assert_eq!(one["batch"], Value::Null);
     assert_eq!(one["members"][0]["id"], id, "{one}");
     assert_eq!(one["left_out"], json!([]));
-    assert_eq!(one["accept"], format!("dispatch accept {id}"));
+    assert_eq!(one["accept"], lands_alone(&p, &id));
     mcp.close();
     assert_eq!(p.of("batch.proposed"), 0);
-    p.ok(&["accept", &id]);
+    // The command it gives is what the person types.
+    let command = one["accept"].as_str().unwrap();
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    p.ok(&args);
     assert_eq!(p.run(&id)["outcome"]["application"], "applied");
 }
 
@@ -1857,7 +1868,7 @@ fn propose_landing_gives_its_own_accept_to_a_result_that_lands_alone() {
     };
     assert_eq!(left_out.len(), 2, "{proposal}");
     assert_eq!(left(&ready)["decision"], "continue");
-    assert_eq!(left(&ready)["accept"], format!("dispatch accept {ready}"));
+    assert_eq!(left(&ready)["accept"], lands_alone(&p, &ready));
     assert_eq!(left(&stale)["decision"], "refresh");
     assert_eq!(left(&stale)["accept"], Value::Null);
     let note = proposal["note"].as_str().unwrap();
@@ -1905,7 +1916,7 @@ fn propose_landing_says_which_results_own_checks_failed() {
             .unwrap_or_else(|| panic!("{id} in {proposal}"))
     };
     assert_eq!(left(&ready)["reasons"], json!([]), "{proposal}");
-    assert_eq!(left(&ready)["accept"], format!("dispatch accept {ready}"));
+    assert_eq!(left(&ready)["accept"], lands_alone(&p, &ready));
     for id in &failed {
         assert_eq!(left(id)["decision"], "continue", "{proposal}");
         assert_eq!(

@@ -294,6 +294,60 @@ impl Project {
         let key = hex::encode(Sha256::digest(self.root.to_string_lossy().as_bytes()));
         self.state.join("locks").join(format!("source-{key}.lock"))
     }
+
+    /// The only `result.applied` of `id`.
+    fn applied(&self, id: &str) -> Value {
+        let applied: Vec<Value> = self
+            .of("result.applied")
+            .into_iter()
+            .filter(|(run, _)| run == id)
+            .map(|(_, payload)| payload)
+            .collect();
+        assert_eq!(applied.len(), 1, "{id}: {applied:?}");
+        applied[0].clone()
+    }
+
+    /// `docs/queries/file-changed.sql` on the state, read-only: each result
+    /// set's rows, every value as text (`NULL` for SQL NULL).
+    fn file_changed(&self) -> Vec<Vec<Vec<String>>> {
+        use rusqlite::{Batch, OpenFlags, fallible_iterator::FallibleIterator, types::Value};
+        let connection = rusqlite::Connection::open_with_flags(
+            self.state.join("dispatch.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut batch = Batch::new(
+            &connection,
+            include_str!("../docs/queries/file-changed.sql"),
+        );
+        let mut sets = Vec::new();
+        while let Some(mut statement) = batch.next().unwrap() {
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|i| {
+                            Ok(match row.get::<_, Value>(i)? {
+                                Value::Null => "NULL".to_owned(),
+                                Value::Integer(n) => n.to_string(),
+                                Value::Text(text) => text,
+                                other => panic!("unexpected {other:?}"),
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            sets.push(rows);
+        }
+        sets
+    }
+}
+
+/// `line`, as a row of the query: its values separated by whitespace.
+fn row(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
 }
 
 impl Drop for Project {
@@ -479,6 +533,15 @@ fn independent_results_land_together_on_one_check_run() {
         assert_eq!(kinds(id), kinds(&single), "{id}");
         assert_eq!(outcome(id), outcome(&single), "{id}");
     }
+    // What landed instead of each Δ is the batch's one patch, as a 3-way
+    // landing records its own.
+    let batch_only = [
+        "batch",
+        "landed_patch",
+        "landed_digest",
+        "confirmed",
+        "unconfirmed",
+    ];
     for kind in landing_kinds {
         let single_keys: Vec<String> = p
             .of(kind)
@@ -492,13 +555,47 @@ fn independent_results_land_together_on_one_check_run() {
                 payload["batch"].as_str().unwrap().starts_with(&digest),
                 "{kind} {id}"
             );
-            keys.retain(|key| key != "batch");
+            keys.retain(|key| !batch_only.contains(&key.as_str()));
             assert_eq!(keys, single_keys, "{kind} {id}");
         }
     }
     for (id, payload) in p.of("review.accepted") {
         assert_eq!(payload["delta_digest"], p.delta(&id));
     }
+
+    // Each member records its own Δ and verdict, and the one landing: the
+    // batch's patch, the run that checked all of it, and the source's tree
+    // before and after, which is the tree that run checked.
+    let landed = &p.of("batch.landed")[0].1;
+    for id in &ids {
+        let applied = p.applied(id);
+        assert_eq!(applied["delta_digest"], p.delta(id));
+        assert_eq!(applied["landed_patch"], landed["patch"]);
+        assert_eq!(applied["landed_digest"], landed["patch_digest"]);
+        assert_eq!(applied["gate"]["path"], "batch");
+        assert_eq!(applied["gate"]["validity"]["decision"], "continue");
+        assert_eq!(applied["gate"]["checks"]["tree"], merged[0].1["tree_id"]);
+        assert_eq!(applied["gate"]["checks"]["logs"], merged[0].1["logs"]);
+        let trees = &applied["trees"];
+        assert_eq!(trees["expected"], merged[0].1["tree_id"], "{id}");
+        assert_eq!(trees["after"], trees["expected"], "{id}");
+        assert_eq!(trees["matches"], true, "{id}");
+    }
+    let sets = p.file_changed();
+    assert_eq!(sets[0], Vec::<Vec<String>>::new(), "nothing to reconcile");
+    let batch = landed["batch"].as_str().unwrap();
+    let in_batch = |line: &[String]| line[2] == batch;
+    assert_eq!(sets[1].iter().filter(|line| in_batch(line)).count(), 3);
+    assert_eq!(
+        sets[2].iter().find(|line| line[1] == batch),
+        Some(&row(&format!(
+            "file_changed_by_landing {batch} batch 3 0 0 exact {} 1",
+            landed["patch_digest"].as_str().unwrap()
+        )))
+    );
+    // landed_works, landings, with a hit, exact, lower bound, inapplicable,
+    // unknown, trees that differ, trees not seen
+    assert_eq!(sets[3], [row("file_changed_totals 4 2 0 2 0 0 0 0 0")]);
 }
 
 /// Two results that change the same declaration: the later one is left out,
@@ -670,11 +767,47 @@ fn a_failing_batch_lands_the_prefix_before_the_first_failing_result() {
     assert_eq!(checked, [(3, false), (1, true), (2, true)]);
     let verified = p.of("batch.verified");
     assert_eq!(verified.len(), 3);
-    for (_, payload) in verified {
+    for (_, payload) in &verified {
         assert_eq!(payload["runs"], 3);
         assert_eq!(payload["lands"], 2);
         assert_eq!(payload["failed"], c.as_str());
     }
+
+    // Two landed as one patch, which took the source to the tree the run on
+    // the first two checked; the third landed nothing.
+    let applied: Vec<String> = p
+        .of("result.applied")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(applied, [a.clone(), b.clone()]);
+    let prefix = &merged[2].1;
+    let landed = &p.of("batch.landed")[0].1;
+    for id in [&a, &b] {
+        let applied = p.applied(id);
+        assert_eq!(applied["landed_digest"], landed["patch_digest"]);
+        assert_eq!(
+            applied["gate"]["checks"],
+            serde_json::json!({
+                "passed": true,
+                "tree": prefix["tree_id"],
+                "logs": prefix["logs"],
+                "reused_run": null,
+            })
+        );
+        assert_eq!(applied["trees"]["expected"], prefix["tree_id"]);
+        assert_eq!(applied["trees"]["after"], prefix["tree_id"]);
+        // Never the whole batch's tree, on which the checks failed.
+        assert_ne!(applied["trees"]["after"], verified[0].1["tree"]);
+    }
+    let sets = p.file_changed();
+    assert_eq!(sets[0], Vec::<Vec<String>>::new(), "nothing to reconcile");
+    let batch = landed["batch"].as_str().unwrap();
+    assert_eq!(
+        sets[1].iter().map(|line| &line[1..3]).collect::<Vec<_>>(),
+        [[a.clone(), batch.to_owned()], [b.clone(), batch.to_owned()]]
+    );
+    assert_eq!(sets[3], [row("file_changed_totals 2 1 0 1 0 0 0 0 0")]);
 }
 
 /// When the first result fails with the source, nothing lands, and the
@@ -700,6 +833,15 @@ fn when_the_first_result_fails_nothing_lands() {
         assert_eq!(p.run(id)["outcome"]["application"], "not_applied");
     }
     assert!(p.source_commits().is_empty());
+    assert_eq!(
+        p.file_changed(),
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec![row("file_changed_totals 0 0 0 0 0 0 0 0 0")]
+        ]
+    );
 }
 
 /// Watched, each member's landing lists the Work still in progress as a
@@ -842,6 +984,334 @@ fn the_menu_holds_no_lock_and_only_a_confirmation_lands() {
     terminal.answer("1\n", "Review recorded for each.");
     assert!(p.root.join("src/a.rs").exists() && p.root.join("src/b.rs").exists());
     assert_eq!(p.of("review.accepted").len(), 2);
+}
+
+/// Each kind of single landing is one `result.applied` the query reads: on
+/// an unmoved source, on a moved one, with an edited file that changed,
+/// merged 3-way, and over an overridden REFRESH. Each records its Δ, how the
+/// gate let it land, the merged checks it landed on, and the source's tree
+/// before and after, which is the tree its patch makes of it.
+#[test]
+fn each_single_landing_records_what_landed_on_what_and_why() {
+    const LIB: &str =
+        "pub fn one() -> i32 {\n    1\n}\n\n// three\npub fn three() -> i32 {\n    3\n}\n";
+    let notes: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    let p = Project::new(&["true"]);
+    let commit = |path: &str, contents: &str| {
+        fs::write(p.root.join(path), contents).unwrap();
+        git(&p.root, &["add", "-A"]);
+        git(&p.root, &["commit", "--quiet", "-m", path]);
+    };
+    commit("src/lib.rs", LIB);
+    commit("notes.md", &notes);
+    let land = |id: &str, extra: &[&str]| {
+        let delta = p.delta(id);
+        p.ok(&[&["accept", id, "--expect", &delta[..12]][..], extra].concat());
+    };
+
+    let unmoved = p.work("wt-u", &[("src/u.rs", "pub fn u() {}\n")]);
+    land(&unmoved, &[]);
+    let moved = p.work("wt-m", &[("src/m.rs", "pub fn m() {}\n")]);
+    commit(
+        "src/cli.rs",
+        "pub fn main() {\n    println!(\"moved\");\n}\n",
+    );
+    land(&moved, &[]);
+    let edited = p.work(
+        "wt-e",
+        &[("notes.md", &notes.replace("line 2\n", "line 2, edited\n"))],
+    );
+    commit(
+        "notes.md",
+        &notes.replace("line 19\n", "line 19, the root's\n"),
+    );
+    land(&edited, &[]);
+    let three_way = p.work(
+        "wt-t",
+        &[("src/lib.rs", &LIB.replace("    3\n", "    30\n"))],
+    );
+    commit(
+        "src/lib.rs",
+        &LIB.replace("// three\n", "// three, the last\n"),
+    );
+    land(&three_way, &[]);
+    let overridden = p.work("wt-o", &[("src/api.rs", CALLER)]);
+    commit("src/auth.rs", &AUTH.replacen(SIGNATURE.0, SIGNATURE.1, 1));
+    land(
+        &overridden,
+        &["--despite-refresh", "--explanation", "it holds"],
+    );
+
+    let ids = [&unmoved, &moved, &edited, &three_way, &overridden];
+    for id in ids {
+        let applied = p.applied(id);
+        assert_eq!(applied["delta_digest"], p.delta(id), "{id}");
+        let trees = &applied["trees"];
+        assert_eq!(trees["matches"], true, "{id}: {trees}");
+        assert_ne!(trees["before"], trees["after"], "{id}");
+        if id != &unmoved {
+            assert_eq!(applied["gate"]["checks"]["passed"], true, "{id}");
+            assert_eq!(applied["gate"]["checks"]["tree"], trees["expected"], "{id}");
+        }
+    }
+    let gate = p.applied(&unmoved)["gate"].clone();
+    assert_eq!(gate["path"], "compatible");
+    assert_eq!(gate["validity"]["world_changed"], false);
+    assert_eq!(gate["checks"]["own_tree"], true);
+    assert!(p.applied(&unmoved)["coherence"].is_null());
+    let reasons = &p.applied(&edited)["coherence"]["reasons"];
+    assert_eq!(reasons[0]["code"], "file_changed", "{reasons}");
+    let landed = p.applied(&three_way);
+    assert_eq!(
+        landed["coherence"]["reasons"][0]["code"],
+        "merged_three_way"
+    );
+    assert_eq!(landed["confirmed"], true);
+    assert_ne!(landed["landed_digest"], landed["delta_digest"]);
+    let applied = p.applied(&overridden);
+    assert_eq!(applied["gate"]["path"], "overridden");
+    assert_eq!(applied["gate"]["overridden"]["decision"], "refresh");
+    assert_eq!(applied["coherence"]["decision"], "continue");
+
+    let sets = p.file_changed();
+    assert_eq!(sets[0], Vec::<Vec<String>>::new(), "nothing to reconcile");
+    let expected = [
+        (&unmoved, "compatible 0 exact $.gate.validity"),
+        (&moved, "compatible 0 exact $.coherence"),
+        (&edited, "compatible 1 exact $.coherence"),
+        (&three_way, "compatible 0 exact $.coherence"),
+        (&overridden, "overridden 0 exact $.gate.overridden"),
+    ];
+    assert_eq!(
+        sets[1],
+        expected.map(|(id, line)| row(&format!("file_changed_by_work {id} {id} human {line} 1")))
+    );
+    assert_eq!(sets[2].len(), 5, "{:?}", sets[2]);
+    assert_eq!(sets[3], [row("file_changed_totals 5 5 1 5 0 0 0 0 0")]);
+}
+
+/// Automatic application holds an edited file that changed for a person:
+/// it records the merged checks it ran by `auto_apply`, and its hold names
+/// them. A person's accept then lands it on that recorded pass.
+#[test]
+fn an_automatic_hold_records_its_checks_and_a_person_lands_on_them() {
+    let notes: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    let p = Project::new(&["true"]);
+    fs::write(p.root.join("notes.md"), &notes).unwrap();
+    git(&p.root, &["add", "-A"]);
+    git(&p.root, &["commit", "--quiet", "-m", "notes"]);
+    let id = p.work(
+        "wt-e",
+        &[("notes.md", &notes.replace("line 2\n", "line 2, edited\n"))],
+    );
+    fs::write(
+        p.root.join("notes.md"),
+        notes.replace("line 19\n", "line 19, the root's\n"),
+    )
+    .unwrap();
+
+    let state = dispatch::state::State {
+        root: p.state.clone(),
+    };
+    let outcome = dispatch::orchestrator::auto_apply(&state, &id).unwrap();
+    assert!(
+        matches!(&outcome, dispatch::orchestrator::ApplyOutcome::Blocked { reason, .. }
+            if reason == "file_changed_requires_review"),
+        "{outcome:?}"
+    );
+    let ran: Vec<Value> = p
+        .of("coherence.merged_checks")
+        .into_iter()
+        .filter(|(_, payload)| payload["by"] == "auto_apply")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0]["passed"], true);
+    let held = &p.of("auto_apply.blocked")[0].1;
+    assert_eq!(held["checks"]["tree"], ran[0]["tree_id"]);
+    assert_eq!(held["checks"]["logs"], ran[0]["logs"]);
+    assert_eq!(p.run(&id)["outcome"]["application"], "held_for_review");
+
+    p.ok(&["accept", &id, "--expect", &p.delta(&id)[..12]]);
+    let reused = &p.of("checks.reused")[0].1;
+    assert_eq!(reused["by"], "accept");
+    let applied = p.applied(&id);
+    assert_eq!(applied["gate"]["checks"]["reused_run"], id.as_str());
+    assert_eq!(applied["gate"]["checks"]["tree"], ran[0]["tree_id"]);
+    assert_eq!(applied["trees"]["after"], ran[0]["tree_id"]);
+    assert!(applied.get("applied_by").is_none(), "{applied}");
+}
+
+/// Attached Work under strict accept, whose root was already ahead of its S0
+/// when it was attached: strict accept fingerprints that root. Unmoved since,
+/// a result whose own checks failed is refused for them, never by saying the
+/// merged result is its own tree, which it is not; once the root moved, the
+/// refusal is that it moved. Nothing is applied or reviewed.
+#[test]
+fn strict_accept_of_work_whose_root_was_ahead_at_attach() {
+    let p = Project::new(&["test ! -f bad"]);
+    let yml = fs::read_to_string(p.root.join("dispatch.yml")).unwrap();
+    let strict = yml.replace("coherence:\n", "coherence:\n  accept: strict\n");
+    fs::write(p.root.join("dispatch.yml"), strict).unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "strict accept"]);
+    let workspace = p.temp.path().join("wt-bad");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "wt-bad",
+            workspace.to_str().unwrap(),
+        ],
+    );
+    // The root moves ahead of the worktree's branch point before the attach.
+    fs::write(
+        p.root.join("src/cli.rs"),
+        "pub fn main() {\n    ahead();\n}\n",
+    )
+    .unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "ahead"]);
+    let attached = p.ok(&[
+        "attach",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--agent",
+        "wt-bad",
+        "--allow-unsafe-local",
+    ]);
+    let id = attached
+        .lines()
+        .find_map(|line| line.strip_prefix("ATTACHED "))
+        .unwrap()
+        .to_owned();
+    fs::write(workspace.join("src/one.rs"), "pub fn one() {}\n").unwrap();
+    fs::write(workspace.join("bad"), "").unwrap();
+    p.ok(&["finish", &id]);
+    assert_eq!(p.run(&id)["outcome"]["verification"], "failed");
+
+    let said = text(&p.fails(&["accept", &id]));
+    assert!(
+        said.contains(&format!(
+            "{id} was not applied: its own checks failed, and strict accept runs no merged checks in their place."
+        )) && !said.contains("own tree"),
+        "{said}"
+    );
+    fs::write(p.root.join("src/api.rs"), "pub fn serve() { }\n").unwrap();
+    let said = text(&p.fails(&["accept", &id]));
+    assert!(
+        said.contains("source has changed since this run was created")
+            && !said.contains("its own checks failed, and"),
+        "{said}"
+    );
+    assert!(!p.root.join("src/one.rs").exists());
+    assert_eq!(p.run(&id)["outcome"]["review"], "pending");
+    assert!(p.of("result.applied").is_empty());
+}
+
+/// Off a terminal at either end, an accept that names neither a result nor
+/// a digest only shows the one result waiting and the command that lands
+/// it, with an override too; on a terminal at both, it lands it as it
+/// always did. Two results that cannot land together, with an override,
+/// are refused as before, naming each.
+#[test]
+fn a_bare_accept_previews_unless_stdin_and_stdout_are_a_terminal() {
+    let p = Project::new(&["true"]);
+    let id = p.work("wt-a", &[("src/a.rs", "pub fn a() {}\n")]);
+    let command = format!("dispatch accept {id} --expect {}", &p.delta(&id)[..12]);
+    let shown = format!("{id}  ");
+    let override_ = ["--despite-refresh", "--explanation", "it holds"];
+    for extra in [&[][..], &override_[..]] {
+        let args = [&["accept"][..], extra].concat();
+        let piped = p.fails(&args);
+        assert!(stdout(&piped).starts_with(&shown), "{}", text(&piped));
+        assert!(stderr(&piped).contains(&command), "{}", text(&piped));
+        for stdin_tty in [true, false] {
+            let (said, success) = half_terminal(&p, &args, stdin_tty);
+            assert!(!success, "{said}");
+            assert!(said.contains(&shown) && said.contains(&command), "{said}");
+        }
+    }
+    assert!(!p.root.join("src/a.rs").exists());
+    assert_eq!(p.run(&id)["outcome"]["review"], "pending");
+    assert!(p.of("result.applied").is_empty() && p.merged_runs().is_empty());
+
+    let mut terminal = Terminal::open(&p, &["--plain", "accept"]);
+    terminal.answer("", "Review recorded");
+    assert!(p.root.join("src/a.rs").exists());
+
+    p.work("wt-b", &[("src/b.rs", "pub fn b() {}\n")]);
+    p.work("wt-c", &[("src/c.rs", "pub fn c() {}\n")]);
+    let refused = stderr(&p.fails(&[&["accept"][..], &override_[..]].concat()));
+    assert!(refused.contains("2 results wait for review"), "{refused}");
+}
+
+/// `dispatch <args>` with one end on a pseudo-terminal, the other not: stdin
+/// when `stdin_tty`, else stdout and stderr. All it printed, and whether it
+/// succeeded.
+fn half_terminal(p: &Project, args: &[&str], stdin_tty: bool) -> (String, bool) {
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two new descriptors, owned below.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    for fd in [master, slave] {
+        // SAFETY: `fd` was just opened.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    // SAFETY: both descriptors were just opened and are owned here only.
+    let (mut master, slave) =
+        unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    let mut command = Command::new(assert_cmd::cargo_bin!("dispatch"));
+    command
+        .arg("--state-dir")
+        .arg(&p.state)
+        .args(args)
+        .current_dir(&p.root)
+        .env("TERM", "dumb");
+    if stdin_tty {
+        let output = command.stdin(slave).output().unwrap();
+        return (text(&output), output.status.success());
+    }
+    // Read as it comes: what is unread when the last other end closes may
+    // be lost.
+    let reader = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(read) = master.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            said.extend_from_slice(&buffer[..read]);
+        }
+        said
+    });
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    // The command holds the terminal's other end until it is dropped, and
+    // the reader stops once no other end is open.
+    drop(command);
+    let status = child.wait().unwrap();
+    let said = reader.join().unwrap();
+    (
+        String::from_utf8_lossy(&said).into_owned(),
+        status.success(),
+    )
 }
 
 /// Dispatch on a pseudo-terminal, its output gathered as it comes.

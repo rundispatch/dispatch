@@ -332,6 +332,24 @@ impl Fixture {
             .unwrap_or(0)
     }
 
+    /// The payloads of `run_id`'s events of `kind`, in the order committed.
+    fn payloads(&self, run_id: &str, kind: &str) -> Vec<Value> {
+        let db = self.db();
+        let mut statement = db
+            .prepare(
+                "SELECT payload_json FROM events WHERE run_id = ?1 AND event_type = ?2 \
+                 ORDER BY sequence",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![run_id, kind], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .map(|payload| serde_json::from_str(&payload.unwrap()).unwrap())
+            .collect()
+    }
+
     /// The `timestamp` of the latest event of `kind` on `run_id`.
     fn event_timestamp(&self, run_id: &str, kind: &str) -> String {
         self.db()
@@ -501,6 +519,20 @@ fn two_sessions_disjoint_files_both_auto_apply() -> Result<()> {
     assert_eq!(fs::read_to_string(f.source.join("b.txt"))?, "b\n");
     assert_eq!(f.event_count(&run_a, "result.applied"), 1);
     assert_eq!(f.event_count(&run_b, "result.applied"), 1);
+
+    // A landed on its own checks, on the tree they ran on; B on the merged
+    // checks it ran, recorded by `auto_apply`, on the tree they verified.
+    let applied_a = &f.payloads(&run_a, "result.applied")[0];
+    assert_eq!(applied_a["gate"]["path"], "legacy", "{applied_a}");
+    assert_eq!(applied_a["gate"]["checks"]["own_tree"], true);
+    assert!(f.payloads(&run_a, "coherence.merged_checks").is_empty());
+    let ran = f.payloads(&run_b, "coherence.merged_checks");
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0]["by"], "auto_apply");
+    let applied_b = &f.payloads(&run_b, "result.applied")[0];
+    assert_eq!(applied_b["gate"]["checks"]["logs"], ran[0]["logs"]);
+    assert_eq!(applied_b["trees"]["after"], ran[0]["tree_id"]);
+    assert_eq!(applied_b["trees"]["matches"], true);
     Ok(())
 }
 
@@ -781,6 +813,26 @@ fn edit_during_integration_checks_is_fenced_and_retried_once() -> Result<()> {
     );
 
     assert_eq!(fs::read_to_string(f.source.join("b.txt"))?, "b\n");
+
+    // Both attempts are recorded, the discarded first too; the landing
+    // names the second's proof, on the tree the source became.
+    let ran = f.payloads(&run_b, "coherence.merged_checks");
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    for attempt in &ran {
+        assert_eq!(
+            (&attempt["by"], &attempt["passed"]),
+            (&"auto_apply".into(), &true.into())
+        );
+    }
+    assert_ne!(ran[0]["logs"], ran[1]["logs"]);
+    assert_ne!(
+        ran[0]["tree_id"], ran[1]["tree_id"],
+        "c.txt moved between them"
+    );
+    let applied = &f.payloads(&run_b, "result.applied")[0];
+    assert_eq!(applied["gate"]["checks"]["logs"], ran[1]["logs"]);
+    assert_eq!(applied["trees"]["expected"], ran[1]["tree_id"]);
+    assert_eq!(applied["trees"]["after"], ran[1]["tree_id"]);
     Ok(())
 }
 
