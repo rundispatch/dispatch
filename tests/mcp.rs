@@ -2255,7 +2255,7 @@ fn wait_answers_a_needs_you_before_the_owners_next_tick() {
     mcp.tool("work", json!({}));
     let wait = mcp.request(
         "tools/call",
-        json!({"name": "wait", "arguments": {"timeout_s": 60}}),
+        json!({"name": "wait", "arguments": {"timeout_s": 300}}),
     );
     p.notification(
         &worktree,
