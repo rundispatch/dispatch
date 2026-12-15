@@ -30,9 +30,9 @@ position=0
 
 def pump(seconds=.1):
     global transcript,clean
-    end=time.time()+seconds
-    while time.time()<end:
-        if select.select([master],[],[],max(0,end-time.time()))[0]:
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        if select.select([master],[],[],max(0,end-time.monotonic()))[0]:
             try: chunk=os.read(master,65536)
             except BlockingIOError: continue
             transcript+=chunk
@@ -42,12 +42,13 @@ def pump(seconds=.1):
 
 # Longest wait for any expected screen or state. Waits return as soon as the
 # condition holds, so a generous limit only matters on a slow machine; set
-# DISPATCH_TEST_WAIT_SECS to change it.
+# DISPATCH_TEST_WAIT_SECS to change it. Every deadline is on time.monotonic(),
+# which does not count time the machine sleeps.
 WAIT=float(os.environ.get('DISPATCH_TEST_WAIT_SECS','300'))
 def wait(word,timeout=WAIT):
     global position
-    end=time.time()+timeout
-    while time.time()<end:
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
         pump()
         index=clean.find(word,position)
         if index>=0:
@@ -116,14 +117,14 @@ try:
             wait('elapsed');activity_start=len(transcript)
             # The indicator must move; a loaded machine may draw frames slowly.
             frames=lambda: sum(c.encode() in transcript[activity_start:] for c in '◐◓◑◒')
-            end=time.time()+WAIT
-            while frames()<2 and time.time()<end: pump(.2)
+            end=time.monotonic()+WAIT
+            while frames()<2 and time.monotonic()<end: pump(.2)
             assert frames()>=2, 'activity indicator did not update'
             resize(38,16);resize(100,28)
         if scenario in ('cancel','active-eof','hangup'):
-            end=time.time()+WAIT
+            end=time.monotonic()+WAIT
             while not os.path.exists(os.path.join(os.path.dirname(state),'invocations')):
-                if time.time()>=end: raise AssertionError('the agent never started\n'+clean[-3000:])
+                if time.monotonic()>=end: raise AssertionError('the agent never started\n'+clean[-3000:])
                 pump()
             if scenario=='active-eof':send(b'\x04')
             elif scenario=='hangup':os.kill(int(open(os.path.join(state,'pty-'+str(pid)+'-child')).read()),signal.SIGHUP)
@@ -141,8 +142,8 @@ try:
             if scenario=='drift': open(os.path.join(source,'src','lib.rs'),'w').write('// user edit\n')  # conflicts with the delivered change; unrelated edits no longer block
             send(b'A\n' if scenario=='plain' else b'r\r' if scenario in ('reject','recovery','concurrent','natural') else b'a\r')
             wait('accomplish?');send(b'\x04')
-    end=time.time()+WAIT
-    while time.time()<end:
+    end=time.monotonic()+WAIT
+    while time.monotonic()<end:
         pump()
         done,status=os.waitpid(pid,os.WNOHANG)
         if done:break
