@@ -776,11 +776,14 @@ mod tests {
                 &self.root,
                 &["worktree", "add", "--quiet", "-b", &branch, path],
             );
+            // Found already running, for longer than the two seconds a
+            // discovered start may be early (`notify::after_s0`): the tests'
+            // landings come after it.
             let session = RuntimeSession {
                 provider: "hermes".into(),
                 session_id: name,
                 source: "discovered".into(),
-                started_at: Utc::now(),
+                started_at: Utc::now() - chrono::TimeDelta::seconds(3),
                 ended_at: None,
                 end_reason: None,
                 model: None,

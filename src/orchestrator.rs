@@ -1066,25 +1066,16 @@ pub(crate) fn next_step(
 
 /// The REFRESH step for a result whose session can be resumed in its
 /// worktree to merge `source`, the newest recorded, when that came after its
-/// S0. A session starting there again goes on from its S0 as new Work and
-/// closes this one as superseded (`attach::reopenable`) when its runtime
-/// registered it, by hook or by discovery, every session of it ended and its
-/// Git worktree is still there. The new Work keeps that S0 and its time, and
-/// the merge moves it (`s0::follow`) to a source recorded after it. The
-/// command names the commit: Claude Code refuses one that names
-/// `refs/dispatch/source`.
+/// S0 (`notify::after_s0`). A session starting there again goes on from its
+/// S0 as new Work and closes this one as superseded (`attach::reopenable`)
+/// when its runtime registered it, by hook or by discovery, every session of
+/// it ended and its Git worktree is still there. The new Work keeps that S0
+/// and its time, and the merge moves it (`s0::follow`) to a source recorded
+/// after it. The command names the commit: Claude Code refuses one that
+/// names `refs/dispatch/source`.
 fn resume_step(run: &RunRecord, source: Option<&s0::Recorded>) -> Option<String> {
     let attachment = run.attachment.as_ref()?;
-    let (_, mut since) = run.s0_commit()?;
-    // A time with no fraction of a second is a discovered session's start,
-    // as its lock gives it (`ps -o lstart=`): whole seconds, and on Linux
-    // whole seconds since boot added to the boot's whole second. The session
-    // began up to two seconds after it, so a source recorded in those two
-    // seconds may have come before the session: it is not one to merge.
-    if since.timestamp_subsec_nanos() == 0 {
-        since += chrono::TimeDelta::seconds(2);
-    }
-    let source = source.filter(|source| source.at > since)?;
+    let source = source.filter(|source| notify::after_s0(run, source))?;
     let resumable = awaits_review(run)
         && run.outcome.closed.is_none()
         && matches!(
@@ -4455,17 +4446,15 @@ mod tests {
         reopened.attachment.as_mut().unwrap().s0_since =
             Some("2026-11-10T09:30:00Z".parse().unwrap());
         assert_eq!(refresh(&reopened, Some(&before)).0, resume);
-        // A start in whole seconds is a discovered session's, from its lock,
-        // which can be up to two seconds before it began: a source recorded
-        // within those may have come first. A hook's start is exact.
+        // Discovered Work whose S0 never moved merges no source recorded
+        // within two seconds of its lock's start (`notify::after_s0`).
+        let mut found = unmoved.clone();
+        found.attachment.as_mut().unwrap().provenance = crate::BaselineProvenance::Discovered {
+            commit: "e4a15cd9".into(),
+        };
         let within_two = landed("2026-11-10T10:00:01.900Z");
-        assert_eq!(refresh(&unmoved, Some(&within_two)).0, rerun);
-        let after_two = landed("2026-11-10T10:00:02.100Z");
-        assert_eq!(refresh(&unmoved, Some(&after_two)).0, resume);
-        let mut hooked = unmoved.clone();
-        hooked.created_at = "2026-11-10T10:00:00.250Z".parse().unwrap();
-        let just_after = landed("2026-11-10T10:00:00.400Z");
-        assert_eq!(refresh(&hooked, Some(&just_after)).0, resume);
+        assert_eq!(refresh(&found, Some(&within_two)).0, rerun);
+        assert_eq!(refresh(&unmoved, Some(&within_two)).0, resume);
         // Nobody resumes a subagent's session by hand: a new one in its
         // worktree goes on from its Work.
         let mut subagent = run.clone();
