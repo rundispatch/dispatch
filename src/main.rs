@@ -425,7 +425,8 @@ struct CloseArgs {
     #[arg(long, value_enum)]
     reason: dispatch::CloseReason,
 
-    /// The finished Work that replaces it; required with --reason superseded.
+    /// The Work that replaces it, attached Work in progress or a finished
+    /// result; required with --reason superseded.
     #[arg(long)]
     replacement: Option<String>,
 

@@ -1067,11 +1067,12 @@ pub(crate) fn next_step(
 /// The REFRESH step for a result whose session can be resumed in its
 /// worktree to merge `source`, the newest recorded, when that came after its
 /// S0. A session starting there again goes on from its S0 as new Work and
-/// closes this one as superseded (`attach::reopenable`) when its runtime's
-/// hook registered it, every session of it ended and its Git worktree is
-/// still there. The new Work keeps that S0 and its time, and the merge moves
-/// it (`s0::follow`) to a source recorded after it. The command names the
-/// commit: Claude Code refuses one that names `refs/dispatch/source`.
+/// closes this one as superseded (`attach::reopenable`) when its runtime
+/// registered it, by hook or by discovery, every session of it ended and its
+/// Git worktree is still there. The new Work keeps that S0 and its time, and
+/// the merge moves it (`s0::follow`) to a source recorded after it. The
+/// command names the commit: Claude Code refuses one that names
+/// `refs/dispatch/source`.
 fn resume_step(run: &RunRecord, source: Option<&s0::Recorded>) -> Option<String> {
     let attachment = run.attachment.as_ref()?;
     let (_, since) = run.s0_commit()?;
@@ -1082,10 +1083,7 @@ fn resume_step(run: &RunRecord, source: Option<&s0::Recorded>) -> Option<String>
             run.source_kind,
             crate::SourceKind::Git | crate::SourceKind::GitWorktree
         )
-        && matches!(
-            attachment.provenance,
-            crate::BaselineProvenance::WorkspaceAtStart { .. }
-        )
+        && attach::registered_by_runtime(attachment)
         && attachment.workspace_removed.is_none()
         && attachment.workspace.is_dir()
         && !attachment.sessions.is_empty()
@@ -2349,21 +2347,35 @@ pub async fn accept(
 /// What an accept that names no result shows off a terminal instead of
 /// deciding: the one result waiting for review, judged as accept would land
 /// it alone (`batch::judged_alone`), and the command that lands it when it
-/// can. A process that can type a command can also read the digest it
-/// needs, so this only prevents an accident. Nothing is recorded.
+/// can. When its verdict, or accept's refusal of a CONTINUE before landing
+/// it, is why it cannot, the next step `check` and that refusal give. A
+/// process that can type a command can also read the digest it needs, so
+/// this only prevents an accident. Nothing is recorded.
 fn preview(state: &State, source_path: &Path) -> Result<()> {
     let run = sole_awaiting_review(state, source_path, "accept")?;
-    let (decision, reasons, accept) = batch::judged_alone(&run, None);
+    let (validity, reasons, accept) = batch::judged_alone(&run, None);
     println!("{}  {}", run.id, one_line(&run.task, 60));
     println!(
         "  Coherence: {}",
-        decision.map_or("not known now", crate::coherence::verdict)
+        validity.as_ref().map_or("not known now", |validity| {
+            crate::coherence::verdict(validity.decision)
+        })
     );
     for reason in &reasons {
         println!("  {}", one_line(reason, 200));
     }
-    match accept {
-        Some(command) => bail!("nothing was decided: to land it, run {command}"),
+    if let Some(command) = accept {
+        bail!("nothing was decided: to land it, run {command}");
+    }
+    let instead = validity.filter(|validity| {
+        validity.decision != Decision::Continue
+            || apply::refused(&run, Some(validity.world_changed)).is_some()
+    });
+    match instead.map(|validity| review_step(state, &run, Some(&validity))) {
+        Some((step, alternative)) => bail!(
+            "it cannot land now, so nothing was decided. Next: {step}{}",
+            alternative.map_or_else(String::new, |alternative| format!(" (or {alternative})"))
+        ),
         None => bail!("it cannot land now, so nothing was decided"),
     }
 }
@@ -3799,11 +3811,14 @@ fn latest_for_source(state: &State, source_path: &Path, single: bool) -> Result<
 
 /// A finished result with one candidate, Dispatch's or attached, waiting for
 /// review (`awaits_review`): what an ID-less `accept` or `reject` decides.
-fn waits_for_decision(run: &RunRecord) -> bool {
+/// A result a session reopened waits no more, though it is not closed yet
+/// (`attach::reopened`).
+fn waits_for_decision(state: &State, run: &RunRecord) -> bool {
     run.outcome.lifecycle == LifecycleState::Finished
         && run.candidates.len() == 1
         && (run.allocation.is_some() || run.execution.is_some() || run.mode == RunMode::Attached)
         && awaits_review(run)
+        && !attach::reopened(state, &run.id)
 }
 
 /// The result an ID-less `accept` or `reject` (`command`) decides: the only
@@ -3823,7 +3838,7 @@ fn sole_awaiting_review(state: &State, source_path: &Path, command: &str) -> Res
         let run = state.load_run(&projected.id)?;
         if run.outcome.lifecycle != LifecycleState::Finished {
             working.push(run);
-        } else if waits_for_decision(&run) {
+        } else if waits_for_decision(state, &run) {
             waiting.push(run);
         }
     }
@@ -4445,6 +4460,13 @@ mod tests {
         });
         let start = resume.replace("resume its session in", "start Claude Code in");
         assert_eq!(refresh(&subagent, Some(&after)).0, start);
+        // A session discovery registered goes on from its Work alike.
+        let mut discovered = run.clone();
+        discovered.attachment.as_mut().unwrap().provenance =
+            crate::BaselineProvenance::Discovered {
+                commit: "e4a15cd9".into(),
+            };
+        assert_eq!(refresh(&discovered, Some(&after)).0, resume);
 
         // Anything else it can't do takes it back to running its agent again.
         assert_eq!(refresh(&run, None), (rerun.to_owned(), reject.clone()));

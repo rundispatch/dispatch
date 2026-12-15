@@ -58,7 +58,9 @@ fn tools() -> Value {
                 gives its run_id, task, agent, origin, subagent, workspace and state; its \
                 verdict (continue, refresh, stop, or null before it is checked) and reason; \
                 needs_you; asked_to_catch_up; its interactions with other Work; \
-                files_changed (null until the Work finished with a Δ); ready_for_review; \
+                files_changed (null until the Work finished with a Δ); ready_for_review \
+                (false while its state is reopening: a session went on from it as new \
+                Work, and it closes as superseded); \
                 verification and review. watched is false while nothing watches the \
                 project: verdicts, needs-you and interactions are then not kept until the \
                 person runs `dispatch start` there. launch_failed, when there is one, \
@@ -989,7 +991,7 @@ fn propose_landing(state: &State, root: &Path) -> Result<Value> {
             let runs = state.load_source_runs(root)?;
             let alone: Vec<(&RunRecord, Value)> = runs
                 .iter()
-                .filter(|run| waits_for_decision(run))
+                .filter(|run| waits_for_decision(state, run))
                 .map(|run| (run, batch::alone(run, None)))
                 .collect();
             match &alone[..] {

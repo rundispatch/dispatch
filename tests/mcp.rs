@@ -3457,3 +3457,142 @@ fn a_launch_that_exits_before_its_run_is_created_is_reported_once() {
     assert_eq!(woke["woke"], "finished", "{woke}");
     mcp.close();
 }
+
+/// `SubagentStart` of `SUBAGENT` in `cwd` again, as a Claude Code follow-up
+/// sends it, its hook stopped once its reopen of the result there is noted
+/// and its registration is durable: the new Work is not published, nor the
+/// result closed, until an owner publishes it.
+fn reopen_noted_only(p: &Project, cwd: &Path) {
+    let mut fields = p.head(PARENT, cwd);
+    fields.extend([
+        ("agent_id", SUBAGENT.into()),
+        ("agent_type", "general-purpose".into()),
+        ("hook_event_name", "SubagentStart".into()),
+    ]);
+    let mut child = p
+        .command(&["hook", "claude"])
+        .env("DISPATCH_REGISTRATION_BUDGET_MS", "600000")
+        .env("DISPATCH_REGISTRATION_FAULT", "after_registration_json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = payload(&fields);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(86), "{}", text(&output));
+}
+
+/// A Claude Code follow-up reopens a subagent's result: the session goes on
+/// from it as new Work, and it closes as superseded. From the moment that is
+/// noted until it closes, here across an owner's restart, it is no result to
+/// review: `work` shows it reopening, a wait, on it or on any Work, wakes
+/// for it only once it closes, and neither `propose_landing` nor accept's
+/// preview offers to land it. Its record is untouched until it closes, with
+/// no review, and Dispatch's own `send` still refuses it.
+#[test]
+fn a_subagent_result_a_follow_up_reopened_is_offered_to_no_one_until_it_closes() {
+    let mut p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree(&format!("agent-{SUBAGENT}"), true);
+    let old = p.subagent_start(&worktree);
+    fs::write(worktree.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+    p.subagent_stop(&worktree);
+    p.ok(&["finish", &old]);
+    p.quiet();
+    let row = |mcp: &mut Mcp| {
+        let work = mcp.tool("work", json!({}));
+        let rows = work["work"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["run_id"] == old.as_str());
+        row.cloned().unwrap_or_else(|| panic!("{work}"))
+    };
+    let shown = |row: &Value| (row["state"].clone(), row["ready_for_review"].clone());
+    let accept = lands_alone(&p, &old);
+
+    let mut given = Mcp::start(&p, &p.root, &[]);
+    assert_eq!(shown(&row(&mut given)), (json!("ready"), json!(true)));
+    assert_eq!(given.tool("propose_landing", json!({}))["accept"], accept);
+    let preview = text(&p.dispatch(&["accept"]));
+    assert!(preview.contains(&accept), "{preview}");
+
+    let record = p.run(&old);
+    let events = |p: &Project| -> Vec<String> {
+        let events = p.events().into_iter().filter(|event| event.1 == old);
+        events.map(|event| event.2).collect()
+    };
+    let before = events(&p);
+    reopen_noted_only(&p, &worktree);
+    assert!(p.state.join("reopen").join(&old).is_file());
+
+    assert_eq!(shown(&row(&mut given)), (json!("reopening"), json!(false)));
+    let mut fresh = Mcp::start(&p, &p.root, &[]);
+    for mcp in [&mut given, &mut fresh] {
+        for arguments in [
+            json!({"ids": [&old], "timeout_s": 1}),
+            json!({"timeout_s": 1}),
+        ] {
+            let woke = mcp.tool("wait", arguments);
+            assert_eq!(woke, json!({"woke": "timeout", "work": []}));
+        }
+    }
+    assert_eq!(
+        fresh.tool("propose_landing", json!({})),
+        json!({"batch": null, "members": [], "left_out": [], "accept": null,
+               "note": "No result waits for review here."})
+    );
+    let preview = text(&p.dispatch(&["accept"]));
+    assert!(preview.contains("no result waits for review"), "{preview}");
+    assert!(!preview.contains("dispatch accept"), "{preview}");
+    assert_eq!(
+        fresh.refused("send", json!({"id": &old, "text": "x"})),
+        format!("Work {old} is finished; only a live session gets a message.")
+    );
+    assert_eq!(p.run(&old), record);
+    assert_eq!(events(&p), before);
+
+    let named = json!({"name": "wait", "arguments": {"ids": [&old], "timeout_s": 300}});
+    let named = fresh.request("tools/call", named);
+    let any = json!({"name": "wait", "arguments": {"timeout_s": 300}});
+    let any = given.request("tools/call", any);
+    // The follow-up's stop publishes its new Work first; nothing closes the
+    // result until an owner runs again.
+    p.subagent_stop(&worktree);
+    let new = p.newest_in(&worktree);
+    assert_ne!(new, old);
+    assert_eq!(shown(&row(&mut fresh)), (json!("reopening"), json!(false)));
+    assert_eq!(p.run(&old), record);
+    p.watch();
+    for woke in [
+        result(&fresh.answer(&named).1),
+        result(&given.answer(&any).1),
+    ] {
+        assert_eq!(woke["woke"], "finished", "{woke}");
+        let [row] = &woke["work"].as_array().unwrap()[..] else {
+            panic!("{woke}")
+        };
+        assert_eq!(row["run_id"], old.as_str());
+        assert_eq!(shown(row), (json!("closed"), json!(false)));
+    }
+    let closed = p.run(&old)["outcome"].clone();
+    assert_eq!(closed["closed"]["reason"], "superseded");
+    assert_eq!(closed["closed"]["replacement"], new.as_str());
+    assert_eq!(closed["review"], "not_requested");
+    let added = events(&p)[before.len()..].to_vec();
+    assert!(added.contains(&"work.closed".to_owned()), "{added:?}");
+    assert!(
+        !added.iter().any(|kind| kind.starts_with("review.")),
+        "{added:?}"
+    );
+    assert_eq!(
+        fresh.tool("propose_landing", json!({}))["members"],
+        json!([])
+    );
+    given.close();
+    fresh.close();
+}
