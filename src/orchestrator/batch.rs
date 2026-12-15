@@ -25,10 +25,11 @@ use super::{
     waits_for_decision,
 };
 use crate::{
-    AppliedBy, Decision, Reason, ReasonCode, RunRecord, RunStatus, SourceKind, VerificationState,
+    AppliedBy, Decision, Reason, ReasonCode, RunRecord, RunStatus, SourceKind, Validity,
+    VerificationState,
     coherence::{
         self, WorkView, facts,
-        integration::{self, ChecksSkipped, MergedRun},
+        integration::{self, ChecksSkipped, MergedChecks, MergedRun},
         interactions::{self, Interaction, Rule, Side},
         measure::{self, landing},
         memo, run_config,
@@ -214,11 +215,13 @@ fn lock(
     Ok((locks, source_lock, runs))
 }
 
-/// A result in the batch, its Δ digest, and why it comes where it does.
+/// A result in the batch, its Δ digest, why it comes where it does, and its
+/// verdict on the source with every member before it.
 struct Member {
     run: RunRecord,
     delta: String,
     why: String,
+    validity: Validity,
 }
 
 /// The batch as judged under the source lock.
@@ -324,7 +327,12 @@ fn propose(
             Stage::Staged { tree } => {
                 trees.push(tree);
                 let delta = delta_digest(delta)?;
-                members.push(Member { run, delta, why });
+                members.push(Member {
+                    run,
+                    delta,
+                    why,
+                    validity,
+                });
             }
             Stage::Conflict { output } => {
                 let reason = Reason {
@@ -501,26 +509,48 @@ pub(super) fn proposal(state: &State, eligible: &Eligible) -> Result<serde_json:
 }
 
 /// `run`, waiting for review and not judged with a batch, judged on its own
-/// by its verdict as it is now (`live_validity`, which only reads): with
-/// `dispatch accept <id>` when that verdict is CONTINUE, it can be applied,
-/// and accept would not refuse it for its own checks, which it does when
-/// they failed or were inconclusive and the merged result is the Work's own
-/// tree (`apply::refused_for_own_checks`); else with
-/// no command. Its reasons, each given once, are the verdict's; then that its
-/// own checks failed, were inconclusive or did not run, when checks are
-/// configured; that it cannot be applied, which accept refuses; what accept
-/// says before landing Work whose worktree is gone (`last_seen_changes`):
-/// when its changes were last seen, or that nothing was kept; and `why`, why
-/// it is not in the batch.
+/// by its verdict as it is now (`live_validity`, which only reads), as
+/// `judged_alone` gives it, with its id.
 pub(super) fn alone(run: &RunRecord, why: Option<&String>) -> serde_json::Value {
+    let (decision, reasons, accept) = judged_alone(run, why);
+    serde_json::json!({"id": run.id, "decision": decision, "reasons": reasons, "accept": accept})
+}
+
+/// `run` judged on its own: its verdict, its reasons, and
+/// `dispatch accept <id> --expect <Δ>` when that verdict is CONTINUE, it can
+/// be applied, and accept would not refuse it before landing it
+/// (`apply::refused`): for its own checks, which it does when they failed or
+/// were inconclusive and nothing else checks what would land, or because
+/// accept is strict for it and the source changed; else no command. Its
+/// reasons, each given once, are the verdict's; then that its own checks
+/// failed, were inconclusive or did not run, when checks are configured;
+/// that it cannot be applied, which accept refuses; that the source changed
+/// under strict accept; that its Δ cannot be read; what accept says before
+/// landing Work whose worktree is gone (`last_seen_changes`): when its
+/// changes were last seen, or that nothing was kept; and `why`, why it is not
+/// in the batch.
+pub(super) fn judged_alone(
+    run: &RunRecord,
+    why: Option<&String>,
+) -> (Option<Decision>, Vec<String>, Option<String>) {
     let validity = coherence::live_validity(run);
     let mut reasons: Vec<String> = match &validity {
         Some(validity) => validity.reasons.iter().map(reason_line).collect(),
         None => vec!["its verdict could not be judged against the source now".to_owned()],
     };
+    let refused = validity
+        .as_ref()
+        .and_then(|validity| apply::refused(run, Some(validity.world_changed)));
+    let delta = sole_candidate(run)
+        .and_then(|candidate| delta_digest(&candidate.diff_path))
+        .ok();
     let held = [
         own_checks(run).map(str::to_owned),
         (!applies(run)).then(|| "it cannot be applied".to_owned()),
+        (refused == Some(apply::Refused::Drift)).then(|| {
+            "the source changed since the Work began, and accept is strict for it".to_owned()
+        }),
+        delta.is_none().then(|| "its Δ cannot be read".to_owned()),
         super::last_seen_changes(run),
         why.cloned(),
     ];
@@ -529,13 +559,17 @@ pub(super) fn alone(run: &RunRecord, why: Option<&String>) -> serde_json::Value 
             reasons.push(reason);
         }
     }
-    let refused = validity
-        .as_ref()
-        .is_some_and(|validity| apply::refuses_own_checks(run, Some(validity.world_changed)));
     let decision = validity.map(|validity| validity.decision);
-    let accept = (decision == Some(Decision::Continue) && applies(run) && !refused)
-        .then(|| format!("dispatch accept {}", run.id));
-    serde_json::json!({"id": run.id, "decision": decision, "reasons": reasons, "accept": accept})
+    let accept = delta
+        .filter(|_| decision == Some(Decision::Continue) && applies(run) && refused.is_none())
+        .map(|delta| {
+            format!(
+                "dispatch accept {} --expect {}",
+                run.id,
+                &delta[..DIGEST_SHOWN]
+            )
+        });
+    (decision, reasons, accept)
 }
 
 /// "1 result", "3 results".
@@ -673,23 +707,25 @@ pub(super) async fn land(
             "the results that can land together changed since batch {expected}, and nothing was applied; review them above, then accept again"
         );
     }
-    let lands = verify(state, &eligible, &mut proposal, &workspace, &source_lock).await?;
+    let (lands, checks) = verify(state, &eligible, &mut proposal, &workspace, &source_lock).await?;
     let failed = proposal
         .members
         .get(lands)
         .map(|member| member.run.id.clone());
-    if lands == 0 {
+    let Some(checks) = checks else {
         anyhow::bail!(
             "the merged checks fail on the source with {} alone, so nothing was applied; the source's own checks may be failing",
             proposal.members[0].run.id
         );
-    }
+    };
     let first = &proposal.members[0].run;
     let (root, tree) = (&eligible.root, &proposal.trees[lands]);
     let patch = state
         .run_dir(&first.id)
         .join(format!("batch-{}.patch", &proposal.digest[..DIGEST_SHOWN]));
     diff(&workspace, &proposal.trees[0], tree, &patch)?;
+    // Read before anything is applied, as for a single landing.
+    let patch_digest = delta_digest(&patch)?;
     let touched = changed_paths(&workspace, &proposal.trees[0], tree)?;
     let landings = observe_landings(
         state,
@@ -730,13 +766,19 @@ pub(super) async fn land(
         Ok((differs, after)) => (differs, Some(after)),
         Err(_) => (touched, None),
     };
+    let report = ApplyReport {
+        landed_patch: Some(patch),
+        landed_digest: Some(patch_digest),
+        unconfirmed: unconfirmed.iter().map(PathBuf::from).collect(),
+        ..report
+    };
     record_landed(
         state,
         &mut proposal,
         lands,
-        &patch,
+        &report,
+        &checks,
         after.as_deref(),
-        &unconfirmed,
         landings,
         &reasons,
         explanation.as_deref(),
@@ -769,14 +811,16 @@ pub(super) async fn land(
 /// prefixes for the boundary between the longest one that passes and the
 /// first that fails, checking each tree at most once: the source itself is
 /// taken to pass. Each run is recorded on the first member, with the batch.
-/// Returns how many members land.
+/// Returns how many members land, and what vouches for them: the run that
+/// passed on the prefix that lands, or why the merged checks did not run;
+/// `None` when nothing lands.
 async fn verify(
     state: &State,
     eligible: &Eligible,
     proposal: &mut Proposal,
     workspace: &Path,
     source_lock: &OperationLock,
-) -> Result<usize> {
+) -> Result<(usize, Option<MergedChecks>)> {
     let count = proposal.members.len();
     let mut checked = Vec::new();
     let (mut good, mut bad) = (0, count);
@@ -835,7 +879,7 @@ async fn verify(
     record_each(state, members, "batch.verified", &payload)?;
     let database = Database::open(state.db_path())?;
     let vouches = checked.into_iter().find(|(prefix, _)| *prefix == good);
-    if let Some((_, ran)) = vouches.filter(|_| good > 0) {
+    if let Some((_, ran)) = &vouches {
         let first = proposal.members[0].run.id.clone();
         for member in &mut proposal.members[1..good] {
             let mut payload = match &ran.reused {
@@ -856,7 +900,11 @@ async fn verify(
             transition(state, &database, &mut member.run, "checks.reused", payload)?;
         }
     }
-    Ok(good)
+    let checks = match &eligible.skipped {
+        Some(why) => Some(MergedChecks::Skipped(why.clone())),
+        None => vouches.map(|(_, ran)| MergedChecks::Passed(ran)),
+    };
+    Ok((good, checks))
 }
 
 /// Run the merged checks on the source with the first `prefix` members, or
@@ -972,17 +1020,20 @@ fn observe_landings(
 /// Record the first `lands` members as landed together: per member as a
 /// single accept records it (`result.applied`, `interaction.landed` from
 /// `landings`, the workspace release and `review.accepted`), each naming the
-/// batch, with one commit in `refs/dispatch/source` for all of them. `after`
-/// is the world right after the landing, when it could be observed, and
-/// `unconfirmed` the paths not seen to hold what was verified.
+/// batch, with one commit in `refs/dispatch/source` for all of them. Each
+/// member's `result.applied` carries the one landing `report` gives, the
+/// batch's patch and the source's trees, the merged checks that vouch for
+/// the prefix that landed (`checks`), never for the member alone, and its own
+/// Δ and verdict on the source with the members before it. `after` is the
+/// world right after the landing, when it could be observed.
 #[allow(clippy::too_many_arguments)]
 fn record_landed(
     state: &State,
     proposal: &mut Proposal,
     lands: usize,
-    patch: &Path,
+    report: &ApplyReport,
+    checks: &MergedChecks,
     after: Option<&str>,
-    unconfirmed: &[String],
     landings: Vec<Option<measure::Landing>>,
     reasons: &[String],
     explanation: Option<&str>,
@@ -1004,25 +1055,30 @@ fn record_landed(
     }
     for (member, landing) in landed.iter_mut().zip(landings) {
         let candidate = sole_candidate(&member.run)?;
-        let report = ApplyReport {
+        let own = ApplyReport {
             candidate_label: candidate.label.clone(),
             files_changed: candidate.diff_stats.files_changed,
-            landed_patch: None,
-            unconfirmed: Vec::new(),
+            delta_digest: member.delta.clone(),
+            ..report.clone()
         };
         let landing = landing.map(|landing| measure::Landing {
             world_after: after.map(str::to_owned),
             ..landing
         });
+        let gate = serde_json::json!({
+            "path": "batch",
+            "validity": member.validity,
+            "checks": apply::checks_evidence(&member.run, checks),
+        });
         member.run = apply::persist_applied(
             state,
             member.run.clone(),
-            &report.candidate_label,
-            &report,
+            &own,
             None,
             ApplyAuthority::Human,
             landing,
             Some(&digest),
+            gate,
         )?;
         record_review(
             state,
@@ -1037,12 +1093,12 @@ fn record_landed(
         "batch": digest,
         "members": landed.iter().map(|member| &member.run.id).collect::<Vec<_>>(),
         "tree": tree,
-        "patch": patch,
-        "patch_digest": delta_digest(patch)?,
+        "patch": report.landed_patch,
+        "patch_digest": report.landed_digest,
         "world_before": proposal.world,
         "world_after": after,
-        "confirmed": unconfirmed.is_empty(),
-        "unconfirmed": unconfirmed,
+        "confirmed": report.unconfirmed.is_empty(),
+        "unconfirmed": report.unconfirmed,
     });
     let members = landed.iter_mut().map(|member| &mut member.run);
     record_each(state, members, "batch.landed", &payload)
@@ -1142,6 +1198,7 @@ mod tests {
                     "its verdict could not be judged against the source now",
                     "its own checks failed",
                     "it cannot be applied",
+                    "its Δ cannot be read",
                     "The worktree is gone; nothing was kept.",
                 ],
                 "accept": null,
