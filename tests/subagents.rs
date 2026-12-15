@@ -770,6 +770,11 @@ fn the_parent_and_each_subagent_mark_only_their_own_work() {
         p.claude(&session_end(&p.root, "prompt_input_exit")),
         Value::Null
     );
+    // Taken by the owner's fast pass, apart from its ticks: without this
+    // wait the checks below could run before the marks were looked at.
+    until("the owner took the marks", || {
+        !fs::read_dir(p.state.join("marks")).is_ok_and(|mut marks| marks.next().is_some())
+    });
     p.ticks();
     for id in [&a, &b] {
         let run = p.run(id);

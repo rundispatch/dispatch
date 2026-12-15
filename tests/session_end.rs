@@ -495,6 +495,11 @@ fn an_end_with_the_process_alive_finishes_nothing() {
     let id = registered(&p, &worktree, &agent);
     p.edit(&worktree, 2);
     assert_eq!(p.session_end(&worktree, SESSION, "clear"), "");
+    // The owner's fast pass records the end, apart from its ticks; then
+    // several ticks, any of which would start a finish.
+    p.until(&id, "its session's end", |run| {
+        run["attachment"]["sessions"][0]["ended_at"].is_string()
+    });
     p.ticks();
     let run = p.run(&id);
     assert_eq!(run["outcome"]["lifecycle"], "working", "{run}");

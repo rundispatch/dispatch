@@ -32,8 +32,8 @@ use super::{
 };
 use crate::{
     ApplicationState, BaselineProvenance, Config, Decision, EventRecord, LifecycleState,
-    OwnerState, ReviewState, RunMode, RunRecord, SourceAtStart, SourceKind, Validity, WorkResult,
-    WorkspaceOwner,
+    OwnerState, Reason, ReviewState, RunMode, RunRecord, SourceAtStart, SourceKind, Validity,
+    WorkResult, WorkspaceOwner,
     coherence::{
         self, WorkView, facts,
         interactions::{self, Analysis, Edge, Footprint, Participant, Projection},
@@ -428,8 +428,9 @@ fn side_by_side<T: Sync, R: Send>(
     results
 }
 
-/// List and register through discovery's one path, then follow only Work
-/// whose runtime may delete its worktree. No verdict or interaction runs here.
+/// List and register through discovery's one path, record the marks hooks
+/// left (`inbox::marks`; nothing else does), then follow only Work whose
+/// runtime may delete its worktree. No verdict or interaction runs here.
 fn fast_pass(state: &State, root: &Path, scratch: &Path, ready: &mut bool) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
     let runs = match load_source_runs(state, root) {
@@ -444,6 +445,7 @@ fn fast_pass(state: &State, root: &Path, scratch: &Path, ready: &mut bool) -> Ve
         Ok(()) => {}
         Err(error) => errors.push(error),
     }
+    super::inbox::marks(state, root, &mut errors);
     let runs = match load_source_runs(state, root) {
         Ok(runs) => runs,
         Err(error) => {
@@ -678,6 +680,9 @@ pub(crate) struct Tick {
     pub runs: Vec<RunRecord>,
     /// Runs whose patch so far was snapshotted into the scratch this tick.
     pub followed: HashSet<String>,
+    /// Runs whose workspace was integrating this tick (`s0::integrating`):
+    /// none of their patch was taken.
+    pub integrating: HashSet<String>,
     /// The interaction view changed.
     pub interactions: bool,
     /// The first error of the tick. SQLite busy and other transient
@@ -803,7 +808,7 @@ impl Owner {
         let mut runs = self.load(state, &mut tick);
         tick.cost.load = started.elapsed();
         tick.cost.runs = runs.len();
-        hook_files(state, &self.root, &runs, &mut tick);
+        hook_files(state, &runs, &mut tick);
         tick.adopted = adopt_orphans(state, &runs, &mut tick);
         self.observe_starts(state, &runs, &mut tick);
         // Agent liveness remains at the coherence cadence; the separate fast
@@ -931,6 +936,7 @@ impl Owner {
                 &self.root,
                 runs,
                 projection,
+                &tick.integrating,
                 &mut self.told,
                 Utc::now(),
             );
@@ -994,12 +1000,12 @@ impl Owner {
     }
 }
 
-/// What hooks left as files (`inbox::settle`): the marks of sessions that
-/// ended or wait on the person, and the notes hooks delivered or that
-/// expired. Anything recorded is in this tick's runs once they are reloaded.
-fn hook_files(state: &State, root: &Path, runs: &[RunRecord], tick: &mut Tick) {
+/// The notes hooks delivered or that expired (`inbox::settle`). Anything
+/// recorded is in this tick's runs once they are reloaded. The marks hooks
+/// leave are the fast pass's.
+fn hook_files(state: &State, runs: &[RunRecord], tick: &mut Tick) {
     let mut errors = Vec::new();
-    tick.persisted |= super::inbox::settle(state, root, runs, &mut errors);
+    tick.persisted |= super::inbox::settle(state, runs, &mut errors);
     for error in errors {
         tick.report(&error);
     }
@@ -1119,9 +1125,10 @@ fn adopt_orphans(state: &State, runs: &[RunRecord], errors: &mut Tick) -> bool {
 impl Owner {
     /// Re-evaluate every active attached run whose live owner state is not
     /// `Live` (a live wrapper owns those; part 14.4 step (b)/(c)) when the
-    /// world moved or the work did: observe the world against that run's own
-    /// baseline, evaluate, drop `analysis_uncertain`-only reasons, and persist
-    /// through `apply::persist_verdict` what is worth recording. The first
+    /// world moved or the work did, and its workspace is not integrating:
+    /// observe the world against that run's own baseline, evaluate, drop
+    /// `analysis_uncertain`-only reasons, and persist through
+    /// `apply::persist_verdict` what is worth storing. The first
     /// world digest observed is the tick's: `observe` hashes the current tree
     /// whichever baseline it is given.
     fn reevaluate(
@@ -1170,15 +1177,19 @@ impl Owner {
                 }
                 continue;
             }
-            pending.push((candidate, attachment.workspace.as_path(), scratch));
+            pending.push((candidate, attachment, scratch));
         }
         // Each Work is its own Git status against its own index, so they
-        // are followed side by side.
+        // are followed side by side; one whose workspace is integrating is
+        // not followed at all.
         let started = Instant::now();
-        let captured = side_by_side(&pending, |(candidate, workspace, scratch)| {
-            follow(&candidate.baseline_path, workspace, scratch).and_then(|_| {
+        let captured = side_by_side(&pending, |(candidate, attachment, scratch)| {
+            if super::s0::integrating(attachment)? {
+                return Ok(None);
+            }
+            follow(&candidate.baseline_path, &attachment.workspace, scratch).and_then(|_| {
                 let delta = hex::encode(Sha256::digest(fs::read(scratch)?));
-                Ok((candidate.baseline_commit.clone(), delta))
+                Ok(Some((candidate.baseline_commit.clone(), delta)))
             })
         });
         tick.cost.follow += started.elapsed();
@@ -1186,9 +1197,16 @@ impl Owner {
         let mut moved = Vec::new();
         for ((candidate, _, scratch), work) in pending.into_iter().zip(captured) {
             let work = match work {
-                Ok(work) => {
+                Ok(Some(work)) => {
                     tick.followed.insert(candidate.id.clone());
                     work
+                }
+                // Nothing is evaluated or stored, and what was last followed
+                // is forgotten: the first pass once it is done evaluates it,
+                // whether or not the world moved meanwhile.
+                Ok(None) => {
+                    tick.integrating.insert(candidate.id.clone());
+                    continue;
                 }
                 Err(error) => {
                     tick.report(&error);
@@ -1285,7 +1303,8 @@ impl Owner {
             // this process remembers: a restarted owner still records a change.
             let validity = coherence::watch::settle(validity);
             let stored = run.coherence.as_ref().and_then(|c| c.validity.as_ref());
-            if !worth_storing(stored, &validity) {
+            let moved = run.baseline_history.last().map(|moved| moved.moved_at);
+            if !worth_storing(stored, &validity, moved) {
                 self.work.insert(run.id.clone(), work);
                 continue;
             }
@@ -1313,6 +1332,19 @@ impl Owner {
     }
 }
 
+/// What stands for one Work's Δ among Work not yet integrated
+/// (`Owner::delta_of`).
+enum Delta {
+    /// A patch that will not change again.
+    Frozen(PathBuf),
+    /// The workspace as it is now, in the owner's scratch.
+    Live(PathBuf),
+    /// The workspace is mid-merge, mid-rebase or mid-cherry-pick
+    /// (`s0::integrating`): Δ against S0 holds what it brings in, so none
+    /// was taken.
+    Integrating,
+}
+
 impl Owner {
     /// Derive each unintegrated Work's footprint from its own (S0, Δ), compare
     /// every pair, and publish where they interact for `watch` and `status`.
@@ -1327,8 +1359,30 @@ impl Owner {
             if self.reopened.contains(&run.id) {
                 continue;
             }
-            let Some((patch, frozen)) = self.delta_of(run, tick) else {
-                continue;
+            let (patch, frozen) = match self.delta_of(run, tick) {
+                None => continue,
+                Some(Delta::Frozen(patch)) => (patch, true),
+                Some(Delta::Live(patch)) => (patch, false),
+                // What its workspace brings in is not its agent's own: the
+                // footprint last derived stands, with the Δ it came from;
+                // with none, nothing is claimed and no Δ is named.
+                Some(Delta::Integrating) => {
+                    let (digest, footprint, analysis) = match self.footprints.get(&run.id) {
+                        Some(((digest, _), footprint, analysis)) => {
+                            (digest.clone(), footprint.clone(), *analysis)
+                        }
+                        None => (String::new(), Footprint::default(), Analysis::Pending),
+                    };
+                    participants.push(Participant {
+                        run_id: run.id.clone(),
+                        delta_sha256: digest,
+                        analysis,
+                        names: Some(footprint.names),
+                        unresolved: footprint.unresolved,
+                    });
+                    works.push((run.id.clone(), footprint));
+                    continue;
+                }
             };
             let digest = match fs::read(&patch) {
                 Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
@@ -1468,7 +1522,8 @@ impl Owner {
     }
 
     /// Record the missing outcomes of `landed`'s landing; `true` once none is
-    /// missing, or the landing is older than a day, or there is none.
+    /// missing, or the landing is older than a day, or there is none and
+    /// none is being recorded.
     fn measure_landing(
         &mut self,
         state: &State,
@@ -1479,7 +1534,17 @@ impl Owner {
     ) -> Result<bool> {
         let events = database.events_for_run(&landed.id)?;
         let Some(event) = events.iter().find(|e| e.event_type == measure::LANDED) else {
-            return Ok(true);
+            // A landing saves its run Applied before it records what it saw,
+            // all under the run's lock: there is none only if, the lock
+            // free, there is still none.
+            let Ok(_lock) = OperationLock::acquire(
+                &run_lock_path(state, &landed.id),
+                "run has a foreground owner",
+            ) else {
+                return Ok(false); // busy: try again on the next tick
+            };
+            let events = database.events_for_run(&landed.id)?;
+            return Ok(!events.iter().any(|e| e.event_type == measure::LANDED));
         };
         if Utc::now() - event.timestamp > chrono::Duration::hours(24) {
             return Ok(true);
@@ -1501,11 +1566,18 @@ impl Owner {
         let mut outcomes: Vec<Outcome> = Vec::new();
         for counterpart in missing {
             let current = runs.iter().find(|r| r.id == counterpart.identity.run_id);
-            let evaluation = match current
-                .and_then(|run| self.delta_of(run, tick).map(|(patch, _)| (run, patch)))
-            {
+            let evaluation = match current.and_then(|run| Some((run, self.delta_of(run, tick)?))) {
                 None => Evaluation::Gone,
-                Some((run, patch)) => self.evaluate_counterpart(run, &patch),
+                // An outcome is recorded once: unscorable now, rather than
+                // scored later against what its workspace brought in, or Gone.
+                Some((_, Delta::Integrating)) => Evaluation::Failed {
+                    error: "its workspace was mid-merge, mid-rebase or mid-cherry-pick".into(),
+                    world_digest: None,
+                    delta_sha256: None,
+                },
+                Some((run, Delta::Frozen(patch) | Delta::Live(patch))) => {
+                    self.evaluate_counterpart(run, &patch)
+                }
             };
             outcomes.push(measure::outcome::outcome(
                 &landing,
@@ -1589,34 +1661,51 @@ impl Owner {
         }
     }
 
-    /// The Δ that stands for `run` among Work not yet integrated, and whether
-    /// it is frozen: the kept patch of a delivered result or of a workspace
-    /// removed with its exact changes; the workspace as it is now for live
-    /// Work, snapshotted into the owner's scratch unless this tick already
-    /// did. Applied, closed and lost Work never lands, so it has none.
-    fn delta_of(&self, run: &RunRecord, tick: &mut Tick) -> Option<(PathBuf, bool)> {
+    /// The Δ that stands for `run` among Work not yet integrated: the kept
+    /// patch of a delivered result or of a workspace removed with its exact
+    /// changes; the workspace as it is now for live Work, snapshotted into
+    /// the owner's scratch unless this tick already did, or none while that
+    /// workspace is integrating. Applied, closed and lost Work never lands,
+    /// so it has none.
+    fn delta_of(&self, run: &RunRecord, tick: &mut Tick) -> Option<Delta> {
         let [candidate] = run.candidates.as_slice() else {
             return None;
         };
         if coherence::is_ready_unapplied(run) && run.outcome.review == ReviewState::Pending {
-            return Some((candidate.diff_path.clone(), true));
+            return Some(Delta::Frozen(candidate.diff_path.clone()));
         }
         if run.outcome.lifecycle != LifecycleState::Working {
             return None;
         }
-        let workspace = match (&run.mode, &run.attachment) {
+        let (workspace, attachment) = match (&run.mode, &run.attachment) {
             (RunMode::Attached, Some(attachment)) => match &attachment.workspace_removed {
-                Some(removal) if removal.exact => return Some((candidate.diff_path.clone(), true)),
+                Some(removal) if removal.exact => {
+                    return Some(Delta::Frozen(candidate.diff_path.clone()));
+                }
                 Some(_) => return None,
-                None => attachment.workspace.clone(),
+                None => (attachment.workspace.clone(), Some(attachment)),
             },
             (RunMode::Attached, None) => return None,
-            (RunMode::Native, _) => candidate.workspace_path.clone(),
+            (RunMode::Native, _) => (candidate.workspace_path.clone(), None),
         };
+        if tick.integrating.contains(&run.id) {
+            return Some(Delta::Integrating);
+        }
         let scratch = self.scratch.path().join(format!("{}.patch", run.id));
         if !tick.followed.contains(&run.id) {
             if !workspace.exists() {
                 return None;
+            }
+            match attachment.map_or(Ok(false), super::s0::integrating) {
+                Ok(false) => {}
+                Ok(true) => {
+                    tick.integrating.insert(run.id.clone());
+                    return Some(Delta::Integrating);
+                }
+                Err(error) => {
+                    tick.report(&error);
+                    return None;
+                }
             }
             let started = Instant::now();
             if let Err(error) = follow(&run.baseline_path, &workspace, &scratch) {
@@ -1627,7 +1716,7 @@ impl Owner {
             tick.cost.followed += 1;
             tick.followed.insert(run.id.clone());
         }
-        Some((scratch, false))
+        Some(Delta::Live(scratch))
     }
 
     /// Keep the stored verdict of every Ready result awaiting review, native
@@ -1663,7 +1752,7 @@ impl Owner {
                 .coherence
                 .as_ref()
                 .and_then(|c| c.validity.as_ref());
-            if !worth_storing(stored, &validity) {
+            if !worth_storing(stored, &validity, None) {
                 self.checked.insert(candidate.id.clone(), signal.clone());
                 continue;
             }
@@ -1694,10 +1783,6 @@ impl Owner {
     }
 }
 
-/// Whether the owner stores `validity` over `stored`: when it says something
-/// new (`worth_recording`), the first time the Work is checked at all, and
-/// when the world first moves under it, so the view never says "not checked"
-/// or "unmoved" about something it has seen move.
 /// The counterparts whose outcome a landed run already records.
 fn recorded_outcomes(events: &[EventRecord]) -> HashSet<String> {
     events
@@ -1711,9 +1796,33 @@ fn recorded_outcomes(events: &[EventRecord]) -> HashSet<String> {
         .collect()
 }
 
-fn worth_storing(stored: Option<&Validity>, validity: &Validity) -> bool {
-    stored.is_none_or(|stored| stored.world_changed != validity.world_changed)
-        || coherence::watch::worth_recording(stored, validity)
+/// Whether the owner stores `validity` over `stored`: when it says something
+/// new (`worth_recording`), the first time the Work is checked at all, when
+/// the world first moves under it, so the view never says "not checked" or
+/// "unmoved" about something it has seen move, when its reasons are others,
+/// and when it is the first since S0 last moved, at `moved`: a verdict on
+/// the source the Work integrated, though it may read as the last one.
+fn worth_storing(
+    stored: Option<&Validity>,
+    validity: &Validity,
+    moved: Option<chrono::DateTime<Utc>>,
+) -> bool {
+    let Some(stored) = stored else {
+        return true;
+    };
+    stored.world_changed != validity.world_changed
+        || !same_reasons(&stored.reasons, &validity.reasons)
+        || moved.is_some_and(|moved| stored.evaluated_at < moved)
+        || coherence::watch::worth_recording(Some(stored), validity)
+}
+
+/// Whether `a` and `b` give the same reasons: each code about the same path
+/// and fact, however it is worded and in whatever order.
+fn same_reasons(a: &[Reason], b: &[Reason]) -> bool {
+    let same =
+        |x: &Reason, y: &Reason| x.code == y.code && x.path == y.path && x.fact_id == y.fact_id;
+    let covers = |a: &[Reason], b: &[Reason]| a.iter().all(|x| b.iter().any(|y| same(x, y)));
+    covers(a, b) && covers(b, a)
 }
 
 /// Every attached run ready to auto-apply: finished, `Ready`, unreviewed,
@@ -2106,10 +2215,185 @@ mod tests {
             reasons: Vec::new(),
             analysis: crate::AnalysisLevel::FilesOnly,
         };
-        assert!(worth_storing(None, &validity(false)));
-        assert!(worth_storing(Some(&validity(false)), &validity(true)));
-        assert!(!worth_storing(Some(&validity(true)), &validity(true)));
-        assert!(!worth_storing(Some(&validity(false)), &validity(false)));
+        assert!(worth_storing(None, &validity(false), None));
+        assert!(worth_storing(Some(&validity(false)), &validity(true), None));
+        assert!(!worth_storing(Some(&validity(true)), &validity(true), None));
+        assert!(!worth_storing(
+            Some(&validity(false)),
+            &validity(false),
+            None
+        ));
+    }
+
+    /// At one world, a REFRESH for other reasons than the stored one is
+    /// stored: another code, another declaration in the same file, one
+    /// reason more. Wording, order and time are not reasons. Nor is S0 that
+    /// moved before the stored verdict, only one that moved since.
+    #[test]
+    fn other_reasons_and_the_first_verdict_since_s0_moved_are_stored() {
+        use crate::ReasonCode::{FactBroken, PatchConflict};
+        let at = Utc::now();
+        let reason = |code, fact: Option<&str>, detail: &str| Reason {
+            code,
+            fact_id: fact.map(str::to_owned),
+            path: Some("lib.rs".into()),
+            detail: detail.into(),
+        };
+        let refresh = |reasons: &[&Reason], at| Validity {
+            decision: Decision::Refresh,
+            evaluated_at: at,
+            world_digest: "w".into(),
+            world_changed: true,
+            changed_files: 1,
+            reasons: reasons.iter().map(|&reason| reason.clone()).collect(),
+            analysis: crate::AnalysisLevel::Symbols,
+        };
+        let conflict = reason(PatchConflict, None, "does not apply");
+        let scale = reason(FactBroken, Some("scale"), "scale changed");
+        let shift = reason(FactBroken, Some("shift"), "shift changed");
+        let later = at + chrono::Duration::seconds(5);
+        let worth = |stored: &[&Reason], now: &[&Reason]| {
+            worth_storing(Some(&refresh(stored, at)), &refresh(now, later), None)
+        };
+        assert!(worth(&[&conflict], &[&scale]), "ot-09b");
+        assert!(worth(&[&scale], &[&shift]), "another declaration");
+        assert!(worth(&[&scale], &[&scale, &shift]), "one reason more");
+        assert!(worth(&[&scale, &shift], &[&scale]), "one reason less");
+        let reworded = reason(FactBroken, Some("scale"), "worded otherwise");
+        assert!(!worth(&[&scale, &shift], &[&shift, &reworded]));
+
+        let stored = refresh(&[&scale], at);
+        let moved = |by: i64| Some(at + chrono::Duration::seconds(by));
+        assert!(worth_storing(
+            Some(&stored),
+            &refresh(&[&scale], later),
+            moved(1)
+        ));
+        assert!(!worth_storing(
+            Some(&stored),
+            &refresh(&[&scale], later),
+            moved(-1)
+        ));
+        assert!(!worth_storing(
+            Some(&stored),
+            &refresh(&[&scale], later),
+            None
+        ));
+    }
+
+    /// Hooks' marks are the fast pass's alone: each recorded once, in the
+    /// order made, whether one or more wait; never by a tick. A mark on Work
+    /// the owner holds meanwhile waits for a later pass.
+    #[test]
+    fn the_fast_pass_alone_records_each_mark_once_in_order() {
+        use super::super::{inbox, registration};
+
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = source::git_command(dir);
+            git.args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"]);
+            assert!(git.args(args).status().unwrap().success(), "git {args:?}");
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "--quiet", "-m", "initial"]);
+        let state = State::discover(Some(temp.path().join("state"))).unwrap();
+        state.initialize().unwrap();
+        let workspace = root.with_file_name("x");
+        git(
+            &root,
+            &["worktree", "add", "--quiet", workspace.to_str().unwrap()],
+        );
+        let session = crate::RuntimeSession {
+            provider: "claude".into(),
+            session_id: "s1".into(),
+            source: "startup".into(),
+            started_at: Utc::now(),
+            ended_at: None,
+            end_reason: None,
+            model: None,
+            subagent: None,
+        };
+        let work = registration::discovered(&state, &root, &workspace, session, None);
+        let work = work.unwrap().unwrap();
+        let mark = |what| {
+            // A mark's name is its time to the millisecond.
+            thread::sleep(Duration::from_millis(2));
+            let mark = inbox::Mark {
+                root: root.clone(),
+                workspace: workspace.clone(),
+                provider: "claude".into(),
+                session_id: "s1".into(),
+                locked_here: false,
+                at: Utc::now(),
+                what,
+            };
+            inbox::mark(&state, &mark).unwrap();
+        };
+        let waiting = |message: &str| {
+            inbox::Marked::NeedsYou(crate::NeedsYou {
+                kind: crate::NeedsYouKind::Permission,
+                message: message.into(),
+                at: Utc::now(),
+                transcript: None,
+                provider: "claude".into(),
+                session_id: "s1".into(),
+            })
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let pass = || {
+            let errors = fast_pass(&state, &root, scratch.path(), &mut true);
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+        let heard = || -> Vec<String> {
+            let db = Database::open_read_only(state.db_path()).unwrap();
+            let events = db.events_for_run(&work).unwrap().into_iter();
+            events
+                .filter(|event| event.event_type == "runtime.needs_you")
+                .map(|event| event.payload["message"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let left = || inbox::files(&state.root.join("marks"), "json").len();
+
+        mark(waiting("one"));
+        let mut owner = Owner::new(root.clone(), SourceKind::Git).unwrap();
+        assert_eq!(owner.tick(&state).error, None);
+        assert_eq!((heard().len(), left()), (0, 1), "a tick takes no mark");
+        pass();
+        assert_eq!(heard(), ["one"]);
+
+        mark(waiting("two"));
+        mark(waiting("three"));
+        pass();
+        assert_eq!(heard(), ["one", "two", "three"]);
+
+        // The owner holds the Work, as a tick does to record a verdict.
+        let held = OperationLock::acquire(&run_lock_path(&state, &work), "a tick").unwrap();
+        mark(waiting("four"));
+        pass();
+        assert_eq!((heard().len(), left()), (3, 1));
+        drop(held);
+        assert_eq!(owner.tick(&state).error, None);
+        assert_eq!((heard().len(), left()), (3, 1));
+        pass();
+        pass();
+        assert_eq!(heard(), ["one", "two", "three", "four"]);
+
+        // The end after a wait, in one pass: the wait is its session's.
+        mark(waiting("five"));
+        mark(inbox::Marked::SessionEnd {
+            reason: "exit".into(),
+        });
+        pass();
+        assert_eq!(heard(), ["one", "two", "three", "four", "five"]);
+        let run = state.load_run(&work).unwrap();
+        let attachment = run.attachment.unwrap();
+        assert_eq!(attachment.needs_you.unwrap().message, "five");
+        assert_eq!(attachment.sessions[0].end_reason.as_deref(), Some("exit"));
+        assert_eq!(left(), 0);
     }
 
     #[test]
@@ -2133,6 +2417,85 @@ mod tests {
         let runs = [waiting, reviewed];
         let rows: Vec<&str> = view_rows(&runs).iter().map(|run| run.id.as_str()).collect();
         assert_eq!(rows, ["waiting"]);
+    }
+
+    /// A landing saves its run Applied, then records `interaction.landed`,
+    /// all under the run's lock. The owner measuring in between finds the
+    /// lock busy and looks again on its next tick, which records each
+    /// counterpart's outcome once the landing is recorded. With the lock free
+    /// and still no landing, there is none to measure.
+    #[test]
+    fn a_landing_still_being_recorded_is_measured_once_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::discover(Some(temp.path().join("state"))).unwrap();
+        state.initialize().unwrap();
+        let applied = |id: &str| {
+            let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+                "id": id, "task": "t", "exact_prompt": "t",
+                "source_path": "/source", "source_kind": "directory", "source_git_head": null,
+                "source_fingerprint": "f", "baseline_path": "/baseline", "baseline_commit": "abc",
+                "status": "ready_for_evaluation", "created_at": "2026-12-14T00:00:00Z",
+                "completed_at": "2026-12-14T00:10:00Z",
+                "environment": {"dispatch_version":"test","os":"test","architecture":"test","execution_backend":"local","timeout_secs":30,"cpus":1.0,"memory":"1g","max_parallel":1},
+                "evaluation": null, "applied_candidate": null
+            }))
+            .unwrap();
+            run.outcome.lifecycle = LifecycleState::Finished;
+            run.outcome.application = ApplicationState::Applied;
+            fs::create_dir_all(state.run_dir(id)).unwrap();
+            state.save_run(&run).unwrap();
+            Database::open(state.db_path())
+                .unwrap()
+                .sync_run(&run)
+                .unwrap();
+            run
+        };
+        let runs = [applied("LANDING"), applied("UNRECORDED")];
+        let mut owner = Owner::new(PathBuf::from("/source"), SourceKind::Directory).unwrap();
+        let mut tick = Tick::default();
+        let held = OperationLock::acquire(&run_lock_path(&state, "LANDING"), "a landing").unwrap();
+
+        owner.measure(&state, &runs, &mut tick);
+        assert!(!owner.measured.contains("LANDING"), "still being recorded");
+        assert!(
+            owner.measured.contains("UNRECORDED"),
+            "none, and none being recorded"
+        );
+
+        let counterpart = |id: &str| {
+            serde_json::json!({"run_id": id, "s0": null, "delta_sha256": "",
+                "analysis": "analyzed", "unresolved": 0, "prior": null, "interactions": []})
+        };
+        let landing = serde_json::json!({
+            "version": 1, "status": "observed", "detail": null,
+            "landed": {"run_id": "LANDING", "s0": "abc", "delta_sha256": "", "applied_by": "human"},
+            "world_before": null, "world_after": null, "projection_computed_at": null,
+            "counterparts": [counterpart("C1"), counterpart("C2")],
+        });
+        let db = Database::open(state.db_path()).unwrap();
+        let event = EventRecord {
+            run_id: "LANDING".into(),
+            event_type: measure::LANDED.into(),
+            timestamp: Utc::now(),
+            payload: landing,
+            ..EventRecord::default()
+        };
+        persist_event(&state, &db, event, &mut state.load_run("LANDING").unwrap()).unwrap();
+        drop(held);
+        owner.measure(&state, &runs, &mut tick);
+        owner.measure(&state, &runs, &mut tick);
+
+        assert_eq!(tick.error, None);
+        assert!(owner.measured.contains("LANDING"));
+        let outcomes = |id: &str| -> Vec<String> {
+            let events = db.events_for_run(id).unwrap().into_iter();
+            events
+                .filter(|event| event.event_type == measure::OUTCOME)
+                .map(|event| event.payload["counterpart_run_id"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(outcomes("LANDING"), ["C1", "C2"]);
+        assert_eq!(outcomes("UNRECORDED"), Vec::<String>::new());
     }
 
     /// From the moment a session's reopen is noted, the Work it reopened is
