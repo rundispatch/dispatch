@@ -3596,3 +3596,49 @@ fn a_subagent_result_a_follow_up_reopened_is_offered_to_no_one_until_it_closes()
     given.close();
     fresh.close();
 }
+
+/// A subagent's result a follow-up reopened is in no batch: `propose_landing`
+/// and an ID-less accept off a terminal propose the same batch of the other
+/// results, and leave it out without a word.
+#[test]
+fn a_subagent_result_a_follow_up_reopened_is_in_no_batch() {
+    let mut p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree(&format!("agent-{SUBAGENT}"), true);
+    let old = p.subagent_start(&worktree);
+    fs::write(worktree.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+    p.subagent_stop(&worktree);
+    p.ok(&["finish", &old]);
+    let a = p.work("wt-a", &[("src/a.rs", "pub fn a() {}\n")]);
+    let b = p.work("wt-b", &[("src/b.rs", "pub fn b() {}\n")]);
+    p.quiet();
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    let members = |mcp: &mut Mcp| {
+        let proposal = mcp.tool("propose_landing", json!({}));
+        assert_eq!(proposal["left_out"], json!([]), "{proposal}");
+        let mut ids: Vec<String> = proposal["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        (ids, proposal["batch"].as_str().unwrap().to_owned())
+    };
+    let mut all = vec![old.clone(), a.clone(), b.clone()];
+    all.sort();
+    assert_eq!(members(&mut mcp).0, all);
+
+    reopen_noted_only(&p, &worktree);
+    let (ids, batch) = members(&mut mcp);
+    all.retain(|id| *id != old);
+    assert_eq!(ids, all);
+    let offer = text(&p.dispatch(&["accept"]));
+    assert!(
+        offer.contains("2 results can land together")
+            && offer.contains(&format!("dispatch accept --expect {batch}"))
+            && !offer.contains(&old),
+        "{offer}"
+    );
+    mcp.close();
+}
