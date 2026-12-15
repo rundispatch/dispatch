@@ -1075,7 +1075,15 @@ pub(crate) fn next_step(
 /// `refs/dispatch/source`.
 fn resume_step(run: &RunRecord, source: Option<&s0::Recorded>) -> Option<String> {
     let attachment = run.attachment.as_ref()?;
-    let (_, since) = run.s0_commit()?;
+    let (_, mut since) = run.s0_commit()?;
+    // A time with no fraction of a second is a discovered session's start,
+    // as its lock gives it (`ps -o lstart=`): whole seconds, and on Linux
+    // whole seconds since boot added to the boot's whole second. The session
+    // began up to two seconds after it, so a source recorded in those two
+    // seconds may have come before the session: it is not one to merge.
+    if since.timestamp_subsec_nanos() == 0 {
+        since += chrono::TimeDelta::seconds(2);
+    }
     let source = source.filter(|source| source.at > since)?;
     let resumable = awaits_review(run)
         && run.outcome.closed.is_none()
@@ -4447,6 +4455,17 @@ mod tests {
         reopened.attachment.as_mut().unwrap().s0_since =
             Some("2026-11-10T09:30:00Z".parse().unwrap());
         assert_eq!(refresh(&reopened, Some(&before)).0, resume);
+        // A start in whole seconds is a discovered session's, from its lock,
+        // which can be up to two seconds before it began: a source recorded
+        // within those may have come first. A hook's start is exact.
+        let within_two = landed("2026-11-10T10:00:01.900Z");
+        assert_eq!(refresh(&unmoved, Some(&within_two)).0, rerun);
+        let after_two = landed("2026-11-10T10:00:02.100Z");
+        assert_eq!(refresh(&unmoved, Some(&after_two)).0, resume);
+        let mut hooked = unmoved.clone();
+        hooked.created_at = "2026-11-10T10:00:00.250Z".parse().unwrap();
+        let just_after = landed("2026-11-10T10:00:00.400Z");
+        assert_eq!(refresh(&hooked, Some(&just_after)).0, resume);
         // Nobody resumes a subagent's session by hand: a new one in its
         // worktree goes on from its Work.
         let mut subagent = run.clone();

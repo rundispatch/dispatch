@@ -1331,6 +1331,13 @@ fn discovered_and_hook_work_are_both_told_to_resume_and_merge_the_landing() {
     assert!(provenance(&hook_work)["workspace_at_start"].is_object());
     p.edit(&found, 2);
     p.edit(&hooked, 3);
+    // The start a discovered session's lock gives may be up to two seconds
+    // early: a landing is known to come after the session only past those.
+    let started = &p.run(&found_work)["attachment"]["sessions"][0]["started_at"];
+    let started: chrono::DateTime<chrono::Utc> = serde_json::from_value(started.clone()).unwrap();
+    wait_until("two seconds past the discovered session's start", || {
+        chrono::Utc::now() > started + chrono::TimeDelta::seconds(2)
+    });
     let commit = land(&p, 4);
     let resume = |worktree: &Path| {
         format!(
