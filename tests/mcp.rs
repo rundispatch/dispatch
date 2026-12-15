@@ -896,6 +896,9 @@ impl Mcp {
     }
 
     /// Close stdin: the server exits 0 within a second, writing nothing more.
+    /// One that does not fails with what its threads wait in at that second,
+    /// and when it exited, if it did within a minute: a server still reading
+    /// stdin, one held elsewhere and one only slow each show as such.
     fn close(mut self) {
         drop(self.stdin.take());
         let closed = Instant::now();
@@ -903,10 +906,18 @@ impl Mcp {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
-            assert!(
-                closed.elapsed() < Duration::from_secs(1),
-                "dispatch mcp still runs a second after stdin closed"
-            );
+            if closed.elapsed() >= Duration::from_secs(1) {
+                let threads = threads(self.child.id());
+                let mut exited = None;
+                while exited.is_none() && closed.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    exited = self.child.try_wait().unwrap().map(|_| closed.elapsed());
+                }
+                panic!(
+                    "dispatch mcp still runs a second after stdin closed; it exited after \
+                     {exited:?}; its threads at that second: {threads}"
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "{status}");
@@ -921,6 +932,30 @@ impl Drop for Mcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Each thread of process `pid` as Linux shows it: its id, name, state and
+/// the kernel function it waits in. Nothing elsewhere.
+fn threads(pid: u32) -> String {
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    let tasks = fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten();
+    let threads: Vec<String> = tasks
+        .flatten()
+        .map(|task| {
+            let stat = read(task.path().join("stat"));
+            let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.get(..1));
+            format!(
+                "{} {} {} {}",
+                task.file_name().to_string_lossy(),
+                read(task.path().join("comm")).trim(),
+                state.unwrap_or("?"),
+                read(task.path().join("wchan")),
+            )
+        })
+        .collect();
+    threads.join("; ")
 }
 
 /// A tool call's answer, checked as a result, its text parsed.
@@ -3147,6 +3182,65 @@ fn start_holds_to_max_running_counting_its_own_launch_before_its_run_is_created(
     until("its run created", || p.created(&id));
     assert_eq!(mcp.refused("start", task), full);
     assert_eq!(p.launched(), [id]);
+    mcp.close();
+}
+
+/// A run waiting on the person holds no place: with room for one, a launch
+/// starts while the first run waits on its question, and while that one
+/// runs, the next is refused.
+#[test]
+fn a_run_waiting_on_the_person_holds_no_place_and_a_running_one_does() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (p, mut mcp) = server();
+    // It asks, as the native prompt tells an agent to, and exits.
+    let codex = p.temp.path().join("codex");
+    let ask = json!({"type": "item.completed", "item": {"type": "agent_message", "text":
+        json!({"dispatch_checkpoint": {"version": 1, "question": "Which label?", "choices": []}})
+            .to_string()}});
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex fixture'; exit 0; fi\n\
+             printf '%s\\n' '{ask}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let yml = format!("harnesses:\n  codex:\n    executable: {codex:?}\n");
+    fs::write(p.root.join("dispatch.yml"), yml).unwrap();
+    p.allow(&["codex", "fake-timeout"], 1);
+    mcp.initialize();
+    let asking = mcp.tool("start", json!({"agent": "codex", "task": "label it"}))["id"].clone();
+    let woke = mcp.tool("wait", json!({"ids": [asking], "timeout_s": 300}));
+    assert_eq!(woke["woke"], "needs_you", "{woke}");
+    assert_eq!(woke["work"][0]["state"], "question", "{woke}");
+
+    // Its `dispatch run` holds the place until this server reaped it, and a
+    // refused `start` launches nothing, so it is sent again until then.
+    let task = json!({"agent": "fake-timeout", "task": "take your time"});
+    let full = "1 of this project's native runs is running, and its launch consent allows 1 at \
+                once; wait for one to finish, then start again.";
+    let mut answer = Value::Null;
+    until("a place while the first waits on the person", || {
+        answer = mcp.call("start", task.clone());
+        answer["result"]["isError"] != true || answer["result"]["content"][0]["text"] != full
+    });
+    let running = result(&answer)["id"].clone();
+    until("its run created", || p.created(running.as_str().unwrap()));
+    assert_eq!(mcp.refused("start", task), full);
+    let rows = mcp.tool("work", json!({}))["work"].clone();
+    let state = |id: &Value| {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == *id);
+        row.map(|row| row["state"].clone())
+    };
+    assert_eq!(state(&asking), Some(json!("question")), "{rows}");
+    assert_eq!(state(&running), Some(json!("working")), "{rows}");
+    assert_eq!(p.launched().len(), 2);
     mcp.close();
 }
 

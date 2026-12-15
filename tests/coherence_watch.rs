@@ -276,6 +276,20 @@ printf '{{"type":"result","model":"%s"}}\n' "$model"
         )
     }
 
+    /// The watcher's events in the order they were recorded, each with the
+    /// decision it carries.
+    fn verdicts(&self) -> Result<Vec<(String, String)>> {
+        let db = rusqlite::Connection::open(self.state.join("dispatch.db"))?;
+        let verdicts = db
+            .prepare(
+                "SELECT event_type, json_extract(payload_json, '$.coherence.decision') FROM events \
+                 WHERE event_type LIKE 'coherence.%' ORDER BY id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(verdicts)
+    }
+
     fn loaded(&self, id: &str) -> Result<dispatch::RunRecord> {
         State::discover(Some(self.state.clone()))?.load_run(id)
     }
@@ -466,12 +480,17 @@ fn conflicting_edit_is_recorded_before_release_and_never_kills_in_observe_or_pla
 fn stop_mode_kills_the_agent_when_the_work_is_stale() -> Result<()> {
     // A refresh stops only with `stop_on_refresh`; an already-applied patch
     // (a stop verdict) always stops in `stop` mode.
-    for (coherence, edit) in [
+    for (coherence, edit, decision) in [
         (
             "  poll_secs: 1\n  mid_run: stop\n  stop_on_refresh: true\n",
             "// human edit\n",
+            "refresh",
         ),
-        ("  poll_secs: 1\n  mid_run: stop\n", "// delivered\n"),
+        (
+            "  poll_secs: 1\n  mid_run: stop\n",
+            "// delivered\n",
+            "stop",
+        ),
     ] {
         let f = Fixture::new(coherence)?;
         let mut child = f.start()?;
@@ -492,8 +511,16 @@ fn stop_mode_kills_the_agent_when_the_work_is_stale() -> Result<()> {
         assert_eq!(output.status.code(), Some(1), "{result}");
         assert_eq!(result["execution"]["failure"], "stale_work");
         assert_eq!(result["outcome"]["work_result"], "cancelled");
-        assert_eq!(f.event_count("coherence.invalidated"), 1);
-        assert_eq!(f.event_count("coherence.stopped"), 1);
+        // The one verdict the edit gives, then the stop it warrants: the
+        // source moves once, against a whole change.
+        let verdict = |kind: &str| (kind.to_owned(), decision.to_owned());
+        assert_eq!(
+            f.verdicts()?,
+            [
+                verdict("coherence.invalidated"),
+                verdict("coherence.stopped")
+            ]
+        );
         let id = result["run_id"].as_str().unwrap();
         let run = f.loaded(id)?;
         assert_eq!(run.status, dispatch::RunStatus::Interrupted);
@@ -549,22 +576,24 @@ fn a_file_read_while_it_is_written_is_a_refresh_and_then_the_stop() -> Result<()
     wait_until(|| Ok(!alive(pid)))?;
     let result = Fixture::result(&child.output()?)?;
     assert_eq!(result["execution"]["failure"], "stale_work");
-    let db = rusqlite::Connection::open(f.state.join("dispatch.db"))?;
-    let verdicts = db
-        .prepare(
-            "SELECT event_type, json_extract(payload_json, '$.coherence.decision') FROM events \
-             WHERE event_type LIKE 'coherence.%' ORDER BY id",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    // A check hashes the source, then has Git apply the change to it: one
+    // that hashed the empty file and found the change applied gives the
+    // stop with the empty file's digest. A check that ends before the
+    // watcher does then records the stop again, with the written file's,
+    // and stops nothing: the run is stopped once, for the first.
+    let verdicts = f.verdicts()?;
+    let stop = ("coherence.invalidated".to_owned(), "stop".to_owned());
+    let (first, after) = verdicts.split_at(verdicts.len().min(3));
     assert_eq!(
-        verdicts,
+        first,
         [
             ("coherence.invalidated".into(), "refresh".into()),
-            ("coherence.invalidated".into(), "stop".into()),
+            stop.clone(),
             ("coherence.stopped".into(), "stop".into()),
-        ]
+        ],
+        "{verdicts:?}"
     );
+    assert!(after.iter().all(|verdict| *verdict == stop), "{verdicts:?}");
     Ok(())
 }
 
