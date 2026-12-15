@@ -257,16 +257,10 @@ pub(crate) fn mark_tasks(
         };
     };
     // Lists no stop has written for a day are of sessions long over.
-    for entry in fs::read_dir(state.root.join(TASKS))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let age = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed());
-        if age.is_ok_and(|age| age.is_ok_and(|age| age > Duration::from_secs(24 * 60 * 60))) {
+    let entries = fs::read_dir(state.root.join(TASKS));
+    for entry in entries.into_iter().flatten().flatten() {
+        let modified = entry.metadata().and_then(|m| m.modified());
+        if modified.is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 24 * 60 * 60)) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -321,10 +315,7 @@ fn end_not_running(
             .flatten()
     };
     let sessions = run.attachment.as_ref().map_or(&[][..], |a| &a.sessions[..]);
-    if !sessions
-        .iter()
-        .any(|session| ends(session, sessions).is_some())
-    {
+    if !sessions.iter().any(|s| ends(s, sessions).is_some()) {
         return Ok(());
     }
     let Ok(_lock) = OperationLock::acquire(
@@ -357,15 +348,8 @@ fn end_not_running(
     let mut db = Database::open(state.db_path())?;
     db.sync_run(&run)?;
     for (kept, payload) in ended {
-        let event = EventRecord {
-            run_id: run.id.clone(),
-            candidate_label: None,
-            event_type: "runtime.session_ended".into(),
-            timestamp: Utc::now(),
-            payload,
-            ..EventRecord::default()
-        };
-        persist_event(state, &db, event, &mut run)?;
+        let kind = "runtime.session_ended";
+        super::inbox::record(state, &db, &mut run, kind, Utc::now(), payload)?;
         let _ = fs::remove_file(kept);
     }
     Ok(())
