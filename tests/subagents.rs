@@ -1594,6 +1594,262 @@ fn discovery_of_a_subagent_records_no_process() {
     parent.stop();
 }
 
+/// A shell a subagent runs in the background, by the task ID its payloads
+/// give it.
+const SHELL: &str = "bg1e8hr4t";
+
+/// `PostToolUse` of a `Bash` command that `agent` ran in the background as
+/// task `task`, as Claude Code 2.1.335 sends it (the lock probe).
+fn background_bash(cwd: &Path, agent: &str, task: &str) -> String {
+    let mut fields = head(cwd);
+    fields.extend([
+        ("permission_mode", "acceptEdits".into()),
+        ("agent_id", agent.into()),
+        ("agent_type", KIND.into()),
+        ("effort", json!({"level": "xhigh"})),
+        ("hook_event_name", "PostToolUse".into()),
+        ("tool_name", "Bash".into()),
+        (
+            "tool_input",
+            json!({"command": "sleep 150", "description": "Wait 150 seconds in the background",
+                   "run_in_background": true}),
+        ),
+        (
+            "tool_response",
+            json!({"stdout": "", "stderr": "", "interrupted": false, "isImage": false,
+                   "noOutputExpected": false, "backgroundTaskId": task,
+                   "backgroundOutputPath": format!("/tmp/claude-502/p/{PARENT}/tasks/{task}.output")}),
+        ),
+        ("tool_use_id", "toolu_01QkBqiPwYri1VLsUyHGXj54".into()),
+        ("duration_ms", 742.into()),
+    ]);
+    payload(&fields)
+}
+
+/// The tasks a session's stops list running (`background_tasks`): its
+/// subagents `agents`, then its shells `shells`.
+fn running(agents: &[&str], shells: &[&str]) -> Value {
+    let agents = agents.iter().map(|id| {
+        json!({"id": id, "type": "subagent", "status": "running",
+               "description": "A: append and background sleep", "agent_type": KIND})
+    });
+    let shells = shells.iter().map(|id| {
+        json!({"id": id, "type": "shell", "status": "running",
+               "description": "Wait 150 seconds in the background", "command": "sleep 150"})
+    });
+    agents.chain(shells).collect()
+}
+
+/// `SubagentStop` of `agent` (its ID and type), or for `None` its parent's
+/// `Stop`, as Claude Code 2.1.335 sends them (the lock probe): listing
+/// `tasks` running, or, for `None`, without the list, as 2.1.296 sent them.
+/// Claude Code's own agents, of no type, send no last message.
+fn stop_listing(cwd: &Path, agent: Option<(&str, &str)>, tasks: Option<Value>) -> String {
+    let mut fields = head(cwd);
+    fields.push(("permission_mode", "acceptEdits".into()));
+    if let Some((agent, kind)) = agent {
+        fields.extend([("agent_id", agent.into()), ("agent_type", kind.into())]);
+    }
+    let event = if agent.is_some() {
+        "SubagentStop"
+    } else {
+        "Stop"
+    };
+    fields.extend([
+        ("effort", json!({"level": "xhigh"})),
+        ("hook_event_name", event.into()),
+        ("stop_hook_active", false.into()),
+    ]);
+    if let Some((agent, _)) = agent {
+        let transcript =
+            format!("/home/u/.claude/projects/p/{PARENT}/subagents/agent-{agent}.jsonl");
+        fields.push(("agent_transcript_path", transcript.into()));
+    }
+    if agent.is_none_or(|(_, kind)| !kind.is_empty()) {
+        fields.push(("last_assistant_message", "Done.".into()));
+    }
+    if let Some(tasks) = tasks {
+        fields.extend([("background_tasks", tasks), ("session_crons", json!([]))]);
+    }
+    payload(&fields)
+}
+
+/// What the worktree's lock holds: Dispatch never writes it.
+fn locked(p: &Project, worktree: &Path) -> String {
+    fs::read_to_string(p.gitdir(worktree).join("locked")).unwrap()
+}
+
+/// The lock probe's case (Claude Code 2.1.335): a subagent's run stops while
+/// a shell it started runs, and Claude Code keeps its worktree's agent lock
+/// for good. The shell's end resumes it, and it stops again. Its session
+/// stays open through every stop of its own and while a later stop lists the
+/// shell, and ends once a later stop of its parent lists neither: its Work
+/// then finishes by consent, the lock still there as Claude Code left it.
+#[test]
+fn a_subagent_stopped_with_a_shell_running_ends_once_claude_code_lists_neither() {
+    let mut p = Project::new(&["true"]);
+    p.consent();
+    let parent = Parent::start();
+    let worktree = p.subagent(A, "HEAD", Some(&parent));
+    let lock = locked(&p, &worktree);
+    let id = p.start(&worktree, A);
+    p.start_owner();
+    p.edit(&worktree, 3);
+    let own = |tasks| stop_listing(&worktree, Some((A, KIND)), Some(tasks));
+    let parents = |tasks| stop_listing(&p.root, None, Some(tasks));
+    for input in [
+        background_bash(&worktree, A, SHELL),
+        own(running(&[A], &[SHELL])),
+        parents(running(&[], &[SHELL])),
+        // The shell ends: Claude Code resumes the subagent, which stops.
+        subagent_start(&worktree, A, KIND),
+        own(running(&[A], &[])),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.ticks();
+    let run = p.run(&id);
+    assert!(open(&run) && stopped(&run) && !finished(&run), "{run}");
+    assert_eq!(run["attachment"]["sessions"].as_array().unwrap().len(), 1);
+
+    assert_eq!(p.claude(&parents(running(&[], &[]))), Value::Null);
+    let run = p.until(&id, "finished by consent", finished);
+    assert_eq!(session(&run, 0)["end_reason"], "not_running", "{run}");
+    assert_eq!(run["outcome"]["work_result"], "ready", "{run}");
+    assert!(p.delta(&id).contains("+    n * 3"));
+    let ended = p.events(&id, "runtime.session_ended");
+    let [ended] = &ended[..] else {
+        panic!("one end: {ended:?}");
+    };
+    assert_eq!(ended["reason"], "not_running");
+    assert_eq!(ended["stop"]["event"], "SubagentStop");
+    assert_eq!(
+        ended["stop"]["tasks"],
+        json!([{"id": A, "type": "subagent"}])
+    );
+    assert_eq!(ended["later"]["event"], "Stop");
+    assert_eq!(ended["later"]["tasks"], json!([]));
+    assert_eq!(locked(&p, &worktree), lock);
+    parent.stop();
+}
+
+/// The same stop's session stays open while a later stop lists it or a
+/// shell its stop listed, comes from another session, lists nothing (as
+/// 2.1.296 sent it) or is its own. A later stop of Claude Code's own agent
+/// that lists neither ends it; a resume after that opens a session again,
+/// which ends the same way. With no consent, the Work waits for the person.
+#[test]
+fn a_stopped_subagent_runs_on_while_a_later_stop_lists_it_or_its_shell_or_says_nothing() {
+    let mut p = Project::new(&[]);
+    let parent = Parent::start();
+    let worktree = p.subagent(B, "HEAD", Some(&parent));
+    let lock = locked(&p, &worktree);
+    let id = p.start(&worktree, B);
+    p.start_owner();
+    let own = |tasks| stop_listing(&worktree, Some((B, KIND)), Some(tasks));
+    let parents = |tasks| stop_listing(&p.root, None, tasks);
+    let another = stop_listing(&p.root, None, Some(running(&[], &[])))
+        .replace(PARENT, "5b2d0c3e-61f7-4a8e-9d14-7c0b9e2a4f63");
+    assert_eq!(p.claude(&background_bash(&worktree, B, SHELL)), Value::Null);
+    assert_eq!(p.claude(&own(running(&[B], &[SHELL]))), Value::Null);
+    for input in [
+        another,
+        parents(None),
+        parents(Some(running(&[B], &[]))),
+        parents(Some(running(&[], &[SHELL]))),
+        own(running(&[B], &[SHELL])),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+        p.ticks();
+        let run = p.run(&id);
+        assert!(open(&run) && stopped(&run), "{input}: {run}");
+    }
+    assert!(p.events(&id, "runtime.session_ended").is_empty());
+
+    let internal = stop_listing(&p.root, Some((INTERNAL[0], "")), Some(running(&[], &[])));
+    assert_eq!(p.claude(&internal), Value::Null);
+    let run = p.until(&id, "its session ends", ended);
+    assert_eq!(session(&run, 0)["end_reason"], "not_running", "{run}");
+    p.ticks();
+    assert_eq!(p.run(&id)["outcome"]["lifecycle"], "working");
+
+    // Claude Code resumes it: a session of the same Work runs again.
+    assert_eq!(p.claude(&subagent_start(&worktree, B, KIND)), Value::Null);
+    assert_eq!(p.work_in(&worktree).as_deref(), Some(id.as_str()));
+    assert!(open(&p.run(&id)));
+    assert_eq!(p.claude(&own(running(&[B], &[]))), Value::Null);
+    p.ticks();
+    assert!(open(&p.run(&id)));
+    assert_eq!(p.claude(&parents(Some(running(&[], &[])))), Value::Null);
+    let run = p.until(&id, "its second session ends", ended);
+    assert_eq!(session(&run, 1)["end_reason"], "not_running", "{run}");
+    assert_eq!(p.events(&id, "runtime.session_ended").len(), 2);
+    assert_eq!(locked(&p, &worktree), lock);
+    parent.stop();
+}
+
+/// Its parent exiting still ends a session that stopped with its shell
+/// running, as it did before Claude Code listed its tasks.
+#[test]
+fn a_subagent_stopped_with_a_shell_running_still_ends_when_its_parent_exits() {
+    let mut p = Project::new(&[]);
+    let parent = Parent::start();
+    let worktree = p.subagent(C, "HEAD", Some(&parent));
+    let id = p.start(&worktree, C);
+    p.start_owner();
+    for input in [
+        background_bash(&worktree, C, SHELL),
+        stop_listing(&worktree, Some((C, KIND)), Some(running(&[C], &[SHELL]))),
+        stop_listing(&p.root, None, Some(running(&[], &[SHELL]))),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.ticks();
+    assert!(open(&p.run(&id)));
+    parent.stop();
+    let run = p.until(&id, "its session ends", ended);
+    assert_eq!(session(&run, 0)["end_reason"], "process_gone", "{run}");
+}
+
+/// Discovery can record the worktree's Work before `SubagentStart` does,
+/// with a session of its own that names no parent session. The subagent's
+/// sessions both end once a later stop of the parent the hook recorded lists
+/// neither it nor its shell.
+#[test]
+fn a_subagent_discovery_recorded_first_ends_by_its_hooks_parent_session() {
+    let mut p = Project::new(&[]);
+    let parent = Parent::start();
+    p.start_owner();
+    let worktree = p.subagent(G, "HEAD", Some(&parent));
+    until("discovery registers it", || p.work_in(&worktree).is_some());
+    let id = p.work_in(&worktree).unwrap();
+    let reply = p.claude(&subagent_start(&worktree, G, KIND));
+    assert!(
+        reply["systemMessage"].as_str().unwrap().contains(&id),
+        "{reply}"
+    );
+    for input in [
+        background_bash(&worktree, G, SHELL),
+        stop_listing(&worktree, Some((G, KIND)), Some(running(&[G], &[SHELL]))),
+        stop_listing(&p.root, None, Some(running(&[], &[SHELL]))),
+    ] {
+        assert_eq!(p.claude(&input), Value::Null, "{input}");
+    }
+    p.ticks();
+    let run = p.run(&id);
+    assert_eq!(run["attachment"]["sessions"].as_array().unwrap().len(), 2);
+    assert!(open(&run) && stopped(&run), "{run}");
+    assert_eq!(
+        p.claude(&stop_listing(&p.root, None, Some(running(&[], &[])))),
+        Value::Null
+    );
+    let run = p.until(&id, "both sessions end", ended);
+    for at in [0, 1] {
+        assert_eq!(session(&run, at)["end_reason"], "not_running", "{run}");
+    }
+    parent.stop();
+}
+
 /// `dispatch accept` without a terminal: it proposes, decides nothing, and
 /// names the batch digest to accept.
 fn propose(p: &Project) -> (String, String) {
