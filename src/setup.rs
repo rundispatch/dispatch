@@ -392,7 +392,7 @@ fn atomic_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(
     lock.sync_all()?;
     #[cfg(unix)]
     {
-        // Let go of before it closes: a process forked meanwhile keeps a
+        // Let go of it before it closes: a process forked meanwhile keeps a
         // copy of the descriptor until it execs, and a lock let go of only
         // by closing stays held with it.
         // SAFETY: unlocks only the descriptor locked above.

@@ -576,24 +576,17 @@ fn a_file_read_while_it_is_written_is_a_refresh_and_then_the_stop() -> Result<()
     wait_until(|| Ok(!alive(pid)))?;
     let result = Fixture::result(&child.output()?)?;
     assert_eq!(result["execution"]["failure"], "stale_work");
-    // A check hashes the source, then has Git apply the change to it: one
-    // that hashed the empty file and found the change applied gives the
-    // stop with the empty file's digest. A check that ends before the
-    // watcher does then records the stop again, with the written file's,
-    // and stops nothing: the run is stopped once, for the first.
-    let verdicts = f.verdicts()?;
-    let stop = ("coherence.invalidated".to_owned(), "stop".to_owned());
-    let (first, after) = verdicts.split_at(verdicts.len().min(3));
+    // A later STOP verdict would mean a check paired a world digest from one
+    // state of the source with a decision from a later one: a watcher defect
+    // to fix, not to allow here.
     assert_eq!(
-        first,
+        f.verdicts()?,
         [
             ("coherence.invalidated".into(), "refresh".into()),
-            stop.clone(),
+            ("coherence.invalidated".into(), "stop".into()),
             ("coherence.stopped".into(), "stop".into()),
-        ],
-        "{verdicts:?}"
+        ]
     );
-    assert!(after.iter().all(|verdict| *verdict == stop), "{verdicts:?}");
     Ok(())
 }
 
