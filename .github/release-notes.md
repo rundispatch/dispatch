@@ -1,10 +1,12 @@
 ## Dispatch 0.6.1: Verdicts you can act on, and a record of every landing
 
-A result lands only while its patch still applies to the source as it is now and, when
-the source moved, your checks pass on the merged result. In 0.6.1 that gate, not a
-REFRESH, decides edits to files without symbol support, and every landing leaves its
-evidence. The facts Dispatch derives still drive notes, asks to catch up and the order of
-a batch; as the December 2026 review decided, they decide fewer verdicts, not more.
+A result lands only while its patch still applies to the source as it is now. When the
+source moved and your checks can run, accept runs them on the merged result and lands it
+only if they pass. When they cannot run, a verdict that rests on them is refused. In
+0.6.1 that gate, not a REFRESH, decides edits to files without symbol support, and every
+landing leaves its evidence. The facts Dispatch derives still drive notes, asks to catch
+up and the order of a batch; as the December 2026 review decided, they decide fewer
+verdicts, not more.
 
 - **Two disjoint edits of one Markdown or TypeScript file can land.** A file without
   symbol support that the Work edits is now a weak fact. When it changed underneath, the
@@ -73,8 +75,8 @@ a batch; as the December 2026 review decided, they decide fewer verdicts, not mo
 
 - **A preview.** When stdin or stdout is not a terminal, as in an agent's shell or a
   script, `dispatch accept` with neither an ID nor `--expect`, `--despite-refresh`
-  included, lands nothing for one result either. It prints the result, its verdict and
-  reasons, and exits 1:
+  included, lands nothing, even when only one result is waiting. It prints that result,
+  its verdict and reasons, and exits 1:
 
   ```text
   01MA00HQVG35GD90JBG72PNXJN  attached work in wt
@@ -170,10 +172,13 @@ a batch; as the December 2026 review decided, they decide fewer verdicts, not mo
   your check consent its Work finishes, the lock still there. Nothing ends at the
   subagent's own stop, a later start opens it again, and a payload without the list, as
   2.1.296 sends it, changes nothing. Built on stand-in payloads in 2.1.335's shape, from
-  one probe.
-- **Its limits.** A shell of the parent's, or any task but a subagent, running at its
-  stop delays that end until it is gone. After `/clear` gives the parent a new session
-  ID, the subagent waits for the lock or the parent's exit, as before.
+  one probe. In 0.6.1's own build the rule then ended a real subagent's session, with no
+  hand finish, 13 minutes after its last stop, held that long by the orchestrator's
+  background `wait`.
+- **Its limits.** An orchestrating session's background MCP call, such as a `wait` on
+  that Work, a shell of the parent's, or any task but a subagent, running at its stop
+  delays that end until it is gone. After `/clear` gives the parent a new session ID, the
+  subagent waits for the lock or the parent's exit, as before.
 
 ### Fixed
 
@@ -227,6 +232,8 @@ Nothing here says tokens, minutes or money were saved.
 - No prompt for one result at a terminal: a bare accept there lands it, as before.
 - `check <id>` and `watch`'s rows for people do not show a result as reopening, and
   `dispatch accept <id>` by its ID can still land one.
+- `dispatch status <id>` of a native run held for review does not say it is held; the
+  run's own output, `watch`, `work` and an attached Work's `status` do.
 - The launch cap holds within one `dispatch mcp` server. Two servers for one project can
   both take the last place.
 - A shell can still do what a person can: type `dispatch accept` with an ID, write the
@@ -247,4 +254,4 @@ counts; 634 without it. The estimate before the work began was 250 to 500.
 - and the rest (`orchestrator.rs`, `attach.rs`, `mcp.rs`, `models.rs`, the presenters and
   `setup.rs`), 63.
 
-Site impact: verdicts on a file without symbol support that the Work edits are weak: a change to it underneath is CONTINUE with the new reason `file_changed` ("edited file <path> changed since the work started"), decided by the merged checks at accept, where 0.6.0 showed REFRESH `fact_broken`; accept refuses it with why when the merged checks cannot run, and `--despite-refresh` cannot stand in for them; automatic application (`run --auto-apply`, `refresh --auto-apply`, session mode, `attach --auto-apply`) holds such a result for review, "Not applied automatically: file_changed_requires_review. …", with the new state `held` (`held_for_review`) in `watch`, `work` and an attached Work's `status`, and the `--auto-apply` help says so; `dispatch accept` off a terminal without an ID or `--expect` previews one result and exits 1 ("nothing was decided: to land it, run dispatch accept <id> --expect <Δ>", or "it cannot land now, so nothing was decided. Next: …"), and its help says so; `propose_landing` gives `dispatch accept <id> --expect <Δ>` for a result that lands alone; `interaction.outcome` moves to classifier 2, so interaction agreement is not comparable with 0.6.0's; `--despite-refresh` also covers a REFRESH with `merged_three_way` or with `file_changed` beside a strong reason; a `fact_broken` detail shows each side without comments, from just before the first difference; Python calls stay valid when an optional parameter follows a comment in the header; strict accept's own-check refusal reads "its own checks failed, and strict accept runs no merged checks in their place" and a moved source is refused as drift first; discovered Work whose session can be resumed gets the resume-and-merge step; `close --replacement` accepts attached Work in progress, and the `superseded` value's help reads "Work that other Work replaces"; `work` and `watch --json` show a reopening result as `reopening`; hook marks are recorded about once a second; a locked Claude Code subagent's session ends `not_running` once Claude Code lists it as done; `result.applied` gains `delta_digest`, `gate` and `trees`; the claims table gains the weak edited-file fact, its cost, the landing record and the off-terminal preview.
+Site impact: verdicts on a file without symbol support that the Work edits are weak: a change to it underneath is CONTINUE with the new reason `file_changed` ("edited file <path> changed since the work started"), decided by the merged checks at accept, where 0.6.0 showed REFRESH `fact_broken`; accept refuses it with why when the merged checks cannot run, and `--despite-refresh` cannot stand in for them; automatic application (`run --auto-apply`, `refresh --auto-apply`, session mode, `attach --auto-apply`) holds such a result for review, "Not applied automatically: file_changed_requires_review. …", with the new state `held` (`held_for_review`) in `watch`, `work` and an attached Work's `status`, and the `--auto-apply` help says so; `dispatch accept` off a terminal without an ID or `--expect` previews one result and exits 1 ("nothing was decided: to land it, run dispatch accept <id> --expect <Δ>", or "it cannot land now, so nothing was decided. Next: …"), and its help says so; `propose_landing` gives `dispatch accept <id> --expect <Δ>` for a result that lands alone; `interaction.outcome` moves to classifier 2, so interaction agreement is not comparable with 0.6.0's; `--despite-refresh` also covers a REFRESH with `merged_three_way` or with `file_changed` beside a strong reason; a `fact_broken` detail shows each side without comments, from just before the first difference; Python calls stay valid when an optional parameter follows a comment in the header; strict accept's own-check refusal reads "its own checks failed, and strict accept runs no merged checks in their place" and a moved source is refused as drift first; discovered Work whose session can be resumed gets the resume-and-merge step; `close --replacement` accepts attached Work in progress, and the `superseded` value's help reads "Work that other Work replaces"; `work` and `watch --json` show a reopening result as `reopening`; hook marks are recorded about once a second; a locked Claude Code subagent's session ends `not_running` once Claude Code lists it as done; `result.applied` gains `delta_digest`, `gate` and `trees`; the claims table gains the weak edited-file fact, its cost, the landing record and the off-terminal preview; the limits gain an orchestrator's background MCP call delaying a subagent's end, and a native held run's `status`, which does not say it is held.

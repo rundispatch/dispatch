@@ -410,7 +410,7 @@ digest is recorded on the `review.accepted` or `review.rejected` event as
 
 **Off a terminal, a bare accept decides nothing** (0.6.1). When stdin or stdout is not a
 terminal (`presenter::suitable`), `dispatch accept` with neither an ID nor `--expect`, with
-or without `--despite-refresh`, lands nothing for one result either
+or without `--despite-refresh`, lands nothing, even when only one result is waiting
 (`orchestrator::preview`). It prints the one result waiting for review, its verdict and
 reasons, judged as accept would land it alone (`batch::judged_alone`, the rule
 `propose_landing` uses), and exits 1 with `nothing was decided: to land it, run dispatch
@@ -1122,6 +1122,7 @@ How to read it:
 ## Known limits
 
 - Symbol facts: Rust and Python only. Other languages get file-level facts. Since 0.6.1 a file the Work edits without symbol support is a weak fact, as a file only mentioned by path from test code or from a file without symbol support is: a change to it is `CONTINUE` `file_changed`, decided by the merged checks, and when they cannot run, `REFRESH`. Two disjoint edits of one such file can still contradict each other in ways the checks do not test, and Dispatch lands them when the patch applies and the checks pass. Automatic application holds every such result for a person. A path that new Rust or Python production code names, and a Rust or Python file whose baseline does not parse, stay strong: any change to them is `REFRESH`, even a harmless one.
+- `dispatch status <id>` of a native run held for review (0.6.1) does not say it is held; the run's own output, `watch`, `work` and an attached Work's `status` do.
 - Comments and test code are recognized only in Rust and Python. `#![cfg(test)]`, `#[cfg(all(test, …))]` and a file reached only through `#[cfg(test)] mod x;` are not test code, so paths there stay strong.
 - Referenced symbols bind by unique base name, not by name resolution; ambiguous, very common and short names are skipped. Names left unbound, and files whose baseline could not be analysed, are counted internally but not reported. Since 0.6.1 `interaction.landed` records, for each counterpart, the names its footprint tried to bind (`names`) beside those it left unbound (`unresolved`).
 - 3-way merging needs an exact Git source: never a plain directory, a SHA-256 repository, an untracked nested repository or bytes Git converts. Git's merge cannot take a file both sides created. A source with `core.fileMode=false` and an executable file could give the verified tree and the landing's different ids, so the landing would be refused (not observed).

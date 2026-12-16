@@ -1942,9 +1942,10 @@ operation lock.
   can land together: since 0.5.0 it then proposes them as one batch, behind one approval
   ([reference.md](reference.md#one-shot-cli)), and each result that lands is recorded as
   a single accept records it, naming the batch. Since 0.6.1, off a terminal, an accept
-  with neither an ID nor `--expect` lands no single result either: it shows the one
-  result, its verdict and reasons, and the command that lands it, `dispatch accept <id>
-  --expect <Δ>`, or why it cannot land now with the next step `check` gives
+  with neither an ID nor `--expect` lands nothing, even when only one result is
+  waiting: it shows that result, its verdict and reasons, and the command that lands it,
+  `dispatch accept <id> --expect <Δ>`, or why it cannot land now with the next step
+  `check` gives
   ([coherence.md](coherence.md#the-accept-path)). An explicit ID keeps the unique-prefix
   rule; the full ID is used for locks, writes and events. Every finish and result
   summary prints its commands with the full ID.
@@ -2220,6 +2221,10 @@ directory, exactly as it already refuses any newer schema.
     with Claude Code 2.1.335, its session ends once a later stop of its parent lists
     neither it nor any task its stop listed ("When Claude Code lists it as done"). Limits
     of that rule:
+    - the orchestrating session's own background MCP call, a `wait` on this Work for
+      example, is a task Claude Code lists (type `MCP task`). When the subagent's stop
+      listed it, the session stays open while the call runs, and until a later stop of
+      the parent no longer lists it;
     - a shell of the parent's or of another subagent, or any task but a subagent,
       running at its stop delays that end until it is gone, and one that never ends keeps
       it open until the parent exits;
@@ -2231,9 +2236,11 @@ directory, exactly as it already refuses any newer schema.
       the lock or the parent's exit, as before;
     - a stop whose payload Dispatch cannot read, past 64 KiB for example, keeps no list;
     - the rule was built on stand-in payloads in the key order Claude Code 2.1.335 sends,
-      from one probe. A subagent its parent kills, a `TaskStop` of a shell, a shell still
-      running at the parent's exit and several subagents with shells at once were not
-      observed.
+      from one probe. In 0.6.1's own build it then ended a real subagent's session, with
+      no hand finish, 13 minutes after its last stop, held that long by the orchestrator's
+      background `wait`. A subagent its parent kills, a `TaskStop` of a shell, a shell
+      still running at the parent's exit and several subagents with shells at once were
+      not observed.
   - **The parent's own hooks in a subagent's worktree.** A parent whose shell enters a
     subagent's worktree (the probe's did, after that subagent finished) sends its hooks from
     there with no `agent_id`. Before 0.6.0 its `PostToolUse` and `Stop` took that Work's

@@ -230,9 +230,10 @@ Coherence section when the source moved or the run is a refresh.
   one batch, in a safe order, behind one approval, and runs the merged checks
   once on all of them ([reference](reference.md#one-shot-cli)). Since 0.6.1, when
   stdin or stdout is not a terminal, as for an agent's shell or a script, an accept
-  without an ID or `--expect` lands no single result either: it prints the result,
-  its verdict and reasons, and `nothing was decided: to land it, run dispatch accept
-  <id> --expect <Δ>`, or why it cannot land now and the next step, and exits 1.
+  without an ID or `--expect` lands nothing, even when only one result is waiting:
+  it prints that result, its verdict and reasons, and `nothing was decided: to land
+  it, run dispatch accept <id> --expect <Δ>`, or why it cannot land now and the next
+  step, and exits 1.
 - `dispatch close <id> --reason <reason>` retires a result without judging it:
   `already-present` when its whole patch is already in the source, or
   `superseded --replacement <id>` when other Work replaces it: a finished result, or,

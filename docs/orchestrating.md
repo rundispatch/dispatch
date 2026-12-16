@@ -165,6 +165,11 @@ An orchestrating session's loop is a few calls, each answered with JSON.
      recorded them only on its main tick, every `coherence.poll_secs` (10 s by default),
      and in 0.6.0's conformance trial `wait` answered 9.2 and 8.8 s after Claude Code's
      hook made the mark.
+   - **A background call keeps a subagent open.** A background MCP call of the
+     orchestrating session, a `wait` on a subagent's Work for example, is a task Claude
+     Code lists (type `MCP task`). A Claude Code subagent whose stop listed it stays
+     `working` while the call runs, and until a later stop of the session no longer
+     lists it ([attach.md](attach.md#subagents), "When Claude Code lists it as done").
 4. **`send {id, text}`** tells a live worker something: a Claude Code session or
    subagent. The worker gets it exactly as written, under `Message from the orchestrating
    session (<client>):`.
