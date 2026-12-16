@@ -221,11 +221,11 @@ dispatch accept --expect <batch digest>
 ```
 
 or `dispatch accept <id> --expect <Δ>` for a result that lands on its own (0.6.0 gave
-`dispatch accept <id>`). With `--expect`, Dispatch judges the batch again under its locks,
-and refuses it, with nothing applied, if what can land changed since the proposal; for
-one result, it lands nothing unless its frozen Δ is the one named. The project's checks
-run once on all of it together. If they fail, only the results before the first one
-they fail with land.
+`dispatch accept <id>`). With a batch digest, Dispatch judges the batch again under its
+locks, and refuses it, with nothing applied, if what can land changed since the proposal.
+The project's checks run once on all of it together. If they fail, only the results
+before the first one they fail with land. With a result's Δ, it lands nothing unless that
+result's frozen Δ is the one named.
 
 A landing changes your source, and the checks that decide it run on your machine with
 your permissions. Checks that pass are not a review, and your review is what accepts a

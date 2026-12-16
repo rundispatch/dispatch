@@ -249,8 +249,8 @@ dispatch show <id> for its checks' output, then dispatch reject <id>.`
 Under `coherence.accept: strict` the sentence reads `its own checks failed, and strict
 accept runs no merged checks in their place.`, and since 0.6.1 only on a source unchanged
 since the Work began: a source that changed is refused as drift first, `source has
-changed since this run was created; refusing to apply <patch>`, and `check` gives the
-REFRESH step.
+changed since this run was created; refusing to apply <patch>`, and `check` and `finish`
+give the REFRESH step.
 
 When several wait in a Git project, `accept` proposes landing together every one it
 can, behind one approval:
@@ -357,7 +357,7 @@ only, and errors go to stderr. Nothing is uploaded. The guide is
 
 | Tool | What it returns |
 |---|---|
-| `work` | `{watched, work}`: one row for each Work in progress, result waiting for review, and Work that finished in the last hour, the rows `watch --json` prints ([attach.md](attach.md#the-project-owner-start-stop-serve-and-watch)). The hour counts from when the Work finished, not from when it landed or closed. Since 0.6.1 a result automatic application held reads `state: "held"`, and one a session went on from as new Work reads `state: "reopening"` with `ready_for_review` false until it closes. While nothing watches the project, `watched` is false and a `note` says that verdicts, needs-you and interactions are not kept until you run `dispatch start` there. `launch_failed` lists, once, each run `start` launched that exited before it was created |
+| `work` | `{watched, work}`: one row for each Work in progress, result waiting for review, and Work that finished in the last hour, the rows `watch --json` prints ([attach.md](attach.md#the-project-owner-start-stop-serve-and-watch)). The hour counts from when the Work finished, not from when its result later landed or was rejected or closed. Since 0.6.1 a result automatic application held reads `state: "held"`, and one a session went on from as new Work reads `state: "reopening"` with `ready_for_review` false until it closes. While nothing watches the project, `watched` is false and a `note` says that verdicts, needs-you and interactions are not kept until you run `dispatch start` there. `launch_failed` lists, once, each run `start` launched that exited before it was created |
 | `status` | one Work in full, as `dispatch status <id> --json` prints it |
 | `wait` | `{woke, work}` as soon as a Work changes from the row this server last gave: `woke` is `needs_you`, `verdict` (any change but a first `continue`), `finished`, or `timeout` after `timeout_s` (50 by default, 1 to 900). `ids` names the Work to wait on; without it, `wait` waits on every Work, on Work that appears, and on Work this server gave before, by `work` or `wait`, that lands, is rejected, closed or superseded, even after that Work has left `work`'s listing. With a `progressToken` it sends progress every 10 s |
 | `start` | `{id, agent, log, note}`: a native run of `agent` (`claude`, `codex`, `cursor` or `hermes`) on `task`, detached, as `dispatch run --agent <agent>` starts it, once the run is created, or after at most 5 s while it is still being prepared |

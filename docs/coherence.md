@@ -474,11 +474,11 @@ Under `coherence.accept: strict`, or a frozen configuration that cannot be read,
 Work's own tree is the merged result only while the source is as it was. Since 0.6.1
 accept compares the source's fingerprint first: a source that changed since the Work began
 is refused as drift (`source has changed since this run was created; refusing to apply
-<patch>`), whatever its own checks did, and `check` gives REFRESH's next step. On an
-unchanged source, a result whose own checks failed is refused with `its own checks
-failed, and strict accept runs no merged checks in their place` in place of the
-own-tree sentence. For attached Work the fingerprint is of the root at attach, which need
-not be its S0, so that sentence claims no more.
+<patch>`), whatever its own checks did, and `check`, `finish` and a result's summary give
+REFRESH's next step. On an unchanged source, a result whose own checks failed is refused
+with `its own checks failed, and strict accept runs no merged checks in their place` in
+place of the own-tree sentence. For attached Work the fingerprint is of the root at
+attach, which need not be its S0, so that sentence claims no more.
 
 `watch`'s accept notice and the review screen show the same outcome. `finish`, a
 native result's summary and `check` print the line that predicts it (`At accept: …`),
@@ -669,17 +669,25 @@ gate's merged checks run under the source lock auto-apply already holds:
 | `Blocked(v)`, `v.decision == Refresh` | no | `auto_apply.blocked { reason: verdict_refresh }` |
 
 A blocked outcome stores the validity (`remember_validity`), sets
-`application: blocked_by_source_drift`, commits `auto_apply.blocked {reason,
-coherence, checks}`, and leaves `review` untouched. Nothing is applied and nothing is
-rejected automatically. Since 0.6.1 `checks` names the merged checks the gate ran or
-reused (`passed`, `tree`, `logs`, `reused_run`), `{passed: false}` when they could not
-start, or null when the gate refused before them.
+`application: blocked_by_source_drift` (`held_for_review` for the hold, below), commits
+`auto_apply.blocked {reason, coherence, checks}`, and leaves `review` untouched. Nothing
+is applied and nothing is rejected automatically. Since 0.6.1 `checks` names the merged
+checks the gate ran or reused (`passed`, `tree`, `logs`, `reused_run`), `{passed: false}`
+when they could not start, or null when the gate refused before them.
 
-**The hold** (0.6.1). A result with a `file_changed` reason, a file without symbol support
-that it edits and that changed underneath it, is never applied automatically, even after
-CONTINUE and passing merged checks. Every automatic path holds it: `run --auto-apply`,
-`refresh --auto-apply`, the session mode, and attached Work with `--auto-apply`, whose
-stored `capabilities.integrate` the owner reads again after a restart. It records
+This is the accept-time safety invariant plus one stricter rule: **a policy applies
+only a verdict whose evidence is complete for the exact world it names** — an
+unmoved world with passed candidate verification, or a moved world whose merged
+tree passed the project's own checks. Human accept applies a moved world on L0/L1
+evidence alone when L2 was skipped for lack of authority (see "The accept path"
+above); auto-apply refuses that case (`integration_evidence_missing`).
+
+**The hold** (0.6.1), a second stricter rule. A result with a `file_changed` reason, a
+file without symbol support that it edits and that changed underneath it, is never
+applied automatically, even after CONTINUE and passing merged checks. Every automatic
+path holds it: `run --auto-apply`, `refresh --auto-apply`, the session mode, and attached
+Work with `--auto-apply`, whose stored `capabilities.integrate` the owner reads again
+after a restart. It records
 `auto_apply.blocked { reason: file_changed_requires_review }` with the CONTINUE and its
 checks, keeps the source and the pending review as they are, and sets `application:
 held_for_review`, never `blocked_by_source_drift`. That state is quiet: eligibility needs
@@ -688,13 +696,6 @@ held_for_review`, never `blocked_by_source_drift`. That state is quiet: eligibil
 file changed. A person lands it with `dispatch accept <id>`, which runs the merged checks
 as any accept does, or reuses their pass on the same tree. The `mention_changed` rule and
 every other automatic decision are unchanged.
-
-This is the accept-time safety invariant plus one stricter rule: **a policy applies
-only a verdict whose evidence is complete for the exact world it names** — an
-unmoved world with passed candidate verification, or a moved world whose merged
-tree passed the project's own checks. Human accept applies a moved world on L0/L1
-evidence alone when L2 was skipped for lack of authority (see "The accept path"
-above); auto-apply refuses that case (`integration_evidence_missing`).
 
 ### Stage 3: apply, and the one retry
 
