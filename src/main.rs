@@ -303,7 +303,8 @@ struct RunArgs {
     jsonl: bool,
 
     /// Apply the result automatically when verification passed and the work
-    /// is coherent with the current source. Records no human review.
+    /// is coherent with the current source. Records no human review. A result
+    /// whose edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 
@@ -345,7 +346,8 @@ struct RefreshArgs {
     jsonl: bool,
 
     /// Apply the result automatically when verification passed and the work
-    /// is coherent with the current source. Records no human review.
+    /// is coherent with the current source. Records no human review. A result
+    /// whose edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 }
@@ -377,7 +379,8 @@ struct AttachArgs {
     #[arg(long)]
     allow_unsafe_local: bool,
 
-    /// Apply automatically once the work is ready and coherent.
+    /// Apply automatically once the work is ready and coherent. A result whose
+    /// edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 

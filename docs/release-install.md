@@ -117,6 +117,56 @@ To roll back, stop every session and restore a complete matching backup into a s
 directory; point the matching old binary at it with `--state-dir`. Never point an old binary
 at current state or restore only a DB over newer artifacts.
 
+### Upgrading to 0.6.1
+
+No migration; the schema stays at 24. Existing records are not rewritten.
+- **Rollback.** Back up the whole state directory before upgrading, and roll back only by
+  restoring it. 0.6.0 and earlier cannot read a run whose stored verdict has the new reason
+  `file_changed`, or whose application is the new `held_for_review`: their `history` and
+  `status` then fail with ``unknown variant `file_changed` `` or ``unknown variant
+  `held_for_review` `` (checked with 0.6.0 on scratch copies of a 0.6.1 state).
+- **The owner.** After an upgrade in place, the next Dispatch command in a watched project
+  restarts its owner with 0.6.1, as since 0.4.17.
+- **Nothing asks again.** The hooks of Claude Code and Hermes, the check consent, the
+  launch consent, the MCP server entries and the agent profiles are unchanged.
+- **Additive JSON and events.** No new event. Payloads gain keys and values
+  ([reference.md](reference.md#events)):
+  - `result.applied`: `delta_digest` on every landing, `gate` and `trees`, and a batch
+    member's patch keys. A script that reads `coherence` as the landing's verdict finds it
+    there only for a single landing onto a source that had moved; otherwise it is
+    `gate.validity` ([coherence.md](coherence.md#the-accept-path)).
+  - `auto_apply.blocked`: `checks`, and the reason `file_changed_requires_review`.
+  - `coherence.merged_checks` and `checks.reused`: `by` can be `auto_apply`.
+  - `interaction.outcome`: `classifier_version` 2. `interaction.landed`: `names` on each
+    counterpart.
+  - `runtime.session_ended`: the reason `not_running`, with `stop` and `later`.
+  - `watch --json` and `dispatch mcp`'s `work`: the states `held` and `reopening`.
+- **New files in the state directory:** `tasks/<session>.json` and
+  `tasks/<session>.<agent id>.json`, the running tasks a Claude Code session's stops list.
+  Files no stop wrote for a day are removed.
+- **Changed behaviour.**
+  - **A file without symbol support that the Work edits** is a weak fact: when it changed
+    underneath, the verdict is CONTINUE `file_changed`, and accept lands it only on
+    passing merged checks, where 0.6.0 said REFRESH `fact_broken`. With no merged checks
+    that can run, accept refuses it and says why.
+  - **Automatic application holds** such a result for your review, on every automatic
+    path, after an owner restart too.
+  - **`dispatch accept` off a terminal**, with neither an ID nor `--expect`, lands no
+    single result: it prints the result and the command that lands it, and exits 1. A
+    script that relied on a bare `dispatch accept` landing the one waiting result now
+    lands nothing: give it the ID and `--expect <Δ>`.
+  - **`propose_landing`** gives `dispatch accept <id> --expect <Δ>` for a result that
+    lands alone, where 0.6.0 gave `dispatch accept <id>`.
+  - **Strict accept** refuses a source that changed as drift before it looks at the
+    Work's own checks.
+  - **Python call compatibility** ignores comments in a header, so a REFRESH
+    `fact_broken` for an optional parameter added after a comment is now CONTINUE.
+  - **`close --reason superseded --replacement`** may name attached Work in progress.
+  - **Hook marks** (needs-you, session ends) are recorded on the owner's fast loop, about
+    once a second, not on its tick.
+  - **A setup write** lets go of its configuration lock as soon as it has written, so a
+    later write never waits on a process that was starting at that moment.
+
 ### Upgrading to 0.6.0
 
 No migration; the schema stays at 24. Existing records are not rewritten.

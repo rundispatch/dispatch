@@ -40,9 +40,9 @@ This is for your user, in every project. Claude Code, Codex and Cursor Agent sta
 - **Hermes:** a marked `mcp_servers:` block at the end of `config.yaml` (in
   `$HERMES_HOME`, else `~/.hermes`). If the file already has an `mcp_servers:` key,
   Dispatch leaves it alone, and *Show exactly what changes* gives the lines to add under
-  it. Hermes 0.23.2 then lists Dispatch's six tools, but it is not an orchestrator in
-  0.6.0: it starts MCP servers in its gateway, whose working directory is not your
-  project, so `dispatch mcp` serves the wrong folder. In the release's conformance trial
+  it. Hermes 0.23.2 then lists Dispatch's six tools, but it is not an orchestrator: it
+  starts MCP servers in its gateway, whose working directory is not your project, so
+  `dispatch mcp` serves the wrong folder. In 0.6.0's conformance trial
   it served the home folder, `work` said nothing watched it, and every `start` was
   refused.
 
@@ -87,7 +87,9 @@ What you allow:
   still change any file you can.
 
 The consent is kept in Dispatch's state, never in the repository, and only setup at a
-terminal gives it. It holds for exactly the commands and checks you were shown. When an
+terminal gives it. That is the supported path, not a guard: the file is yours, so a
+process running as you can write it ("Landing stays with you", below). It holds for
+exactly the commands and checks you were shown. When an
 agent's executable or its settings in `dispatch.yml`, or the project's checks, change,
 that agent is not launched until you allow it again. Run `dispatch setup` again to see
 the consent, change it or remove it: the screen opens with its agents ticked and a
@@ -108,7 +110,8 @@ This project's command or checks for Cursor changed since the person allowed lau
 again for the new executable, `start` launched it.
 
 The cap counts what is running, your own native runs included. A run waiting on you, for
-an answer or for your review, holds no place.
+an answer or for your review, holds no place. The cap holds within one server: a second
+server for the same project does not count the first one's launches still being prepared.
 
 ## The loop
 
@@ -119,7 +122,12 @@ An orchestrating session's loop is a few calls, each answered with JSON.
    whether it waits on you (`needs_you`), whether Dispatch asked it to catch up with a
    landing (`asked_to_catch_up`), whom it touches (`interactions`), how many files it
    changes, and whether it is ready for review. These rows are what `wait` compares with
-   next.
+   next. Work stays listed for an hour after it finished, counted from its finish, so a
+   result that lands later than that leaves the list as it lands. Since 0.6.1 two states
+   say a result is not simply waiting: `held`, a result that automatic application held
+   for you because a file it edits without symbol support changed underneath it, and
+   `reopening`, a result a session went on from as new Work, with `ready_for_review`
+   false until it closes as superseded.
 2. **`start {agent, task}`** for each part of the task. Dispatch launches the agent
    (`claude`, `codex`, `cursor` or `hermes`) as a native run, as `dispatch run --agent
    <agent>` does, with the task verbatim, in its own snapshot of the project. It answers
@@ -151,10 +159,12 @@ An orchestrating session's loop is a few calls, each answered with JSON.
 
      A client that allows longer may ask for up to 900.
    - **How soon.** `wait` looks for a change every 500 ms, so a finish comes within about
-     half a second of being recorded (0.012 to 0.507 s in 10 scripted finishes on the
-     release build). A needs-you comes later: the owner records a session's mark only on
-     its main tick, every `coherence.poll_secs` (10 s by default), and in the release's
-     conformance trial `wait` answered 9.2 and 8.8 s after Claude Code's hook made it.
+     half a second of being recorded (0.012 to 0.507 s in 10 scripted finishes on
+     0.6.0's release build). A needs-you comes once the owner has recorded the session's
+     mark. Since 0.6.1 it records marks on its fast loop, about once a second; 0.6.0
+     recorded them only on its main tick, every `coherence.poll_secs` (10 s by default),
+     and in 0.6.0's conformance trial `wait` answered 9.2 and 8.8 s after Claude Code's
+     hook made the mark.
 4. **`send {id, text}`** tells a live worker something: a Claude Code session or
    subagent. The worker gets it exactly as written, under `Message from the orchestrating
    session (<client>):`.
@@ -186,8 +196,10 @@ An orchestrating session's loop is a few calls, each answered with JSON.
    you to type. A left-out result's reasons say why it cannot simply land: its verdict,
    its own checks failing, being inconclusive or not running, that it cannot be applied,
    or that its worktree is gone and only the changes last seen were kept, or none. It
-   carries its own `accept` only when `dispatch accept <id>` would land it as it is. When
-   the only result waiting for review can land, it is the member, with its reasons.
+   carries its own `accept`, `dispatch accept <id> --expect <Δ>` since 0.6.1, only when
+   that would land it as it is. When the only result waiting for review can land, it is
+   the member, with its reasons, and the proposal's `accept` is that same command. A
+   `reopening` result is neither proposed nor left out.
 
 `status {id}` gives one Work in full, as `dispatch status <id> --json` prints it, when a
 row is not enough.
@@ -208,17 +220,26 @@ command for you to type in the project:
 dispatch accept --expect <batch digest>
 ```
 
-or `dispatch accept <id>` for a result that lands on its own. With `--expect`, Dispatch
-judges the batch again under its locks, and refuses it, with nothing applied, if what can
-land changed since the proposal. The project's checks run once on all of it together.
-If they fail, only the results before the first one they fail with land.
+or `dispatch accept <id> --expect <Δ>` for a result that lands on its own (0.6.0 gave
+`dispatch accept <id>`). With `--expect`, Dispatch judges the batch again under its locks,
+and refuses it, with nothing applied, if what can land changed since the proposal; for
+one result, it lands nothing unless its frozen Δ is the one named. The project's checks
+run once on all of it together. If they fail, only the results before the first one
+they fail with land.
 
 A landing changes your source, and the checks that decide it run on your machine with
 your permissions. Checks that pass are not a review, and your review is what accepts a
 result. So no tool lands, accepts, rejects, closes or refreshes Work: the proposal gives
 you the exact command. That is a rule of the tools, not a guard. An agent with a shell
-can still type `dispatch accept` itself, and in 0.6.0 a bare `dispatch accept` with one
-result waiting lands it without asking, recorded as your decision.
+runs with your permissions:
+- it can type `dispatch accept` itself. In 0.6.0 a bare `dispatch accept` with one result
+  waiting landed it without asking, recorded as your decision. Since 0.6.1, off a
+  terminal, as in an agent's shell, a bare accept lands nothing: it shows the result and
+  the command that lands it. That prevents an accident, not a decision: the agent can
+  read the digest and type the command too;
+- it can write the launch consent file in Dispatch's state, which is yours, or start a
+  run with the hidden `--requested-by mcp` flag so that it is recorded as an MCP launch.
+  `dispatch setup` at a terminal is the supported way to allow launches.
 
 ## What is not built
 

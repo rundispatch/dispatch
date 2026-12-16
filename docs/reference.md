@@ -33,7 +33,7 @@ dispatch history [--limit count]
 dispatch version
 ```
 
-Without a run ID, `status`, `diff`, `explain`, `check`, and `refresh` resolve the latest relevant single-result run for the current source tree; `status`, `diff`, `explain` and `check` print which run they describe. `reject` without an ID acts only when exactly one result waits for review for the source; with none or several it changes nothing and lists the explicit commands. `accept` without an ID does the same, except in a Git project where two or more waiting results can land together: it then proposes landing them as one batch (see "One-shot CLI"). `close` and `finish` always need an ID. An explicit ID may be a unique, case-insensitive prefix; an ambiguous one is refused. `--task-file path|-` reads a task from a file or stdin, and `--source path` overrides the current directory.
+Without a run ID, `status`, `diff`, `explain`, `check`, and `refresh` resolve the latest relevant single-result run for the current source tree; `status`, `diff`, `explain` and `check` print which run they describe. `reject` without an ID acts only when exactly one result waits for review for the source; with none or several it changes nothing and lists the explicit commands. `accept` without an ID does the same, except in a Git project where two or more waiting results can land together: it then proposes landing them as one batch (see "One-shot CLI"). Since 0.6.1, when stdin or stdout is not a terminal, `accept` with neither an ID nor `--expect` lands no single result either: it shows it and the command that lands it. `close` and `finish` always need an ID. An explicit ID may be a unique, case-insensitive prefix; an ambiguous one is refused. `--task-file path|-` reads a task from a file or stdin, and `--source path` overrides the current directory.
 
 `run --json` writes one versioned result object to stdout. `run --jsonl` writes each committed, sequenced event followed by a final result object; `status --jsonl` replays that committed journal. Machine modes require non-interactive authorization flags when local execution needs acknowledgement, keeping stdout parseable.
 
@@ -212,12 +212,32 @@ dispatch run "Fix the retry race"
 Local agents run with your operating-system permissions. On a terminal Dispatch asks first: `[1] This run only  [2] Allow for this project  [Enter] Cancel`. Allowing the project covers later runs and refreshes with exactly the same agent command and checks; any change asks again. A piped `y` allows one run; scripts can also use `--allow-unsafe-local` after accepting that risk.
 
 Review and apply the result. Without an ID, `diff` shows the latest result and
-names it, and `accept` applies the only result waiting for review for this source:
+names it, and `accept`, on a terminal, applies the only result waiting for review for
+this source:
 
 ```bash
 dispatch diff
 dispatch accept
 ```
+
+Off a terminal (stdin or stdout is not one), `dispatch accept` with neither an ID nor
+`--expect` decides nothing, `--despite-refresh` included (0.6.1). With one result waiting
+it prints the result, its verdict and reasons, and exits 1:
+
+```text
+01MA00HQVG35GD90JBG72PNXJN  attached work in wt
+  Coherence: CONTINUE
+  file_changed: edited file README.md changed since the work started
+error: nothing was decided: to land it, run dispatch accept 01MA00HQVG35GD90JBG72PNXJN --expect 6f98f7ab526b
+```
+
+When it cannot land now, the last line is `error: it cannot land now, so nothing was
+decided`; when its verdict, or accept's refusal of it, is why, the line goes on with
+`. Next: <step> (or <alternative>)`, the step `check` gives. It records nothing and runs
+no checks.
+Several results that can land together are proposed as below, and several that cannot
+are each named, as before. This prevents an accident: a process that can type a command
+can also read the digest.
 
 When the merged result is the Work's own tree (the source has not moved, or
 `coherence.accept: strict`), no merged checks run, and the Work's own checks are its
@@ -226,6 +246,11 @@ checks. If they failed or were inconclusive, accept refuses, records nothing, an
 tree, so they are its checks. Nothing was applied and no review was recorded. Next:
 dispatch show <id> for its checks' output, then dispatch reject <id>.`
 `--despite-refresh` does not get past it ([coherence.md](coherence.md#the-accept-path)).
+Under `coherence.accept: strict` the sentence reads `its own checks failed, and strict
+accept runs no merged checks in their place.`, and since 0.6.1 only on a source unchanged
+since the Work began: a source that changed is refused as drift first, `source has
+changed since this run was created; refusing to apply <patch>`, and `check` gives the
+REFRESH step.
 
 When several wait in a Git project, `accept` proposes landing together every one it
 can, behind one approval:
@@ -272,7 +297,8 @@ error: nothing was decided: to land 2 results together, run dispatch accept --ex
 
 A result's own Δ digest given to `--expect` without its ID is refused, with the command
 that names it. One waiting result, an explicit ID, `--despite-refresh` and plain
-directories behave as a single accept.
+directories behave as a single accept (off a terminal, without an ID or `--expect`, as
+the preview above).
 
 A result whose patch no longer applies as it is, but merges 3-way from its S0, is
 CONTINUE `merged_three_way` ([coherence.md](coherence.md#l0-file-and-patch-state-coherencers)).
@@ -282,6 +308,24 @@ to it, kept as `runs/<id>/delta-landed.patch`, and prints `Merged 3-way from S0;
 landed: <path>`. It then compares each path it changed with that tree: a path that
 changed as the patch landed is named on stderr (`Warning: not confirmed at <paths>: …`),
 and the landing is recorded either way. Δ never changes, and `--expect` names Δ's digest.
+
+A result that edits a file without symbol support (Markdown, TypeScript, YAML, …) that
+also changed in the source is CONTINUE `file_changed` since 0.6.1, where 0.6.0 said
+REFRESH `fact_broken`:
+
+```text
+Coherence: CONTINUE
+Analysis: files_only
+World changed files: 1
+  file_changed: edited file README.md changed since the work started
+At accept: merged checks will run (checks.verify on the source as it is then, with this patch) and must pass before anything is applied
+```
+
+Accept lands it only once the merged checks pass on the merged tree, and refuses, saying
+why, when they cannot run; `--despite-refresh` cannot stand in for them. Two disjoint
+edits of one file can still contradict each other in ways your checks do not test.
+Automatic application never lands such a result: it holds it for you
+([coherence.md](coherence.md#automatic-application-auto-apply)).
 
 Or reject it without changing the source tree:
 
@@ -313,18 +357,25 @@ only, and errors go to stderr. Nothing is uploaded. The guide is
 
 | Tool | What it returns |
 |---|---|
-| `work` | `{watched, work}`: one row for each Work in progress, result waiting for review, and Work that finished in the last hour, the rows `watch --json` prints ([attach.md](attach.md#the-project-owner-start-stop-serve-and-watch)). While nothing watches the project, `watched` is false and a `note` says that verdicts, needs-you and interactions are not kept until you run `dispatch start` there. `launch_failed` lists, once, each run `start` launched that exited before it was created |
+| `work` | `{watched, work}`: one row for each Work in progress, result waiting for review, and Work that finished in the last hour, the rows `watch --json` prints ([attach.md](attach.md#the-project-owner-start-stop-serve-and-watch)). The hour counts from when the Work finished, not from when it landed or closed. Since 0.6.1 a result automatic application held reads `state: "held"`, and one a session went on from as new Work reads `state: "reopening"` with `ready_for_review` false until it closes. While nothing watches the project, `watched` is false and a `note` says that verdicts, needs-you and interactions are not kept until you run `dispatch start` there. `launch_failed` lists, once, each run `start` launched that exited before it was created |
 | `status` | one Work in full, as `dispatch status <id> --json` prints it |
 | `wait` | `{woke, work}` as soon as a Work changes from the row this server last gave: `woke` is `needs_you`, `verdict` (any change but a first `continue`), `finished`, or `timeout` after `timeout_s` (50 by default, 1 to 900). `ids` names the Work to wait on; without it, `wait` waits on every Work, on Work that appears, and on Work this server gave before, by `work` or `wait`, that lands, is rejected, closed or superseded, even after that Work has left `work`'s listing. With a `progressToken` it sends progress every 10 s |
 | `start` | `{id, agent, log, note}`: a native run of `agent` (`claude`, `codex`, `cursor` or `hermes`) on `task`, detached, as `dispatch run --agent <agent>` starts it, once the run is created, or after at most 5 s while it is still being prepared |
 | `send` | `{id, message, delivered_by}`: `text`, relayed verbatim to the live Claude Code session of Work `id`, and when it arrives: `next_tool_call` or `waiter`. `next_turn` is for a Hermes session, which Hermes 0.23.2 doesn't take: the message waits until the Work ends ([attach.md](attach.md#messages-from-an-orchestrating-session)) |
-| `propose_landing` | `{batch, members, left_out, accept, note}`: what `dispatch accept` would land now, the members in order with why, the results left out with their verdict and reasons, and the exact command for you to type, `dispatch accept --expect <batch digest>`, or `dispatch accept <id>` for a result that lands alone. A left-out result's reasons say why it cannot simply land: its verdict's, that its own checks failed, were inconclusive or did not run, that it cannot be applied, or what accept says before landing Work whose worktree is gone. It carries `accept` only when `dispatch accept <id>` would land it as it is. When the only result waiting for review can land, it is the member, with its reasons as a left-out result's |
+| `propose_landing` | `{batch, members, left_out, accept, note}`: what `dispatch accept` would land now, the members in order with why, the results left out with their verdict and reasons, and the exact command for you to type, `dispatch accept --expect <batch digest>`, or, since 0.6.1, `dispatch accept <id> --expect <Δ>` for a result that lands alone (0.6.0 gave `dispatch accept <id>`). A left-out result's reasons say why it cannot simply land: its verdict's, that its own checks failed, were inconclusive or did not run, that it cannot be applied, or what accept says before landing Work whose worktree is gone. It carries `accept` only when that command would land it as it is. When the only result waiting for review can land, it is the member, with its reasons as a left-out result's. A result a session went on from (`reopening`) is neither proposed nor left out |
 
 Ids are this project's Work, by run ID or a unique prefix. No tool lands, accepts,
 rejects, closes, refreshes or retries anything, and none splits a task. `start` launches
 only what your launch consent allows, and `send` writes only a message. `propose_landing`
 records no proposal and waits for no lock: while checks or a landing hold the source, it
 says so at once. Only you land Work, by typing the command it gives.
+
+These are rules of the tools, not guards. An agent with a shell runs with your
+permissions: it can type `dispatch accept` itself (off a terminal, since 0.6.1, only with
+an ID or a digest, which it can read too), write the launch consent file in Dispatch's
+state, which is yours, or start a run with the hidden `--requested-by mcp` flag, so that
+it is recorded as an MCP launch. `dispatch setup` at a terminal is the supported way to
+give a launch consent.
 
 While Dispatch is recording something on the Work, for example for a moment just after it
 appears, `send` waits for it, up to 5 seconds, as typed commands do. It then judges the
@@ -353,7 +404,9 @@ gets no answer.
   every native run of the project not yet finished whose `dispatch run` or agent may still
   run, the ones you start yourself included. A run waiting on you, for an answer or for
   your review, holds no place. A run this server launched counts from its launch; one
-  started elsewhere counts once it is created, not while it is being prepared.
+  started elsewhere counts once it is created, not while it is being prepared. So the cap
+  holds within one server: two servers for the same project, each with a launch still
+  being prepared, can both take the last place.
 - **What it allows.** The consent is the `--allow-unsafe-local` acknowledgement, given once
   for those agents. Each runs on this machine with your permissions, not in a sandbox, in
   its own snapshot of the project, and the project's checks run there too. A project whose
@@ -477,7 +530,8 @@ Nothing lands until you run dispatch accept.
 of the project's native runs may run at once, 3 unless you choose another number. It is
 kept in Dispatch's state, `<state>/projects/launch-<sha256 of the project root>.json`,
 never in the repository. Only `dispatch setup` gives it, changes it or removes it, and
-setup refuses without a terminal, so the consent is given only at one.
+setup refuses without a terminal. That is the supported path, not a guard: the file is
+yours, and any process running as you, an agent's shell included, can write it.
 
 ## Configuration and verification
 
@@ -528,7 +582,17 @@ The local backend is the supported real-agent path in this candidate. Docker exe
 
 ## Events
 
-Each run's committed events are in the `events` table, and `dispatch events` and `status --jsonl` replay them. Every payload also carries the run's `outcome`. The coherence events are listed in [coherence.md](coherence.md#events), and those of attached Work in [attach.md](attach.md#events). New in 0.6.0:
+Each run's committed events are in the `events` table, and `dispatch events` and `status --jsonl` replay them. Every payload also carries the run's `outcome`. The coherence events are listed in [coherence.md](coherence.md#events), and those of attached Work in [attach.md](attach.md#events).
+
+0.6.1 adds no event. Events that gain values or fields in 0.6.1:
+- A verdict's reasons can carry `file_changed`, and a run's `outcome.application` can be `held_for_review`.
+- `result.applied` gains `delta_digest` on every landing, `gate` (`path`, `validity`, `overridden`, `checks`) and `trees` (`before`, `expected`, `after`, `matches`), and a batch member carries the batch's patch as `landed_patch`, `landed_digest`, `confirmed` and `unconfirmed`. It is committed with the applied state in one transaction ([coherence.md](coherence.md#the-accept-path), "What each landing records").
+- `auto_apply.blocked` gains `checks` and the reason `file_changed_requires_review`.
+- `coherence.merged_checks` and `checks.reused` gain the `by` `auto_apply`: automatic application records its merged checks, every attempt.
+- `interaction.outcome` has `classifier_version` 2, and each counterpart of `interaction.landed` gains `names` ([coherence-validation.md](coherence-validation.md#measuring-interactions-049)).
+- `runtime.session_ended` has a new reason, `not_running`: a Claude Code subagent's run that stopped under its agent lock ended once a later stop of its parent session listed neither it nor any task its stop listed. Its payload adds `stop` and `later`, each `{"at", "event", "agent", "tasks": [{"id", "type"}]}` ([attach.md](attach.md#subagents)).
+
+New in 0.6.0:
 
 | Event | When | Payload |
 |---|---|---|
@@ -583,7 +647,7 @@ New in 0.4.18:
 
 Normalized state lives in `~/.dispatch/dispatch.db`; `--state-dir` or `DISPATCH_HOME` overrides that location. Per-run evidence lives under `~/.dispatch/runs/<run-id>/`, including the frozen baseline, candidate workspace, bounded stdout/stderr, structured agent output, checks, patch, events, and inspectable metadata.
 
-After a landing on a Git project, Dispatch records the project's source as a commit and points `refs/dispatch/source` in that repository at it, with a reflog entry `dispatch: Work <id> landed`. A batch makes one commit, `dispatch: <n> results landed together (batch <12 hex>)`, and one `sources.json` entry per result, all naming it. No branch, HEAD, index or file of yours changes. Notes for live agents, and the marks hooks leave for the project owner, are files under `<state>/inbox/` and `<state>/marks/`; an orchestrating session's messages wait in the same inbox. A project's launch consent is `<state>/projects/launch-<sha256>.json`, beside its check consent, and the task and log of each run `dispatch mcp`'s `start` launched are in `<state>/started/`. Asks to catch up are files under `<state>/catchup/` (`<key>.json` pending, `delivered/<ULID>.<via>.json` taken by a hook (`.<ULID>.<via>.json` while the hook reads it, and left there if the hook stopped before reading it), `work/<key>.json` the landings each Work in progress was asked about), and each Claude Code session's newest waiter is named in `<state>/waiters/<session>`. A 3-way landing keeps what it applied as `runs/<id>/delta-landed.patch`, and a batch as `runs/<first member>/batch-<12 hex>.patch`.
+After a landing on a Git project, Dispatch records the project's source as a commit and points `refs/dispatch/source` in that repository at it, with a reflog entry `dispatch: Work <id> landed`. A batch makes one commit, `dispatch: <n> results landed together (batch <12 hex>)`, and one `sources.json` entry per result, all naming it. No branch, HEAD, index or file of yours changes. Notes for live agents, and the marks hooks leave for the project owner, are files under `<state>/inbox/` and `<state>/marks/`; an orchestrating session's messages wait in the same inbox. A project's launch consent is `<state>/projects/launch-<sha256>.json`, beside its check consent, and the task and log of each run `dispatch mcp`'s `start` launched are in `<state>/started/`. Asks to catch up are files under `<state>/catchup/` (`<key>.json` pending, `delivered/<ULID>.<via>.json` taken by a hook (`.<ULID>.<via>.json` while the hook reads it, and left there if the hook stopped before reading it), `work/<key>.json` the landings each Work in progress was asked about), and each Claude Code session's newest waiter is named in `<state>/waiters/<session>`. A 3-way landing keeps what it applied as `runs/<id>/delta-landed.patch`, and a batch as `runs/<first member>/batch-<12 hex>.patch`. Since 0.6.1 `<state>/tasks/` holds the running tasks the stops of a Claude Code session list: `<session>.json`, the newest, and `<session>.<agent id>.json`, what that subagent's own last stop listed; files no stop wrote for a day are removed.
 
 No network service is required to create, execute, inspect, accept, or reject a task, and Dispatch uploads nothing.
 
@@ -592,7 +656,7 @@ No network service is required to create, execute, inspect, accept, or reject a 
 - Experimental developer preview, not a stable 1.0 service.
 - Real-agent testing centers on Codex CLI and Claude Code (see [provider support](provider-support.md)); Cursor Agent and Hermes Agent remain available as an explicit `--agent cursor` or `--agent hermes` choice without a funding contract. Hermes passed attach and native runs in the 0.4.14 conformance trials; its own worktree mode, which 0.4.14 did not recognize, passed with 0.4.15 on 2026-10-16, in one trial without the hook (the last-seen path). Agent installation, authentication, quotas, and provider availability remain external prerequisites.
 - Coherence evidence comes from the fixture matrix and a small number of runs. False-refresh and false-continue rates on real repositories are not measured, no real run has been stopped by the mid-run watcher, and no token, time or cost saving is claimed.
-- One agent per run, no automatic retry, no task decomposition, no agent racing, ML, embeddings, LLM judging, background refresh or network service. The background watcher (`dispatch start`) is one local process per project: it keeps verdicts current, finishes Work whose session ended when you allowed the project's checks, applies only attached work you allowed to integrate, leaves notes for live Claude Code and Hermes 0.18.2 sessions that their hooks deliver, asks such an agent once per landing to catch up when a landing broke a declaration its Work relies on, and moves the S0 of attached Git Work whose agent merged a recorded source; it never launches, refreshes or signals agents, and never merges for them. A note asks nothing of an agent; the catch-up ask is the one request Dispatch makes, and only through the runtime's hooks. It recognizes only Claude Code's, Codex's, Cursor Agent's and Hermes Agent's worktrees by itself, sees only Claude Code's and Hermes's sessions end, and scans no processes.
+- One agent per run, no automatic retry, no task decomposition, no agent racing, ML, embeddings, LLM judging, background refresh or network service. The background watcher (`dispatch start`) is one local process per project: it keeps verdicts current, finishes Work whose session ended when you allowed the project's checks, applies only attached work you allowed to integrate, holding for you any whose edited file changed (0.6.1), leaves notes for live Claude Code and Hermes 0.18.2 sessions that their hooks deliver, asks such an agent once per landing to catch up when a landing broke a declaration its Work relies on, and moves the S0 of attached Git Work whose agent merged a recorded source; it never launches, refreshes or signals agents, and never merges for them. A note asks nothing of an agent; the catch-up ask is the one request Dispatch makes, and only through the runtime's hooks. It recognizes only Claude Code's, Codex's, Cursor Agent's and Hermes Agent's worktrees by itself, sees only Claude Code's and Hermes's sessions end, and scans no processes.
 - `dispatch mcp` is a stdio child of an orchestrating agent's runtime, never a daemon, socket or network listener. Its `start` launches native runs only under the project's launch consent, and its `send` relays an orchestrator's messages only to live Claude Code sessions: no hook carries messages to Codex, Cursor or native runs, and Hermes 0.23.2's hooks, which run in its gateway, don't take them. No tool lands, refreshes or retries anything, and Dispatch never splits a task.
 
 ## Testing and CI
