@@ -4789,7 +4789,7 @@ date,tag,asset,downloads
 2026-12-16,v0.5.1,install.sh,4
 2026-12-16,v0.6.0,SHA256SUMS,4
 2026-12-16,v0.6.0,dispatch-linux-aarch64.tar.gz,2
-2026-12-16,v0.6.0,dispatch-linux-x86_64.tar.gz,15
-2026-12-16,v0.6.0,dispatch-macos-arm64.tar.gz,13
+2026-12-16,v0.6.0,dispatch-linux-x86_64.tar.gz,16
+2026-12-16,v0.6.0,dispatch-macos-arm64.tar.gz,14
 2026-12-16,v0.6.0,dispatch-macos-x86_64.tar.gz,2
 2026-12-16,v0.6.0,install.sh,4
