@@ -804,6 +804,10 @@ fn the_parent_and_each_subagent_mark_only_their_own_work() {
     parent.stop();
 }
 
+/// A subagent takes its Work's notes after a tool and at its start. Once its
+/// run stopped and its lock went, the owner ends its session and finishes
+/// nothing, as it finishes only by a check consent this project lacks: the
+/// start that resumes it after that end is the same Work's.
 #[test]
 fn a_subagent_takes_its_notes_at_its_start_and_after_a_tool() {
     let mut p = Project::new(&[]);
@@ -831,22 +835,33 @@ fn a_subagent_takes_its_notes_at_its_start_and_after_a_tool() {
         delivered("PostToolUse") == 1
     });
 
-    // Its parent resumes it: the start delivers what waits since.
+    // Its run stops and its lock goes: the owner ends its session.
     p.lock(&worktree, None);
     assert_eq!(
         p.claude(&subagent_stop(&worktree, G, KIND, false, Some("Done."))),
         Value::Null
     );
+    let run = p.until(&id, "the owner ends its session", ended);
+    assert_eq!(session(&run, 0)["end_reason"], "lock_released", "{run}");
+    assert_eq!(run["outcome"]["lifecycle"], "working", "{run}");
+
+    // Its parent resumes it: the start delivers what waits since.
     p.note(&worktree, &id, "Work 01CCCCCC landed.");
     let reply = p.claude(&subagent_start(&worktree, G, KIND));
     assert_eq!(
         reply["hookSpecificOutput"],
         json!({"hookEventName": "SubagentStart", "additionalContext": "Work 01CCCCCC landed."})
     );
+    assert_eq!(p.work_in(&worktree).as_deref(), Some(id.as_str()));
+    let run = p.run(&id);
+    assert_eq!(run["attachment"]["sessions"].as_array().unwrap().len(), 2);
+    assert!(session(&run, 1)["ended_at"].is_null(), "{run}");
     until("the second note is recorded as delivered", || {
         delivered("SubagentStart") == 1
     });
-    assert_eq!(p.work_in(&worktree).as_deref(), Some(id.as_str()));
+    // Each note once, each where it was taken.
+    assert_eq!(p.events(&id, "note.delivered").len(), 2);
+    assert_eq!(delivered("PostToolUse"), 1);
     parent.stop();
 }
 

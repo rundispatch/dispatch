@@ -360,6 +360,8 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>> {
 /// Serialize cooperating writers, refuse stale proposals, then replace atomically.
 /// Unknown advanced YAML fields survive project-check updates (via Value below).
 fn atomic_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
     let parent = path.parent().context("configuration parent missing")?;
     // The lock is the configuration's directory itself, so setup leaves no
     // file in a project but the configuration it was asked to save, and
@@ -367,7 +369,6 @@ fn atomic_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(
     let lock = fs::File::open(parent)?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         // Another writer holds the lock only for one small write, but a
         // process forked meanwhile holds it with them until it execs, which a
         // loaded machine delays: wait for it, up to a hang.
@@ -389,6 +390,14 @@ fn atomic_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     lock.sync_all()?;
+    #[cfg(unix)]
+    {
+        // Let go of it before it closes: a process forked meanwhile keeps a
+        // copy of the descriptor until it execs, and a lock let go of only
+        // by closing stays held with it.
+        // SAFETY: unlocks only the descriptor locked above.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    }
     drop(lock);
     Ok(())
 }
@@ -511,6 +520,58 @@ mod tests {
         atomic_config(&path, None, b"version: 1\n")?;
         release.join().unwrap();
         assert_eq!(fs::read(&path)?, b"version: 1\n");
+        Ok(())
+    }
+
+    /// A setup write lets go of its lock once it has written, though a copy
+    /// of its descriptor stays open, as a process forked while the write held
+    /// the lock keeps one until it execs.
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_write_lets_go_of_its_lock_while_a_copy_of_its_descriptor_is_open() -> Result<()> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("resources.yml");
+        // SAFETY: locks only a descriptor this test opened.
+        let lock = |file: &fs::File| unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        // The file a descriptor is open on; `None` once it is closed.
+        // SAFETY: fstat only fills in `stat`.
+        let file = |fd: i32| unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            (libc::fstat(fd, &mut stat) == 0).then_some((stat.st_dev, stat.st_ino))
+        };
+        // Held, so that the write opens its descriptor of the directory and
+        // waits.
+        let held = fs::File::open(temp.path())?;
+        assert!(lock(&held));
+        let directory = file(held.as_raw_fd()).unwrap();
+        let written = path.clone();
+        let writer = std::thread::spawn(move || atomic_config(&written, None, b"version: 1\n"));
+        // The write's descriptor: of this process's, the one other than
+        // `held` open on the directory.
+        let copy = loop {
+            let found = fs::read_dir("/dev/fd")?.flatten().find_map(|entry| {
+                let fd: i32 = entry.file_name().to_str()?.parse().ok()?;
+                (fd != held.as_raw_fd() && file(fd) == Some(directory)).then_some(fd)
+            });
+            if let Some(fd) = found {
+                // SAFETY: the write keeps it open while it waits for `held`.
+                break unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+            }
+            assert!(!writer.is_finished(), "the write ended without waiting");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // SAFETY: unlocks only the descriptor this test locked.
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) };
+        writer.join().unwrap()?;
+        assert_eq!(fs::read(&path)?, b"version: 1\n");
+        assert!(
+            lock(&fs::File::open(temp.path())?),
+            "the lock is still held through the copy"
+        );
+        drop(copy);
         Ok(())
     }
     fn discovery() -> Discovery {
