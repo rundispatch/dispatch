@@ -234,7 +234,7 @@ pub enum CloseReason {
     WorkspaceRemoved,
     /// A result whose whole patch is already in the source.
     AlreadyPresent,
-    /// Work another finished Work replaces (--replacement).
+    /// Work that other Work replaces (--replacement).
     Superseded,
 }
 

@@ -25,10 +25,10 @@ does not change how agents are launched or admitted. It never starts an agent by
 | S0 | The snapshot the run started from. | The run's private baseline repository: `RunRecord.baseline_path`, `baseline_commit` (and `source_fingerprint`: for a Git source, a hash of its tracked and non-ignored untracked files; under `coherence.accept: strict` and for a plain directory, the whole tree, ignored files included). The baseline commit tracks only the paths the source's ignore rules include (repository `.gitignore` files and `info/exclude`); ignored files are still copied onto disk so build caches remain available, and the candidate workspace ignores them too, `info/exclude` included. Another Git repository or worktree inside a Git source that its ignore rules exclude, such as a runtime's worktree under `.claude/worktrees/`, is not copied at all, unless it lies inside another repository that is copied, such as a submodule, which is copied whole with it, and except under `coherence.accept: strict`, which copies the whole tree. A `.git` is never copied. S0, Δ, the world and the verdict are unchanged by this, but a run's own checks no longer see those repositories' files: a check that depends on an ignored nested clone can fail where it passed, and a tracked symlink into one dangles in the workspace. This matches accept time, where the merged checks never had those files. A plain-directory source, which has no ignore rules, keeps tracking everything. |
 | Δ | The patch the agent produced. | The candidate's `diff_path` (`git diff --binary --full-index --no-renames`). Mid-run, a work-in-progress patch of the live workspace. |
 | World (S1) | The source tree now, minus what its own ignore rules exclude. | Computed on demand as `world::WorldObservation`; never stored as a snapshot. |
-| MustHold | A fact the work relied on, derived from (S0, Δ). | `MustHold` (`kind`: `Signature` or `File`; `origin`: `Modified`, `Referenced`, `FileFallback` or `Mentioned`, a weak fact). |
+| MustHold | A fact the work relied on, derived from (S0, Δ). | `MustHold` (`kind`: `Signature` or `File`; `origin`: `Modified`, `Referenced`, `FileFallback`, or a weak fact: `Edited` (0.6.1) or `Mentioned`). |
 | Validity | The verdict. | `Validity { decision, evaluated_at, world_digest, world_changed, changed_files, reasons, analysis }`. |
 | Decision | What to do. | `Decision`: `Continue`, `Refresh`, `Stop`. |
-| Reason | Why, with evidence. | `Reason { code, fact_id, path, detail }`; `ReasonCode` is `fact_broken`, `fact_missing`, `same_symbol_edited`, `patch_conflict`, `already_applied`, `integration_check_failed`, `analysis_uncertain`, `mention_changed`, `merged_three_way` (0.5.0). |
+| Reason | Why, with evidence. | `Reason { code, fact_id, path, detail }`; `ReasonCode` is `fact_broken`, `fact_missing`, `same_symbol_edited`, `patch_conflict`, `already_applied`, `integration_check_failed`, `analysis_uncertain`, `mention_changed`, `merged_three_way` (0.5.0), `file_changed` (0.6.1). |
 | Analysis level | How deep the check went. | `AnalysisLevel`: `symbols`, `files_only`, `integration`. |
 | Per-run record | Latest verdict and lineage. | `RunRecord.coherence: Option<CoherenceRecord>` with `version` (1), `refreshed_from`, `facts`, `validity`, `first_invalid_at`. |
 
@@ -64,14 +64,18 @@ there, and never otherwise (`orchestrator::s0`, "When S0 moves" in [attach.md](a
 | `already_applied` | L0: the patch reverses cleanly against the current source, or its 3-way merge from S0 changes nothing | `Stop` |
 | `patch_conflict` | L0: the patch does not apply cleanly, and a 3-way merge from S0 conflicts or cannot be tried | `Refresh` |
 | `merged_three_way` | L0: the patch does not apply as it is, but merges 3-way from S0 without conflict (0.5.0) | `Continue` when the merged checks can run, which then decide at accept; otherwise `Refresh` |
-| `fact_broken` | L1: a referenced declaration's contract, or a watched file's bytes, changed | `Refresh` |
-| `fact_missing` | L1: the declaration or file no longer exists | `Refresh` |
+| `fact_broken` | L1: a referenced declaration's contract, or a strong file fact's bytes, changed | `Refresh` |
+| `fact_missing` | L1: the declaration or strongly watched file no longer exists | `Refresh` |
 | `same_symbol_edited` | L1: a declaration the patch edits was also edited in the source | `Refresh` |
+| `file_changed` | L1: a file without symbol support that the patch edits (`Edited`) changed or is gone (0.6.1) | `Continue` when the merged checks can run, which then decide at accept; otherwise `Refresh` |
 | `mention_changed` | L1: a file named only by a weak mention (`Mentioned`) changed or is gone | `Continue` when the merged checks can run, which then decide at accept; otherwise `Refresh` |
 | `analysis_uncertain` | L1: a file that holds a fact does not parse; L2: a check could not run; a weak-only `Continue` whose merged checks cannot run | `Refresh` at accept; dropped mid-run |
 | `integration_check_failed` | L2: a configured check failed or timed out on the merged tree | `Refresh` |
 
-At most 20 reasons are kept in a `Validity`; result projections keep 5.
+At most 20 reasons are kept in a `Validity`; result projections keep 5. Since 0.6.1 the
+reasons cut at 20 are analysis reasons, from the end: what the merged checks found, a
+failure to run them and the `merged_three_way` marker always stay, so a refusal they
+decide still shows as one however many facts changed.
 
 ### A worked example
 
@@ -155,16 +159,19 @@ During evaluation `git apply` runs on the source only with `--check`, and 3-way 
 temporary index, so evaluation never modifies the source.
 
 A `merged_three_way` result lands only through the merged checks. Like a changed weak
-mention, it rests on them (`coherence::rests_on_merged_checks`): when they cannot run (none
+fact, it rests on them (`coherence::rests_on_merged_checks`): when they cannot run (none
 configured, turned off, no recorded permission to run commands, strict accept, an
 unreadable frozen configuration), the verdict is `Refresh`. Then accept lands exactly the
 merged tree the checks passed on ("The accept path", below).
 
-Limits: in a file without symbol support, any change the source made to the same file is
-`Refresh` `fact_broken` by L1, merged or not, so 3-way turns `patch_conflict` into
-`Continue` for Rust and Python files. Git's 3-way merge cannot take a file Δ creates when
-the source created it too, so that stays `patch_conflict`. `--despite-refresh` does not
-cover a REFRESH that includes `merged_three_way`.
+Limits: 0.5.0 and 0.6.0 judged any change the source made to a file without symbol
+support that Δ edits as `Refresh` `fact_broken`, merged or not, so 3-way turned
+`patch_conflict` into `Continue` only for Rust and Python files. Since 0.6.1 such a change
+is `file_changed`, a weak fact, so a clean 3-way merge of a Markdown or TypeScript file is
+`Continue` with `file_changed` and `merged_three_way`, and the merged checks decide. Git's
+3-way merge cannot take a file Δ creates when the source created it too, so that stays
+`patch_conflict`. Since 0.6.1 `--despite-refresh` also covers a REFRESH that includes
+`merged_three_way`, when the rest of it is overridable ("Human override", below).
 
 ### L1: symbol and file facts (`facts.rs`, `symbols.rs`)
 
@@ -202,11 +209,14 @@ Everything is read from the baseline commit through the hardened Git wrappers.
   the baseline's `.rs`/`.py` files. Names found in more than 8 files, or whose `git grep`
   matches more than 40 files, and ambiguous names are left unbound and skipped. There is
   no scope or import resolution.
-- `File` facts: a modified file in a language without symbol support, a modified `.rs`/`.py`
-  file whose baseline does not parse, and baseline files the added lines mention by path
-  (an exact tracked path, or a bare or partial name that matches exactly one tracked
-  file). The fact is the SHA-256 of the baseline bytes. An added file in an unsupported
-  language produces no fact.
+- `File` facts: the fact is the SHA-256 of the baseline bytes.
+  - Strong (`FileFallback`): a modified `.rs`/`.py` file whose baseline does not parse, and
+    baseline files the added lines mention by path (an exact tracked path, or a bare or
+    partial name that matches exactly one tracked file), as below.
+  - Weak (`Edited`, 0.6.1): a file in a language without symbol support that the patch
+    modifies or deletes. 0.6.0 and earlier made it a strong file fact, so any change to it
+    in the source was `Refresh` `fact_broken`.
+  - An added file in an unsupported language produces no fact.
 - **Mentions** (`facts::mentioned_files`, with `symbols::code_and_tests`). Each changed
   `.rs`/`.py` file's post-image is parsed once with tree-sitter into two copies that keep
   every byte and line position: its code outside test items, and its test items.
@@ -225,34 +235,49 @@ Everything is read from the baseline commit through the hardened Git wrappers.
     with the file's own origin, so a Rust file whose `#[cfg(test)]` module cannot be parsed
     stays strong: the conservative side.
 - Facts are deduplicated by id (`sha256(kind|path|subject)` prefix), ordered Modified,
-  Referenced, File, and capped at 200; strong mentions come before weak ones at the cap,
-  and strong failures before weak reasons at the 20-reason cap.
+  Referenced, then file facts strong before weak, and capped at 200. Since 0.6.1 every
+  `Edited` fact is kept beyond the cap, so a change to any file the patch edits is always
+  seen. Evaluation stops at 20 reasons, in the order Modified, Referenced, `FileFallback`,
+  `Edited`, `Mentioned`, so strong failures come before weak reasons.
 
 **Evaluating facts**: only facts whose path is among the world's changed files are
 checked, always from what is on disk now.
 
-- `File` fact: file gone is `fact_missing`; different bytes is `fact_broken`.
-- Weak (`Mentioned`) fact: either change is `mention_changed`, with the plain fact as its
-  detail (`mentioned file Cargo.lock changed since the work started`). Alone, it leaves the
-  verdict `Continue`, and the merged checks decide at accept. When those cannot run for the
-  run's frozen configuration and authority (any reason `integration::checks_skipped`
-  gives, or an error), the verdict is `Refresh` with one `analysis_uncertain` reason first, `merged
+- Strong `File` fact: file gone is `fact_missing`; different bytes is `fact_broken`.
+- Weak fact: either change to a `Mentioned` file is `mention_changed`
+  (`mentioned file Cargo.lock changed since the work started`), and to an `Edited` file
+  `file_changed` (`edited file README.md changed since the work started`, or `edited file
+  <path> no longer exists`; 0.6.1). Alone, weak reasons leave the verdict `Continue`, and
+  the merged checks decide at accept. When those cannot run for the run's frozen
+  configuration and authority (any reason `integration::checks_skipped` gives, or an
+  error), the verdict is `Refresh` with one `analysis_uncertain` reason first, `merged
   checks cannot run — <why>`, so the REFRESH headline says why. The accept gate applies the
   same rule: a weak-only `Continue` whose merged checks come back skipped is blocked. The
   summary line reads `Coherence: CONTINUE — <first reason>; the merged checks decide at
-  accept`, or `…; the merged checks passed` once they have. These verdicts can be
-  overridden like other analysis reasons (`accept --despite-refresh`), and the checks must
-  still run and pass.
+  accept`, or `…; the merged checks passed` once they have. An override
+  (`accept --despite-refresh`) still needs the checks to run and pass, so it cannot stand in
+  for checks that cannot run.
+- The cost of weak edited-file facts: two disjoint edits of one file can contradict each
+  other in ways the project's checks do not test.
+  Dispatch lands them when the patch applies and the merged checks pass. Automatic
+  application never lands a `file_changed` result ("Automatic application", below).
 - `Signature` fact: file gone is `fact_missing`; file does not parse is `analysis_uncertain`;
   no declaration with that qualified name is `fact_missing`.
   For a `Modified` fact, no declaration with the same `full_fp` (or `sig_fp` for
   containers) is `same_symbol_edited`. For a `Referenced` fact, no declaration with the
-  same `sig_fp` is `fact_broken`, with the detail `old signature => new signature`
-  (each truncated to 100 characters). One exception keeps compatible calls valid: a
+  same `sig_fp` is `fact_broken`, with the detail `old signature => new signature`.
+  Since 0.6.1 each side leaves comments out and is at most 100 characters: from the start,
+  or, when their first 80 characters are the same, from 20 characters before the first
+  difference, after `…`, so the change is in view. Two sides that still read the same
+  end `, which differ beyond what is shown`. One exception keeps compatible calls valid: a
   referenced Python function whose header only gained optional parameters (defaults,
   `*args`, `**kwargs`, or keyword-only parameters with defaults after `*`), with every
   original parameter, the name, `async` and the return annotation unchanged, still
-  holds (`symbols::python_call_compatible`). Rust signatures compare exactly.
+  holds (`symbols::python_call_compatible`). It compares the displays, so since 0.6.1 a
+  comment in the header no longer decides it: an optional parameter added after a
+  comment keeps the call valid (`Continue`), where 0.6.0 said `Refresh` `fact_broken`. A
+  required parameter added after a comment still breaks it. Rust signatures compare
+  exactly. Fingerprints are unchanged.
 - The analysis level is `symbols` when any signature fact's file was among the changed files,
   otherwise `files_only`. If the baseline repository cannot be read, L1 returns no
   reasons and `files_only`.
@@ -307,7 +332,9 @@ changes no verdict and applies nothing.
    `<run dir>/coherence-checks/<id>/`. The workspace is kept for the next run.
 4. Any check that did not pass adds a reason (`integration_check_failed` with the
    command, what failed in the check's own words and the log path, or
-   `analysis_uncertain` if it could not run) and the verdict
+   `analysis_uncertain` if it could not run, which since 0.6.1 reads ``integration checks
+   could not run: check `<command>` did not run; logs: <path>``, so the reason bound keeps
+   it and no override passes it) and the verdict
    becomes `Refresh`. A failure to build the check workspace or apply the patch also
    yields `Refresh` with `analysis_uncertain`. All passing sets the analysis level to `integration`.
    The words are an excerpt of the check's output: the first two lines that read
@@ -381,6 +408,19 @@ accept then judges has exactly the compared Δ; unfinished Work is refused. The 
 digest is recorded on the `review.accepted` or `review.rejected` event as
 `delta_digest`.
 
+**Off a terminal, a bare accept decides nothing** (0.6.1). When stdin or stdout is not a
+terminal (`presenter::suitable`), `dispatch accept` with neither an ID nor `--expect`, with
+or without `--despite-refresh`, lands nothing, even when only one result is waiting
+(`orchestrator::preview`). It prints the one result waiting for review, its verdict and
+reasons, judged as accept would land it alone (`batch::judged_alone`, the rule
+`propose_landing` uses), and exits 1 with `nothing was decided: to land it, run dispatch
+accept <id> --expect <Δ>` when it could land, or `it cannot land now, so nothing was
+decided`, followed by `Next: <step>` when its verdict or accept's refusal of it is why. It
+records nothing and runs no merged check. Two or more results that can land together are
+proposed as a batch, as before, and with several that cannot, accept still names each.
+On a terminal, at both ends, nothing changed. This prevents an accident: a process that
+can type a command can also read the digest it needs.
+
 `apply_locked` (used by `dispatch accept`, the review view and `dispatch apply`) runs
 under the run's lock, takes the per-source lock (waiting up to the run's
 `execution.timeout_secs`, and saying `Apply: waiting for the source lock on <path>` when
@@ -429,6 +469,16 @@ before it applies anything, and records nothing:
 For inconclusive checks it says `its own checks were inconclusive`. `--despite-refresh`
 does not get past it. `finish` and `check` give the same next step in place of `dispatch
 accept`, and `dispatch mcp`'s `propose_landing` offers no `accept` for such a result.
+
+Under `coherence.accept: strict`, or a frozen configuration that cannot be read, the
+Work's own tree is the merged result only while the source is as it was. Since 0.6.1
+accept compares the source's fingerprint first: a source that changed since the Work began
+is refused as drift (`source has changed since this run was created; refusing to apply
+<patch>`), whatever its own checks did, and `check`, `finish` and a result's summary give
+REFRESH's next step. On an unchanged source, a result whose own checks failed is refused
+with `its own checks failed, and strict accept runs no merged checks in their place` in
+place of the own-tree sentence. For attached Work the fingerprint is of the root at
+attach, which need not be its S0, so that sentence claims no more.
 
 `watch`'s accept notice and the review screen show the same outcome. `finish`, a
 native result's summary and `check` print the line that predicts it (`At accept: …`),
@@ -497,7 +547,10 @@ with the landed patch's digest.
   commit is made for the batch, with a `sources.json` entry per member. Then, per member,
   the single accept's recording tail: `result.applied`, `interaction.landed` (with D0 and
   D(m), and no co-batched counterpart), `review.accepted`, and the workspace release.
-  `decide` is never called per member.
+  `decide` is never called per member. Since 0.6.1 each member's `result.applied` carries
+  the batch's one patch and its digest, the trees before and after it, the member's own
+  verdict on T(k-1) as `gate.validity`, and the checks that vouch for the prefix that
+  landed, never a failed full-batch run. No member is claimed to have been checked alone.
 
 A human acceptance is recorded only once the work has landed (since 0.4.4); a reject
 only records the review. When the gate blocks:
@@ -520,6 +573,38 @@ only records the review. When the gate blocks:
 When a moved-world apply succeeds, the validity is stored and the `result.applied`
 event includes it under `coherence`. A typed error (`CoherenceBlocked`) replaced the
 former matching on error text for this path.
+
+**What each landing records** (0.6.1). Every landing, by accept, a batch or automatic
+application, records one `result.applied` on each Work it applied, committed with the
+Work's applied state in one SQLite transaction. Δ's digest, and a 3-way or batch landing's
+own patch digest, are read before anything is applied; a digest that cannot be read
+refuses with the source untouched. If the transaction fails after the source changed,
+accept says that the Work was applied but recording that failed, to look at the source
+before anything else, and not to accept it again. The payload keeps 0.6.0's
+keys (`files_changed`; `coherence` only when the source had moved; `applied_by` only for
+automatic application; `batch`) and adds:
+
+- `delta_digest`, always, and, when what landed is not Δ itself, `landed_patch`,
+  `landed_digest`, `confirmed` and `unconfirmed`: a 3-way landing's patch, or a batch's one
+  patch on each member;
+- `gate`: `path` (`compatible`, `overridden`, `batch`, or `legacy`, the fingerprint rules,
+  which judge no fact); `validity`, the verdict when the source had not moved, or a batch
+  member's verdict on the source with the members before it; `overridden`, the REFRESH a
+  person overrode; and `checks`, the merged checks it landed on (`passed`, `tree`, `logs`,
+  `reused_run`), `{passed: false}` when they could not start, or `{skipped: <why>}`, with,
+  when they did not run because the merged result is the Work's own tree, `own_checks`
+  and `own_tree` (whether that tree is shown to be the Work's own);
+- `trees`: the source's Git tree `before` the landing, the tree `expected` from it with
+  the applied patch, the tree observed `after`, and whether they `matches`. A tree that
+  was not seen is null, as for a plain directory, and `after` is never copied from
+  `expected`.
+
+So the verdict a landing was judged on sits in one of two places. A single landing onto
+a source that had moved has it in `coherence`, which the notes and catch-up queries read
+as a later verdict on the Work. One onto a source that had not moved, and every batch
+member, have it in `gate.validity`, with `coherence` null. An override's original REFRESH
+is `gate.overridden`, and a `legacy` landing has none. `docs/queries/file-changed.sql`
+reads all three keys.
 
 ## Automatic application (auto-apply)
 
@@ -576,6 +661,7 @@ gate's merged checks run under the source lock auto-apply already holds:
 |---|---|---|
 | `Legacy`, current `fingerprint_tree(source) == source_fingerprint` (byte-identical world) | yes, via `apply_checked` with the fingerprint fence | |
 | `Legacy`, fingerprint differs (strict mode with a moved world; a config that was readable in stage 1 and became unreadable here) | no | `auto_apply.blocked { reason: strict_mode_drift }` |
+| `Compatible(v)`, any reason `file_changed` (0.6.1) | no | `auto_apply.blocked { reason: file_changed_requires_review }`, held for review |
 | `Compatible(v)`, `!v.world_changed` | yes, via `apply_checked` with the digest fence | |
 | `Compatible(v)`, `v.world_changed && v.analysis == integration` | yes, via `apply_checked` with the digest fence | |
 | `Compatible(v)`, `v.world_changed` and analysis is `symbols` or `files_only` (L2 skipped or disabled) | no | `auto_apply.blocked { reason: integration_evidence_missing }` |
@@ -583,9 +669,11 @@ gate's merged checks run under the source lock auto-apply already holds:
 | `Blocked(v)`, `v.decision == Refresh` | no | `auto_apply.blocked { reason: verdict_refresh }` |
 
 A blocked outcome stores the validity (`remember_validity`), sets
-`application: blocked_by_source_drift`, commits `auto_apply.blocked {reason,
-coherence}`, and leaves `review` untouched. Nothing is applied and nothing is
-rejected automatically.
+`application: blocked_by_source_drift` (`held_for_review` for the hold, below), commits
+`auto_apply.blocked {reason, coherence, checks}`, and leaves `review` untouched. Nothing
+is applied and nothing is rejected automatically. Since 0.6.1 `checks` names the merged
+checks the gate ran or reused (`passed`, `tree`, `logs`, `reused_run`), `{passed: false}`
+when they could not start, or null when the gate refused before them.
 
 This is the accept-time safety invariant plus one stricter rule: **a policy applies
 only a verdict whose evidence is complete for the exact world it names** — an
@@ -593,6 +681,21 @@ unmoved world with passed candidate verification, or a moved world whose merged
 tree passed the project's own checks. Human accept applies a moved world on L0/L1
 evidence alone when L2 was skipped for lack of authority (see "The accept path"
 above); auto-apply refuses that case (`integration_evidence_missing`).
+
+**The hold** (0.6.1), a second stricter rule. A result with a `file_changed` reason, a
+file without symbol support that it edits and that changed underneath it, is never
+applied automatically, even after CONTINUE and passing merged checks. Every automatic
+path holds it: `run --auto-apply`, `refresh --auto-apply`, the session mode, and attached
+Work with `--auto-apply`, whose stored `capabilities.integrate` the owner reads again
+after a restart. It records
+`auto_apply.blocked { reason: file_changed_requires_review }` with the CONTINUE and its
+checks, keeps the source and the pending review as they are, and sets `application:
+held_for_review`, never `blocked_by_source_drift`. That state is quiet: eligibility needs
+`not_applied`, so nothing retries it or runs its checks again. The Work line's state is
+`held` (`rejected` once a person rejects it), and `watch` says it is held because an edited
+file changed. A person lands it with `dispatch accept <id>`, which runs the merged checks
+as any accept does, or reuses their pass on the same tree. The `mention_changed` rule and
+every other automatic decision are unchanged.
 
 ### Stage 3: apply, and the one retry
 
@@ -602,6 +705,13 @@ real `git apply` ("source changed during apply validation" or "source has change
 since this run was created") — stage 2 is re-run exactly once against the new
 world. A second fence failure ends as `auto_apply.blocked { reason:
 world_moved_during_validation }`. There is no further loop and no sleep-and-retry.
+
+Since 0.6.1 each attempt's merged checks are recorded, the first attempt of that retry
+included: `coherence.merged_checks` when they ran, `checks.reused` when a recorded pass
+stood in, each with `by: "auto_apply"`. Checks that were skipped or could not start record
+no run. The `result.applied` of an automatic landing names the checks of the attempt that
+landed, as a human accept's names its own, and on an identical source and change the two
+record the same trees.
 
 Any other apply failure (for example a Git error after authorization) commits
 `application.failed {application: "failed", error, applied_by: "auto_apply"}` and
@@ -662,10 +772,11 @@ implements `mid_run: stop`, and it never applies to attached work. See
 [the project owner](attach.md#the-project-owner-start-stop-serve-and-watch).
 
 The project owner also runs a fast loop beside its tick, about once a second whatever
-`poll_secs` says: it lists the project's worktrees for discovery and, for Work whose
-agent can remove its own worktree (Hermes), rewrites `delta-live.patch` when the tree
-changed, so a worktree that vanishes leaves a recent last-seen Δ. It evaluates nothing and
-records no verdict; verdicts, liveness and interactions stay on the `poll_secs` tick.
+`poll_secs` says: it lists the project's worktrees for discovery, records the marks hooks
+left (since 0.6.1), and, for Work whose agent can remove its own worktree (Hermes),
+rewrites `delta-live.patch` when the tree changed, so a worktree that vanishes leaves a
+recent last-seen Δ. It evaluates nothing and records no verdict; verdicts, liveness and
+interactions stay on the `poll_secs` tick.
 
 - Every `coherence.poll_secs` it takes `world::signal`: for Git, `HEAD`, the hash of
   `git status --porcelain=v2 -z --untracked-files=all`, and size and modification time of
@@ -680,8 +791,10 @@ records no verdict; verdicts, liveness and interactions stay on the `poll_secs` 
   takes the patch again only when a `git status` against that index sees the workspace
   changed (`source::snapshot_delta_if_changed_indexed`); without a temporary directory
   it takes a fresh one each time.
-- `analysis_uncertain` reasons are dropped, and a `Refresh` that rested only on them
-  becomes `Continue`, because a person may be mid-edit.
+- `analysis_uncertain` reasons are dropped, because a person may be mid-edit, and a
+  `Refresh` left with no reason but weak ones (`mention_changed`, `file_changed`) or the
+  `merged_three_way` marker becomes `Continue` (since 0.6.1; before, only a `Refresh` left
+  with nothing or the marker alone did).
 - The watcher never touches the database or the run record. It sends a message over a
   channel; the run's owning loop applies it (`apply_watch`) through the ordinary
   transition path, so there is a single writer of the run's revision.
@@ -787,7 +900,10 @@ The contract and its fixtures are in `docs/plan-0.4.9.md` and
 `tests/fixtures/measurement/`.
 
 - **`interaction.landed`** is recorded once, after `result.applied`, by
-  whatever applied the Work: `accept` or the owner's auto-apply.
+  whatever applied the Work: `accept` or the owner's auto-apply. Since 0.6.1 each
+  counterpart carries `names`, how many names its footprint tried to bind, beside
+  `unresolved`, how many of them it left unbound. A counterpart recorded before 0.6.1
+  has no `names`: unknown. Zero means nothing was tried, so no share is defined.
   - It is captured under the apply locks, before the patch is applied. The
     owner's view at that moment gives the status: `observed`, `stale` (the
     view lists no Work or an older patch for it), `unwatched` or
@@ -808,6 +924,12 @@ The contract and its fixtures are in `docs/plan-0.4.9.md` and
   - A counterpart with no Δ left is `counterpart_gone`.
   - The owner looks back one day, and writes each (landing, counterpart) once,
     across restarts.
+  - It carries `classifier_version`, 2 since 0.6.1. Under 1, a whole-file
+    interaction on a file without symbol support was followed by REFRESH
+    `fact_broken` whenever the landing changed that file; under 2 the
+    counterpart's next verdict can be CONTINUE `file_changed`, which the merged
+    checks decide later. So agreement under 2 is not comparable with 1, and the
+    queries never count the two together.
 - **The queries** (`docs/queries/interactions-measured.sql`) read these events.
   [coherence-validation.md](coherence-validation.md#measuring-interactions-049)
   says how to run them and what the numbers can and cannot support.
@@ -818,19 +940,25 @@ The file and symbol analysis can be more cautious than the work requires. A huma
 has checked that the work still holds may apply it anyway:
 
 - only a `Refresh` whose every reason is `fact_broken`, `fact_missing`,
-  `same_symbol_edited` or `analysis_uncertain` (`coherence::overridable`). `Stop`,
-  `patch_conflict` and a failed or unrunnable integration check are never
-  overridable, and the refusal says so;
+  `same_symbol_edited`, `analysis_uncertain`, a weak `mention_changed` or `file_changed`,
+  or the `merged_three_way` marker, with at least one that is neither weak nor the marker
+  (`coherence::overridable`; `file_changed`, the marker and the need for a strong reason
+  since 0.6.1). `Stop`, `patch_conflict` and a failed or unrunnable integration check
+  are never overridable, and the refusal says so;
 - an explanation is required (`--explanation` or `--explanation-file`);
 - `coherence::gate` then runs `checks.verify` on the merged tree regardless of the
-  analysis level (`AcceptGate::Overridden`); a failing check refuses, and so does a
-  configuration where no check can run. A result accept refuses for its own checks
-  ("A result whose own checks failed", above) is refused with or without it;
+  analysis level (`AcceptGate::Overridden`) and needs them to pass on that exact tree, or
+  a recorded pass of it to stand in; a failing check refuses, and so does a configuration
+  where no check can run. A result accept refuses for its own checks ("A result whose own
+  checks failed", above) is refused with or without it;
 - the apply goes through `source::apply_checked` against the verified world digest, under
-  the same locks and fences as any accept;
+  the same locks and fences as any accept. With `merged_three_way` it lands 3-way, only as
+  the tree the checks passed on ("A 3-way landing", above);
 - `CoherenceRecord.overridden` keeps the overridden verdict, `coherence.validity`
-  the verification, and a `coherence.overridden {coherence, explanation}` event is
-  committed before the human review. The Work line shows the verdict `overridden`.
+  the verification (with `merged_three_way` when Δ merged 3-way), and a
+  `coherence.overridden {coherence, explanation}` event is committed before the human
+  review. `result.applied` keeps the overridden REFRESH as `gate.overridden`. The Work
+  line shows the verdict `overridden`.
 
 Auto-apply and `serve` never override. The review menu does not offer it; it is a
 typed, explained command.
@@ -863,13 +991,13 @@ also gets the run's `outcome`, as for all events.
 | `coherence.checked` | Watcher verdict is `Continue` after an invalid one was sent. | `{"coherence": <Validity>}` |
 | `coherence.stopped` | `mid_run: stop` is about to cancel the attempt. | `{"coherence": <Validity>}` |
 | `application.failed` | Apply refused or failed. | `application`, `error`, and `coherence` when the gate blocked it; `applied_by: "auto_apply"` on the policy path only |
-| `result.applied` | Apply succeeded. | `files_changed`, and `coherence` when the world had moved; `applied_by: "auto_apply"` on the policy path only (absent, not `null`, on the human path). A 3-way landing adds `delta_digest`, `landed_patch`, `landed_digest`, `confirmed` and `unconfirmed`, and a batch member `batch` (0.5.0) |
+| `result.applied` | Apply succeeded; committed with the applied state in one transaction since 0.6.1. | `files_changed`, and `coherence` when the world had moved (a single landing); `applied_by: "auto_apply"` on the policy path only (absent, not `null`, on the human path). A 3-way landing adds `landed_patch`, `landed_digest`, `confirmed` and `unconfirmed`, and a batch member `batch` (0.5.0), and since 0.6.1 its batch's patch under those keys. Since 0.6.1 every one has `delta_digest`, `gate` (`path`, `validity`, `overridden`, `checks`) and `trees` (`before`, `expected`, `after`, `matches`): see "What each landing records" |
 | `batch.proposed`, `batch.verified`, `batch.landed` | A batch was proposed, verified or landed (0.5.0; see "Landing order: batches"). | Payloads in [reference.md](reference.md#events). A member's `coherence.merged_checks` and `checks.reused` carry `batch`, and the merged checks, recorded on the first member, carry `members` |
 | `run.stopped` | After a watcher stop. | `failure: "stale_work"`, `reason` |
 | `auto_apply.skipped` | An auto-apply attempt was not eligible (see "Automatic application" above). | `{"reason": <string>}` |
-| `auto_apply.blocked` | The gate, or its stricter authorization predicate, refused an auto-apply attempt. | `{"reason": <string>, "coherence": <Validity or null>}` |
-| `coherence.merged_checks` | Merged checks ran, at accept (a transition), for `dispatch check --merged` (an observation that does not move the state revision), or at an attached finish on a moved source. Not recorded for auto-apply's merged checks. | `by` (`accept`, `check` or `finish`), `source`, `delta_digest`, `passed`, `duration_ms`, `results` (each command's `status`, `exit_code`, `duration_ms` and logs), `logs`, `tree_id`, `warm`, `load_average` (`[1, 5, 15 min]` or `null`); `patch` for `check`. A finish whose merged tree could not be built records `by`, `delta_digest`, `error` and `logs` |
-| `checks.reused` | finish, `check --merged` or accept found a recorded pass for the exact tree and ran nothing (see "The verification memo"). | `by`, `reused_run`, `logs` (the reused run's), `passed_at`, `key`, `tree`, `delta_digest`, `passed: true`; `source` for merged checks; `patch` for `check` |
+| `auto_apply.blocked` | The gate, or its stricter authorization predicate, refused an auto-apply attempt, or held it for review (0.6.1). | `{"reason": <string>, "coherence": <Validity or null>, "checks"}`; `checks` since 0.6.1, as `gate.checks` in `result.applied`, or null when the gate refused before the checks; `reason` `file_changed_requires_review` for a hold |
+| `coherence.merged_checks` | Merged checks ran, at accept (a transition), for `dispatch check --merged` (an observation that does not move the state revision), at an attached finish on a moved source, or, since 0.6.1, for an auto-apply attempt. | `by` (`accept`, `check`, `finish` or `auto_apply`), `source`, `delta_digest`, `passed`, `duration_ms`, `results` (each command's `status`, `exit_code`, `duration_ms` and logs), `logs`, `tree_id`, `warm`, `load_average` (`[1, 5, 15 min]` or `null`); `patch` for `check`. A finish whose merged tree could not be built records `by`, `delta_digest`, `error` and `logs` |
+| `checks.reused` | finish, `check --merged`, accept or, since 0.6.1, an auto-apply attempt found a recorded pass for the exact tree and ran nothing (see "The verification memo"). | `by`, `reused_run`, `logs` (the reused run's), `passed_at`, `key`, `tree`, `delta_digest`, `passed: true`; `source` for merged checks; `patch` for `check` |
 
 ## Configuration
 
@@ -910,6 +1038,10 @@ asked about (`<state>/catchup/`), the Claude Code waiters' files (`<state>/waite
 (`runs/<first member>/batch-<12 hex>.patch`). Batch proposals and their per-member verdicts
 are never stored: each accept computes them again.
 
+Since 0.6.1 also kept outside the database: the running tasks the stops of a Claude Code
+session list (`<state>/tasks/`; "Subagents" in [attach.md](attach.md#subagents)), which
+decide when a subagent's session ends and never a verdict.
+
 Stored: `RunRecord.coherence` in the run projection JSON (`runs.run_projection_json`
 and `run.json`): `refreshed_from`, the latest stored `validity` (with its world
 digest) and `first_invalid_at`. History is in the `events` table. The `facts` field
@@ -940,6 +1072,8 @@ such a run gets coherence checking at accept time because everything needed
   the same digest and fingerprint fences as human accept.
 - Auto-apply never records a review: it never writes a review revision or
   `review.accepted` and never changes `outcome.review`. Human evidence stays human.
+- Since 0.6.1 auto-apply never lands a result with a changed edited file (`file_changed`):
+  it holds it for a person, however the merged checks went.
 - A run whose operation lock is held by another owner (a live process, or a human
   review) is left untouched by an auto-apply attempt: nothing is persisted and
   nothing is applied out from under that owner.
@@ -987,9 +1121,10 @@ How to read it:
 
 ## Known limits
 
-- Symbol facts: Rust and Python only. Other languages get file-level facts; any change to such a file is `REFRESH`, even a harmless one. A file only mentioned by path from test code or from a file without symbol support is a weak fact, decided by the merged checks; when they cannot run, it is `REFRESH` too.
+- Symbol facts: Rust and Python only. Other languages get file-level facts. Since 0.6.1 a file the Work edits without symbol support is a weak fact, as a file only mentioned by path from test code or from a file without symbol support is: a change to it is `CONTINUE` `file_changed`, decided by the merged checks, and when they cannot run, `REFRESH`. Two disjoint edits of one such file can still contradict each other in ways the checks do not test, and Dispatch lands them when the patch applies and the checks pass. Automatic application holds every such result for a person. A path that new Rust or Python production code names, and a Rust or Python file whose baseline does not parse, stay strong: any change to them is `REFRESH`, even a harmless one.
+- `dispatch status <id>` of a native run held for review (0.6.1) does not say it is held; the run's own output, `watch`, `work` and an attached Work's `status` do.
 - Comments and test code are recognized only in Rust and Python. `#![cfg(test)]`, `#[cfg(all(test, …))]` and a file reached only through `#[cfg(test)] mod x;` are not test code, so paths there stay strong.
-- Referenced symbols bind by unique base name, not by name resolution; ambiguous, very common and short names are skipped. Names left unbound, and files whose baseline could not be analysed, are counted internally but not reported.
+- Referenced symbols bind by unique base name, not by name resolution; ambiguous, very common and short names are skipped. Names left unbound, and files whose baseline could not be analysed, are counted internally but not reported. Since 0.6.1 `interaction.landed` records, for each counterpart, the names its footprint tried to bind (`names`) beside those it left unbound (`unresolved`).
 - 3-way merging needs an exact Git source: never a plain directory, a SHA-256 repository, an untracked nested repository or bytes Git converts. Git's merge cannot take a file both sides created. A source with `core.fileMode=false` and an executable file could give the verified tree and the landing's different ids, so the landing would be refused (not observed).
 - A batch's order sees only the interactions among its own members, from their (S0, Δ); a member left out stays pending, with no stored verdict from the batch, and is accepted on its own or in a later batch.
 - Same-symbol concurrent edits are `REFRESH` (`same_symbol_edited` or `patch_conflict`).

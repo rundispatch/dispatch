@@ -83,7 +83,8 @@ ORDER BY MIN(timestamp), MIN(id);
 --    0.4.17 and 0.4.18 counted them, and the reuses of a recorded pass,
 --    which run nothing. A suite run is:
 --    - `coherence.merged_checks` that ran (one that could not build its
---      tree records no `passed`), by finish, check --merged or accept;
+--      tree records no `passed`), by finish, check --merged, accept or,
+--      since 0.6.1, automatic application;
 --    - a native run's baseline or verify phase (`check.started`, ordinal 1);
 --    - an attached finish that checked Δ in its workspace, which records no
 --      event of its own: its `checks` rows, one per phase, unless they are
