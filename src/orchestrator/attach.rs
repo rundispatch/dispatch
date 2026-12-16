@@ -2297,7 +2297,9 @@ fn session_over(run: &RunRecord) -> bool {
         && super::liveness::session_process_gone(&run.source_path, run)
 }
 
-fn registered_by_runtime(attachment: &AttachmentRecord) -> bool {
+/// Whether a runtime registered the Work, by hook or by discovery: a
+/// session starting in its worktree again can go on from it (`reopenable`).
+pub(crate) fn registered_by_runtime(attachment: &AttachmentRecord) -> bool {
     matches!(
         attachment.provenance,
         BaselineProvenance::WorkspaceAtStart { .. } | BaselineProvenance::Discovered { .. }
@@ -2433,6 +2435,13 @@ pub(crate) fn reopening(state: &State) -> Result<HashSet<String>> {
     listing
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect()
+}
+
+/// Whether `run_id` is noted to close as superseded (`reopening`). A view
+/// only: the note is written under its workspace's lock, not the Work's, so
+/// it may come just after this is read.
+pub(crate) fn reopened(state: &State, run_id: &str) -> bool {
+    reopen_notes(state).join(run_id).exists()
 }
 
 /// The reopen notes of Work in the project at `root` whose new Work is
@@ -2727,12 +2736,6 @@ pub fn close(state: &State, request: CloseRequest) -> Result<String> {
             other.id
         );
         anyhow::ensure!(
-            other.outcome.lifecycle == LifecycleState::Finished
-                && other.outcome.work_result == WorkResult::Ready,
-            "Work {0} has no finished result, so {id} stays open; finish it first: dispatch finish {0}",
-            other.id
-        );
-        anyhow::ensure!(
             other.outcome.closed.is_none() && other.outcome.review != ReviewState::Rejected,
             "Work {} was itself {}, so it replaces nothing and {id} stays open",
             other.id,
@@ -2742,16 +2745,26 @@ pub fn close(state: &State, request: CloseRequest) -> Result<String> {
                 "rejected"
             }
         );
-        let kept = other
-            .candidates
-            .first()
-            .and_then(|candidate| fs::metadata(&candidate.diff_path).ok())
-            .is_some_and(|patch| patch.len() > 0);
-        anyhow::ensure!(
-            kept,
-            "Work {} kept no changes, so it replaces nothing and {id} stays open",
-            other.id
-        );
+        // Attached Work in progress replaces it as it goes on; anything
+        // else, only by a finished result that kept changes.
+        if other.mode != RunMode::Attached || other.outcome.lifecycle != LifecycleState::Working {
+            anyhow::ensure!(
+                other.outcome.lifecycle == LifecycleState::Finished
+                    && other.outcome.work_result == WorkResult::Ready,
+                "Work {} has no finished result, so {id} stays open",
+                other.id
+            );
+            let kept = other
+                .candidates
+                .first()
+                .and_then(|candidate| fs::metadata(&candidate.diff_path).ok())
+                .is_some_and(|patch| patch.len() > 0);
+            anyhow::ensure!(
+                kept,
+                "Work {} kept no changes, so it replaces nothing and {id} stays open",
+                other.id
+            );
+        }
         payload["replacement"] = other.id.clone().into();
     }
 

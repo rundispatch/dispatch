@@ -70,7 +70,7 @@ pub(super) fn eligible(state: &State, source_path: &Path) -> Result<Option<Eligi
     )> = Vec::new();
     let mut others = Vec::new();
     for run in state.load_source_runs(&root)? {
-        if !waits_for_decision(&run) {
+        if !waits_for_decision(state, &run) {
             continue;
         }
         match frozen(state, &run)? {
@@ -187,7 +187,7 @@ fn lock(
         };
         let (run, lock) = locked_delivery(state, &command, false, false, wait)?;
         locks.push(lock);
-        if waits_for_decision(&run) {
+        if waits_for_decision(state, &run) {
             runs.push(run);
         }
     }
@@ -512,7 +512,8 @@ pub(super) fn proposal(state: &State, eligible: &Eligible) -> Result<serde_json:
 /// by its verdict as it is now (`live_validity`, which only reads), as
 /// `judged_alone` gives it, with its id.
 pub(super) fn alone(run: &RunRecord, why: Option<&String>) -> serde_json::Value {
-    let (decision, reasons, accept) = judged_alone(run, why);
+    let (validity, reasons, accept) = judged_alone(run, why);
+    let decision = validity.map(|validity| validity.decision);
     serde_json::json!({"id": run.id, "decision": decision, "reasons": reasons, "accept": accept})
 }
 
@@ -532,7 +533,7 @@ pub(super) fn alone(run: &RunRecord, why: Option<&String>) -> serde_json::Value 
 pub(super) fn judged_alone(
     run: &RunRecord,
     why: Option<&String>,
-) -> (Option<Decision>, Vec<String>, Option<String>) {
+) -> (Option<Validity>, Vec<String>, Option<String>) {
     let validity = coherence::live_validity(run);
     let mut reasons: Vec<String> = match &validity {
         Some(validity) => validity.reasons.iter().map(reason_line).collect(),
@@ -559,7 +560,7 @@ pub(super) fn judged_alone(
             reasons.push(reason);
         }
     }
-    let decision = validity.map(|validity| validity.decision);
+    let decision = validity.as_ref().map(|validity| validity.decision);
     let accept = delta
         .filter(|_| decision == Some(Decision::Continue) && applies(run) && refused.is_none())
         .map(|delta| {
@@ -569,7 +570,7 @@ pub(super) fn judged_alone(
                 &delta[..DIGEST_SHOWN]
             )
         });
-    (decision, reasons, accept)
+    (validity, reasons, accept)
 }
 
 /// "1 result", "3 results".

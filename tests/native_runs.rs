@@ -325,6 +325,39 @@ fn clarification_answer_is_durable_released_and_single_use() -> Result<()> {
     f.no_live_launches()
 }
 
+/// Only attached Work in progress replaces a result before it finishes: a
+/// native run still waiting on a question replaces nothing yet, and the
+/// result stays open.
+#[test]
+fn a_native_run_in_progress_supersedes_nothing_yet() -> Result<()> {
+    let f = Fixture::new("success")?;
+    let old = Fixture::result(&f.run(&[])?)?["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(f.root.join("mode"), "clarify-always")?;
+    let waiting = Fixture::result(&f.run(&[])?)?;
+    assert_eq!(waiting["outcome"]["lifecycle"], "waiting");
+    let waiting = waiting["run_id"].as_str().unwrap();
+    let close = f
+        .command()
+        .args(["close", &old, "--reason", "superseded"])
+        .args(["--replacement", waiting])
+        .output()?;
+    assert!(!close.status.success());
+    let said = String::from_utf8_lossy(&close.stderr);
+    assert!(
+        said.contains(&format!(
+            "Work {waiting} has no finished result, so {old} stays open"
+        )),
+        "{said}"
+    );
+    let old = f.loaded(&old)?;
+    assert!(old.outcome.closed.is_none());
+    assert_eq!(old.outcome.review, dispatch::ReviewState::Pending);
+    Ok(())
+}
+
 #[test]
 fn cancelled_question_rejects_answers_and_late_events() -> Result<()> {
     let f = Fixture::new("clarify")?;

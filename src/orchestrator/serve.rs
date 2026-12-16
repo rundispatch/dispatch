@@ -1973,13 +1973,16 @@ pub(crate) fn work_row(
         .first()
         .filter(|c| run.outcome.lifecycle == LifecycleState::Finished && c.diff_path.is_file())
         .map(|c| c.diff_stats.files_changed);
+    // A session went on from it as new Work, and it closes as superseded:
+    // until then, no result to review.
+    let reopening = awaits_review(run) && super::attach::reopened(state, &run.id);
     serde_json::json!({
         "type": "work",
         "run_id": run.id,
         "task": run.task,
         "agent": line.agent,
         "verdict": decision,
-        "state": line.state,
+        "state": if reopening { "reopening" } else { line.state },
         "reason": line.reason.as_deref().unwrap_or("—"),
         "origin": line.origin,
         "subagent": subagent,
@@ -1987,7 +1990,7 @@ pub(crate) fn work_row(
         "s0": line.s0,
         "files_changed": files_changed,
         "verification": line.verification,
-        "ready_for_review": awaits_review(run),
+        "ready_for_review": awaits_review(run) && !reopening,
         "review": line.review,
         "applied_by": line.applied_by,
         "overridden": line.verdict == "overridden",

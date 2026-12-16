@@ -460,3 +460,52 @@ fn a_landing_merged_before_the_window_reopens_is_not_noted() {
     );
     assert_eq!(p.tool("a", &wa), None);
 }
+
+/// Seen in the overlap trial: a result left open until the session redoing
+/// it finished was noted to that session as live Work all along. Closed as
+/// superseded by it while it still works, the result leaves the
+/// interactions at once: the two sessions on its declaration hear only of
+/// each other.
+#[test]
+fn a_result_superseded_by_work_in_progress_is_noted_to_no_one() {
+    let mut p = Project::new();
+    let (wa, a) = p.session("a");
+    fs::write(wa.join("src/lib.rs"), LIB.replace("    1\n", "    10\n")).unwrap();
+    p.ok(&["finish", &a]);
+    let (wb, b) = p.session("b");
+    let (wc, c) = p.session("c");
+    fs::write(wb.join("src/lib.rs"), LIB.replace("    1\n", "    20\n")).unwrap();
+    fs::write(wc.join("src/lib.rs"), LIB.replace("    1\n", "    30\n")).unwrap();
+    p.ok(&["close", &a, "--reason", "superseded", "--replacement", &b]);
+
+    p.start_owner();
+    p.until("B and C each have a note", |p| {
+        [&b, &c]
+            .iter()
+            .all(|id| !p.events(id, "note.written").is_empty())
+    });
+    let interactions = fs::read_dir(p.state.join("watchers"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".interactions.json"))
+        .unwrap();
+    let view: Value = serde_json::from_slice(&fs::read(interactions).unwrap()).unwrap();
+    let mut participants: Vec<&str> = view["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|participant| participant["run_id"].as_str().unwrap())
+        .collect();
+    participants.sort();
+    assert_eq!(participants, [b.as_str(), c.as_str()]);
+    p.stop_owner();
+    for (session, worktree, other) in [("b", &wb, &c), ("c", &wc, &b)] {
+        let heard = p.tool(session, worktree).expect("one note");
+        let lines: Vec<&str> = heard.lines().skip(1).collect();
+        let line = " (Claude Code): both change f (src/lib.rs)";
+        assert!(
+            matches!(&lines[..], [only] if names(only, other, line)),
+            "{heard}"
+        );
+    }
+}

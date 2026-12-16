@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::{inbox, persist_event, s0};
 use crate::{
-    EventRecord, LifecycleState, RunRecord,
+    BaselineProvenance, EventRecord, LifecycleState, RunRecord,
     coherence::{
         facts,
         interactions::{Change, Projection, Target},
@@ -262,11 +262,24 @@ fn target(key: &str) -> Option<Target> {
 
 /// Whether `source` was recorded after `run`'s S0 became its S0, so that
 /// what landed there is not in S0. A snapshot S0 never moves: it has been S0
-/// since the Work began.
+/// since the Work began. Work that discovery registered has had its S0, until
+/// it moves, since its session's start as the session's lock gives it (`ps -o
+/// lstart=`): whole seconds, and up to about two seconds early on Linux. A
+/// source recorded in those two seconds may have come before the session, so
+/// it counts as in S0. A hook's start and an S0 move's time are exact.
 pub(super) fn after_s0(run: &RunRecord, source: &s0::Recorded) -> bool {
     let since = run
         .s0_commit()
         .map_or_else(|| run.first_s0_since(), |(_, since)| since);
+    let from_lock = run.baseline_history.is_empty()
+        && run.attachment.as_ref().is_some_and(|attachment| {
+            matches!(attachment.provenance, BaselineProvenance::Discovered { .. })
+        });
+    let since = if from_lock {
+        since + chrono::TimeDelta::seconds(2)
+    } else {
+        since
+    };
     source.at > since
 }
 
@@ -727,5 +740,45 @@ mod tests {
                 )
             )])
         );
+    }
+
+    /// Discovered Work, until its S0 moves, has had it since its session's
+    /// start as the lock gives it, which may be up to two seconds early: a
+    /// landing recorded within those is in S0, one past them is not. A
+    /// hook's start and an S0 move's time are exact.
+    #[test]
+    fn a_landing_within_two_seconds_of_a_discovered_start_is_in_s0() {
+        let p = Project::new();
+        let hooked = p.work("w", "claude");
+        let (commit, began) = hooked.s0_commit().map(|(c, t)| (c.to_owned(), t)).unwrap();
+        let landed = |after: i64| s0::Recorded {
+            commit: commit.clone(),
+            at: began + Duration::milliseconds(after),
+            landed_run: "01LANDED".into(),
+        };
+        let mut found = hooked.clone();
+        found.attachment.as_mut().unwrap().provenance = BaselineProvenance::Discovered {
+            commit: commit.clone(),
+        };
+        assert!(!after_s0(&found, &landed(1900)));
+        assert!(after_s0(&found, &landed(2100)));
+        assert!(after_s0(&hooked, &landed(100)));
+        // Work that reopened it keeps its provenance and the time of its S0.
+        let mut reopened = found.clone();
+        reopened.attachment.as_mut().unwrap().s0_since = Some(began);
+        reopened.created_at = began + Duration::minutes(5);
+        assert!(!after_s0(&reopened, &landed(1900)));
+        let mut moved = found.clone();
+        moved.baseline_history.push(crate::EarlierBaseline {
+            baseline_path: PathBuf::from("/b0"),
+            baseline_commit: "b0".into(),
+            commit: commit.clone(),
+            moved_to: commit.clone(),
+            moved_at: began,
+            recorded_at: began,
+            landed_run: Some("01EARLIER".into()),
+            back: false,
+        });
+        assert!(after_s0(&moved, &landed(100)));
     }
 }

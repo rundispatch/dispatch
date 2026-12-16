@@ -1234,3 +1234,208 @@ fn a_session_whose_start_ran_out_of_time_is_its_works_by_the_lock() {
     hears(&p, &worktree, "s2", &id);
     agent.stop();
 }
+
+/// Attach the linked worktree at `path` by hand: its Work.
+fn attach(p: &Project, path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    let attached = p.dispatch(&["attach", "--workspace", path, "--allow-unsafe-local"]);
+    assert!(attached.status.success(), "{}", text(&attached));
+    String::from_utf8_lossy(&attached.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("ATTACHED "))
+        .expect("attach prints ATTACHED <id>")
+        .to_owned()
+}
+
+/// Work attached by hand lands `value` as f's body: the commit recorded
+/// for that landing.
+fn land(p: &Project, value: i32) -> String {
+    let worktree = p._temp.path().join(format!("landed-{value}"));
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let id = attach(p, &worktree);
+    p.edit(&worktree, value);
+    for args in [["finish", &id], ["accept", &id]] {
+        let output = p.dispatch(&args);
+        assert!(output.status.success(), "{args:?}: {}", text(&output));
+    }
+    git(&p.root, &["rev-parse", "refs/dispatch/source"])
+}
+
+/// The step `check`, accept's refusal and the lone preview off a terminal
+/// each give for `id`, a REFRESH and the only result waiting here: one step.
+fn next_step(p: &Project, id: &str) -> String {
+    let check = p.dispatch(&["check", id]);
+    let check = String::from_utf8_lossy(&check.stdout);
+    assert!(check.contains("Coherence: REFRESH"), "{check}");
+    let step = check
+        .lines()
+        .find_map(|line| line.strip_prefix("Next: "))
+        .and_then(|next| next.strip_suffix(&format!("  (or dispatch reject {id})")))
+        .unwrap_or_else(|| panic!("{check}"))
+        .to_owned();
+    let next = format!("Next: {step} (or dispatch reject {id})");
+    let refused = text(&p.dispatch(&["accept", id]));
+    assert!(refused.contains(&format!("{next}.")), "{refused}");
+    let preview = p.dispatch(&["accept"]);
+    let shown = text(&preview);
+    assert!(!preview.status.success(), "{shown}");
+    assert!(shown.starts_with(&format!("{id}  ")), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "it cannot land now, so nothing was decided. {next}"
+        )),
+        "{shown}"
+    );
+    step
+}
+
+/// The newest Work in `worktree`.
+fn newest_in(p: &Project, worktree: &Path) -> String {
+    let runs = p.runs().into_iter().rev();
+    runs.filter(|run| run["attachment"]["workspace"] == worktree.to_str().unwrap())
+        .map(|run| run["id"].as_str().unwrap().to_owned())
+        .next()
+        .expect("Work in the worktree")
+}
+
+/// Found in the 0.6.0 overlap trial: `check` told the person to run the
+/// agent of Work that discovery registered again, though resuming its
+/// session went on from it, while accept refused Work that its hook
+/// registered with the step to resume it. Both, REFRESH after a landing, are
+/// told by `check`, accept's refusal and the lone preview alike to resume
+/// the session in the worktree and merge the landing, and the step holds:
+/// the discovered session resumed goes on from its Work.
+#[test]
+fn discovered_and_hook_work_are_both_told_to_resume_and_merge_the_landing() {
+    let p = Project::new(COUNTED);
+    p.consent();
+    let hook_agent = Agent::start();
+    let hooked = p.worktree("x", &hook_agent);
+    p.watch();
+    let hook_work = registered(&p, &hooked, &hook_agent);
+    let found_agent = Agent::start();
+    let found = p.worktree("found", &found_agent);
+    wait_until("discovered Work", || p.runs().len() == 2);
+    let found_work = other_than(&p, &hook_work);
+    let provenance = |id: &str| p.run(id)["attachment"]["provenance"].clone();
+    assert!(provenance(&found_work)["discovered"].is_object());
+    assert!(provenance(&hook_work)["workspace_at_start"].is_object());
+    p.edit(&found, 2);
+    p.edit(&hooked, 3);
+    // The start a discovered session's lock gives may be up to two seconds
+    // early: a landing is known to come after the session only past those.
+    let started = &p.run(&found_work)["attachment"]["sessions"][0]["started_at"];
+    let started: chrono::DateTime<chrono::Utc> = serde_json::from_value(started.clone()).unwrap();
+    wait_until("two seconds past the discovered session's start", || {
+        chrono::Utc::now() > started + chrono::TimeDelta::seconds(2)
+    });
+    let commit = land(&p, 4);
+    let resume = |worktree: &Path| {
+        format!(
+            "resume its session in {}, then commit there and run git merge {commit}; the \
+             session goes on as new Work from this Work's S0, and this Work closes as \
+             superseded; Dispatch then moves that S0 and checks it again",
+            worktree.display()
+        )
+    };
+
+    // A closed terminal: the lock stays, naming a process that is gone.
+    found_agent.stop();
+    p.until(&found_work, "finished by consent", finished);
+    assert_eq!(next_step(&p, &found_work), resume(&found));
+    // Done as it says, the session goes on from that Work.
+    let resumed = Agent::start();
+    p.lock(&found, Some(&resumed.lock("found")));
+    wait_until("the reopened Work", || p.runs().len() == 4);
+    let reopened = newest_in(&p, &found);
+    let closed = p.until(&found_work, "it closes as superseded", |run| {
+        run["outcome"]["closed"].is_object()
+    });
+    assert_eq!(closed["outcome"]["closed"]["reason"], "superseded");
+    assert_eq!(
+        closed["outcome"]["closed"]["replacement"],
+        reopened.as_str()
+    );
+    assert_eq!(s0(&p.run(&reopened)), s0(&closed));
+
+    exit(&p, &hooked, hook_agent);
+    p.until(&hook_work, "finished by consent", finished);
+    assert_eq!(next_step(&p, &hook_work), resume(&hooked));
+    resumed.stop();
+}
+
+/// Work no session goes on from is told to run its agent again, by
+/// `check`, accept's refusal and the lone preview alike: Work from before
+/// a landing that was attached by hand, or whose worktree is gone, and Work
+/// that no landing came after.
+#[test]
+fn work_no_session_goes_on_from_is_told_alike_to_run_its_agent_again() {
+    let p = Project::new(COUNTED);
+    p.consent();
+    let agent = Agent::start();
+    let removed = p.worktree("x", &agent);
+    p.watch();
+    let gone = registered(&p, &removed, &agent);
+    p.edit(&removed, 2);
+    exit(&p, &removed, agent);
+    p.until(&gone, "finished by consent", finished);
+    let manual = p._temp.path().join("manual");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            manual.to_str().unwrap(),
+        ],
+    );
+    let by_hand = attach(&p, &manual);
+    p.edit(&manual, 3);
+    land(&p, 4);
+    git(&p.root, &["commit", "--quiet", "-am", "the landing"]);
+    let rerun = |id: &str| {
+        format!(
+            "run your agent again on the current source and attach it; once that Work is \
+             finished: dispatch close {id} --reason superseded --replacement <new-id>"
+        )
+    };
+    let decide = |args: &[&str]| {
+        let output = p.dispatch(args);
+        assert!(output.status.success(), "{args:?}: {}", text(&output));
+    };
+
+    git(
+        &p.root,
+        &["worktree", "remove", "--force", removed.to_str().unwrap()],
+    );
+    assert_eq!(next_step(&p, &gone), rerun(&gone));
+    decide(&["reject", &gone]);
+    decide(&["finish", &by_hand]);
+    assert_eq!(next_step(&p, &by_hand), rerun(&by_hand));
+    decide(&["reject", &by_hand]);
+
+    // Begun after the landing, and stale by a commit no landing recorded.
+    let agent = Agent::start();
+    let later = p.worktree("later", &agent);
+    wait_until("discovered Work", || p.runs().len() == 4);
+    let unrecorded = newest_in(&p, &later);
+    p.edit(&later, 5);
+    p.edit(&p.root, 6);
+    git(
+        &p.root,
+        &["commit", "--quiet", "-am", "not landed by Dispatch"],
+    );
+    agent.stop();
+    p.until(&unrecorded, "finished by consent", finished);
+    assert_eq!(next_step(&p, &unrecorded), rerun(&unrecorded));
+}
