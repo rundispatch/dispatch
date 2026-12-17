@@ -896,6 +896,9 @@ impl Mcp {
     }
 
     /// Close stdin: the server exits 0 within a second, writing nothing more.
+    /// One that does not fails with what its threads wait in at that second,
+    /// and when it exited, if it did within a minute: a server still reading
+    /// stdin, one held elsewhere and one only slow each show as such.
     fn close(mut self) {
         drop(self.stdin.take());
         let closed = Instant::now();
@@ -903,10 +906,18 @@ impl Mcp {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
-            assert!(
-                closed.elapsed() < Duration::from_secs(1),
-                "dispatch mcp still runs a second after stdin closed"
-            );
+            if closed.elapsed() >= Duration::from_secs(1) {
+                let threads = threads(self.child.id());
+                let mut exited = None;
+                while exited.is_none() && closed.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    exited = self.child.try_wait().unwrap().map(|_| closed.elapsed());
+                }
+                panic!(
+                    "dispatch mcp still runs a second after stdin closed; it exited after \
+                     {exited:?}; its threads at that second: {threads}"
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "{status}");
@@ -921,6 +932,30 @@ impl Drop for Mcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Each thread of process `pid` as Linux shows it: its id, name, state and
+/// the kernel function it waits in. Nothing elsewhere.
+fn threads(pid: u32) -> String {
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    let tasks = fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten();
+    let threads: Vec<String> = tasks
+        .flatten()
+        .map(|task| {
+            let stat = read(task.path().join("stat"));
+            let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.get(..1));
+            format!(
+                "{} {} {} {}",
+                task.file_name().to_string_lossy(),
+                read(task.path().join("comm")).trim(),
+                state.unwrap_or("?"),
+                read(task.path().join("wchan")),
+            )
+        })
+        .collect();
+    threads.join("; ")
 }
 
 /// A tool call's answer, checked as a result, its text parsed.
@@ -1774,6 +1809,14 @@ fn propose_landing_is_the_batch_accept_proposes_and_records_nothing() {
     mcp.close();
 }
 
+/// The command that lands `id` alone: its accept, with the digest of its
+/// frozen Δ.
+fn lands_alone(p: &Project, id: &str) -> String {
+    let delta = fs::read(p.state.join("runs").join(id).join("delta.patch")).unwrap();
+    let digest = hex::encode(Sha256::digest(delta));
+    format!("dispatch accept {id} --expect {}", &digest[..12])
+}
+
 #[test]
 fn propose_landing_with_one_result_is_its_accept() {
     let p = Project::new(&[]);
@@ -1790,10 +1833,13 @@ fn propose_landing_with_one_result_is_its_accept() {
     assert_eq!(one["batch"], Value::Null);
     assert_eq!(one["members"][0]["id"], id, "{one}");
     assert_eq!(one["left_out"], json!([]));
-    assert_eq!(one["accept"], format!("dispatch accept {id}"));
+    assert_eq!(one["accept"], lands_alone(&p, &id));
     mcp.close();
     assert_eq!(p.of("batch.proposed"), 0);
-    p.ok(&["accept", &id]);
+    // The command it gives is what the person types.
+    let command = one["accept"].as_str().unwrap();
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    p.ok(&args);
     assert_eq!(p.run(&id)["outcome"]["application"], "applied");
 }
 
@@ -1857,7 +1903,7 @@ fn propose_landing_gives_its_own_accept_to_a_result_that_lands_alone() {
     };
     assert_eq!(left_out.len(), 2, "{proposal}");
     assert_eq!(left(&ready)["decision"], "continue");
-    assert_eq!(left(&ready)["accept"], format!("dispatch accept {ready}"));
+    assert_eq!(left(&ready)["accept"], lands_alone(&p, &ready));
     assert_eq!(left(&stale)["decision"], "refresh");
     assert_eq!(left(&stale)["accept"], Value::Null);
     let note = proposal["note"].as_str().unwrap();
@@ -1905,7 +1951,7 @@ fn propose_landing_says_which_results_own_checks_failed() {
             .unwrap_or_else(|| panic!("{id} in {proposal}"))
     };
     assert_eq!(left(&ready)["reasons"], json!([]), "{proposal}");
-    assert_eq!(left(&ready)["accept"], format!("dispatch accept {ready}"));
+    assert_eq!(left(&ready)["accept"], lands_alone(&p, &ready));
     for id in &failed {
         assert_eq!(left(id)["decision"], "continue", "{proposal}");
         assert_eq!(
@@ -2233,6 +2279,44 @@ fn wait_answers_a_needs_you() {
         woke["work"][0]["needs_you"]["message"],
         "Claude needs your permission"
     );
+    mcp.close();
+}
+
+/// A needs-you reaches a wait without the owner's tick: with a tick far
+/// longer than the wait, only the owner's fast pass can record it. Prints
+/// the time from the mark to the client's answer.
+#[test]
+fn wait_answers_a_needs_you_before_the_owners_next_tick() {
+    let p = Project::new(&[]);
+    fs::write(
+        p.root.join("dispatch.yml"),
+        "coherence:\n  poll_secs: 3600\n",
+    )
+    .unwrap();
+    git(&p.root, &["commit", "--quiet", "-am", "a tick of an hour"]);
+    p.start();
+    let worktree = p.claude_worktree("x", false);
+    let id = p.session_start(&worktree);
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    mcp.tool("work", json!({}));
+    let wait = mcp.request(
+        "tools/call",
+        json!({"name": "wait", "arguments": {"timeout_s": 300}}),
+    );
+    p.notification(
+        &worktree,
+        "permission_prompt",
+        "Claude needs your permission",
+    );
+    let marked = Instant::now();
+    let (answered, answer) = mcp.answer(&wait);
+    eprintln!(
+        "needs-you: {} ms from the mark to the client's answer",
+        (answered - marked).as_millis()
+    );
+    let woke = result(&answer);
+    assert_eq!(woke["woke"], "needs_you", "{woke}");
+    assert_eq!(woke["work"][0]["run_id"], id);
     mcp.close();
 }
 
@@ -3101,6 +3185,65 @@ fn start_holds_to_max_running_counting_its_own_launch_before_its_run_is_created(
     mcp.close();
 }
 
+/// A run waiting on the person holds no place: with room for one, a launch
+/// starts while the first run waits on its question, and while that one
+/// runs, the next is refused.
+#[test]
+fn a_run_waiting_on_the_person_holds_no_place_and_a_running_one_does() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (p, mut mcp) = server();
+    // It asks, as the native prompt tells an agent to, and exits.
+    let codex = p.temp.path().join("codex");
+    let ask = json!({"type": "item.completed", "item": {"type": "agent_message", "text":
+        json!({"dispatch_checkpoint": {"version": 1, "question": "Which label?", "choices": []}})
+            .to_string()}});
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex fixture'; exit 0; fi\n\
+             printf '%s\\n' '{ask}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let yml = format!("harnesses:\n  codex:\n    executable: {codex:?}\n");
+    fs::write(p.root.join("dispatch.yml"), yml).unwrap();
+    p.allow(&["codex", "fake-timeout"], 1);
+    mcp.initialize();
+    let asking = mcp.tool("start", json!({"agent": "codex", "task": "label it"}))["id"].clone();
+    let woke = mcp.tool("wait", json!({"ids": [asking], "timeout_s": 300}));
+    assert_eq!(woke["woke"], "needs_you", "{woke}");
+    assert_eq!(woke["work"][0]["state"], "question", "{woke}");
+
+    // Its `dispatch run` holds the place until this server reaped it, and a
+    // refused `start` launches nothing, so it is sent again until then.
+    let task = json!({"agent": "fake-timeout", "task": "take your time"});
+    let full = "1 of this project's native runs is running, and its launch consent allows 1 at \
+                once; wait for one to finish, then start again.";
+    let mut answer = Value::Null;
+    until("a place while the first waits on the person", || {
+        answer = mcp.call("start", task.clone());
+        answer["result"]["isError"] != true || answer["result"]["content"][0]["text"] != full
+    });
+    let running = result(&answer)["id"].clone();
+    until("its run created", || p.created(running.as_str().unwrap()));
+    assert_eq!(mcp.refused("start", task), full);
+    let rows = mcp.tool("work", json!({}))["work"].clone();
+    let state = |id: &Value| {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == *id);
+        row.map(|row| row["state"].clone())
+    };
+    assert_eq!(state(&asking), Some(json!("question")), "{rows}");
+    assert_eq!(state(&running), Some(json!("working")), "{rows}");
+    assert_eq!(p.launched().len(), 2);
+    mcp.close();
+}
+
 /// A launched run whose `dispatch run` was killed after its agent started
 /// stays unfinished, and keeps its place while that agent, in its own
 /// process group, still runs; once the agent is gone too, it gives its
@@ -3406,5 +3549,190 @@ fn a_launch_that_exits_before_its_run_is_created_is_reported_once() {
     let id = mcp.tool("start", json!({"agent": "fake-good", "task": "last"}))["id"].clone();
     let woke = mcp.tool("wait", json!({"ids": [id], "timeout_s": 300}));
     assert_eq!(woke["woke"], "finished", "{woke}");
+    mcp.close();
+}
+
+/// `SubagentStart` of `SUBAGENT` in `cwd` again, as a Claude Code follow-up
+/// sends it, its hook stopped once its reopen of the result there is noted
+/// and its registration is durable: the new Work is not published, nor the
+/// result closed, until an owner publishes it.
+fn reopen_noted_only(p: &Project, cwd: &Path) {
+    let mut fields = p.head(PARENT, cwd);
+    fields.extend([
+        ("agent_id", SUBAGENT.into()),
+        ("agent_type", "general-purpose".into()),
+        ("hook_event_name", "SubagentStart".into()),
+    ]);
+    let mut child = p
+        .command(&["hook", "claude"])
+        .env("DISPATCH_REGISTRATION_BUDGET_MS", "600000")
+        .env("DISPATCH_REGISTRATION_FAULT", "after_registration_json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = payload(&fields);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(86), "{}", text(&output));
+}
+
+/// A Claude Code follow-up reopens a subagent's result: the session goes on
+/// from it as new Work, and it closes as superseded. From the moment that is
+/// noted until it closes, here across an owner's restart, it is no result to
+/// review: `work` shows it reopening, a wait, on it or on any Work, wakes
+/// for it only once it closes, and neither `propose_landing` nor accept's
+/// preview offers to land it. Its record is untouched until it closes, with
+/// no review, and Dispatch's own `send` still refuses it.
+#[test]
+fn a_subagent_result_a_follow_up_reopened_is_offered_to_no_one_until_it_closes() {
+    let mut p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree(&format!("agent-{SUBAGENT}"), true);
+    let old = p.subagent_start(&worktree);
+    fs::write(worktree.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+    p.subagent_stop(&worktree);
+    p.ok(&["finish", &old]);
+    p.quiet();
+    let row = |mcp: &mut Mcp| {
+        let work = mcp.tool("work", json!({}));
+        let rows = work["work"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["run_id"] == old.as_str());
+        row.cloned().unwrap_or_else(|| panic!("{work}"))
+    };
+    let shown = |row: &Value| (row["state"].clone(), row["ready_for_review"].clone());
+    let accept = lands_alone(&p, &old);
+
+    let mut given = Mcp::start(&p, &p.root, &[]);
+    assert_eq!(shown(&row(&mut given)), (json!("ready"), json!(true)));
+    assert_eq!(given.tool("propose_landing", json!({}))["accept"], accept);
+    let preview = text(&p.dispatch(&["accept"]));
+    assert!(preview.contains(&accept), "{preview}");
+
+    let record = p.run(&old);
+    let events = |p: &Project| -> Vec<String> {
+        let events = p.events().into_iter().filter(|event| event.1 == old);
+        events.map(|event| event.2).collect()
+    };
+    let before = events(&p);
+    reopen_noted_only(&p, &worktree);
+    assert!(p.state.join("reopen").join(&old).is_file());
+
+    assert_eq!(shown(&row(&mut given)), (json!("reopening"), json!(false)));
+    let mut fresh = Mcp::start(&p, &p.root, &[]);
+    for mcp in [&mut given, &mut fresh] {
+        for arguments in [
+            json!({"ids": [&old], "timeout_s": 1}),
+            json!({"timeout_s": 1}),
+        ] {
+            let woke = mcp.tool("wait", arguments);
+            assert_eq!(woke, json!({"woke": "timeout", "work": []}));
+        }
+    }
+    assert_eq!(
+        fresh.tool("propose_landing", json!({})),
+        json!({"batch": null, "members": [], "left_out": [], "accept": null,
+               "note": "No result waits for review here."})
+    );
+    let preview = text(&p.dispatch(&["accept"]));
+    assert!(preview.contains("no result waits for review"), "{preview}");
+    assert!(!preview.contains("dispatch accept"), "{preview}");
+    assert_eq!(
+        fresh.refused("send", json!({"id": &old, "text": "x"})),
+        format!("Work {old} is finished; only a live session gets a message.")
+    );
+    assert_eq!(p.run(&old), record);
+    assert_eq!(events(&p), before);
+
+    let named = json!({"name": "wait", "arguments": {"ids": [&old], "timeout_s": 300}});
+    let named = fresh.request("tools/call", named);
+    let any = json!({"name": "wait", "arguments": {"timeout_s": 300}});
+    let any = given.request("tools/call", any);
+    // The follow-up's stop publishes its new Work first; nothing closes the
+    // result until an owner runs again.
+    p.subagent_stop(&worktree);
+    let new = p.newest_in(&worktree);
+    assert_ne!(new, old);
+    assert_eq!(shown(&row(&mut fresh)), (json!("reopening"), json!(false)));
+    assert_eq!(p.run(&old), record);
+    p.watch();
+    for woke in [
+        result(&fresh.answer(&named).1),
+        result(&given.answer(&any).1),
+    ] {
+        assert_eq!(woke["woke"], "finished", "{woke}");
+        let [row] = &woke["work"].as_array().unwrap()[..] else {
+            panic!("{woke}")
+        };
+        assert_eq!(row["run_id"], old.as_str());
+        assert_eq!(shown(row), (json!("closed"), json!(false)));
+    }
+    let closed = p.run(&old)["outcome"].clone();
+    assert_eq!(closed["closed"]["reason"], "superseded");
+    assert_eq!(closed["closed"]["replacement"], new.as_str());
+    assert_eq!(closed["review"], "not_requested");
+    let added = events(&p)[before.len()..].to_vec();
+    assert!(added.contains(&"work.closed".to_owned()), "{added:?}");
+    assert!(
+        !added.iter().any(|kind| kind.starts_with("review.")),
+        "{added:?}"
+    );
+    assert_eq!(
+        fresh.tool("propose_landing", json!({}))["members"],
+        json!([])
+    );
+    given.close();
+    fresh.close();
+}
+
+/// A subagent's result a follow-up reopened is in no batch: `propose_landing`
+/// and an ID-less accept off a terminal propose the same batch of the other
+/// results, and leave it out without a word.
+#[test]
+fn a_subagent_result_a_follow_up_reopened_is_in_no_batch() {
+    let mut p = Project::new(&[]);
+    p.start();
+    let worktree = p.claude_worktree(&format!("agent-{SUBAGENT}"), true);
+    let old = p.subagent_start(&worktree);
+    fs::write(worktree.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+    p.subagent_stop(&worktree);
+    p.ok(&["finish", &old]);
+    let a = p.work("wt-a", &[("src/a.rs", "pub fn a() {}\n")]);
+    let b = p.work("wt-b", &[("src/b.rs", "pub fn b() {}\n")]);
+    p.quiet();
+    let mut mcp = Mcp::start(&p, &p.root, &[]);
+    let members = |mcp: &mut Mcp| {
+        let proposal = mcp.tool("propose_landing", json!({}));
+        assert_eq!(proposal["left_out"], json!([]), "{proposal}");
+        let mut ids: Vec<String> = proposal["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        (ids, proposal["batch"].as_str().unwrap().to_owned())
+    };
+    let mut all = vec![old.clone(), a.clone(), b.clone()];
+    all.sort();
+    assert_eq!(members(&mut mcp).0, all);
+
+    reopen_noted_only(&p, &worktree);
+    let (ids, batch) = members(&mut mcp);
+    all.retain(|id| *id != old);
+    assert_eq!(ids, all);
+    let offer = text(&p.dispatch(&["accept"]));
+    assert!(
+        offer.contains("2 results can land together")
+            && offer.contains(&format!("dispatch accept --expect {batch}"))
+            && !offer.contains(&old),
+        "{offer}"
+    );
     mcp.close();
 }

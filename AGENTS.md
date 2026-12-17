@@ -27,15 +27,17 @@ how Dispatch carries the work; they support the promise and are not separate
 product theses. Keep selection local and explicit: one configured profile or an
 explicit `--agent`, fed into the same execution core.
 
-Public claims about coherence must match what is shipped and measured. Today that is
-an accept-time gate with symbol-level facts for Rust and Python, file-level facts
-elsewhere, weak facts for paths named only in test code or in files without symbol
-support (the merged checks decide those at accept), an advisory mid-run watcher on
-native runs, advisory interactions between unintegrated Work while a project is
-watched, notes in fixed text about those interactions and about landings, delivered
-to live Claude Code and Hermes 0.18.2 sessions through their hooks, and an S0 for attached
-Git Work that follows the agent's merge or rebase of a recorded source, with an
-ancestry proof. Since 0.5.0 it also includes a catch-up ask in fixed text, once per
+Public claims about coherence must match what is shipped and measured. Today Dispatch
+checks work at accept time. It uses symbol-level facts for Rust and Python. Strong file
+facts cover paths named by new production code with symbol support and supported files
+whose baseline fails to parse. Weak facts cover paths named only in tests or in files
+without symbol support, and files without symbol support that the Work itself edits. A
+changed weak fact requires passing merged checks at accept. Beside that gate, Dispatch has
+an advisory mid-run watcher on native runs, advisory interactions between unintegrated
+Work while a project is watched, notes in fixed text about those interactions and about
+landings, delivered to live Claude Code and Hermes 0.18.2 sessions through their hooks, and
+an S0 for attached Git Work that follows the agent's merge or rebase of a recorded source,
+with an ancestry proof. Since 0.5.0 it also includes a catch-up ask in fixed text, once per
 landing, through those hooks, to a live Claude Code or Hermes 0.18.2 agent whose Work uses a
 declaration the landing changed the signature of or removed, or changes a declaration
 the landing changed; batch landing, where `dispatch accept` without an ID lands the
@@ -45,9 +47,11 @@ results before the first failing one landing; and a 3-way merge from S0 for a Δ
 context moved, which lands only as the tree the merged checks passed on. Since 0.5.1 it
 also includes Claude Code subagents in their own worktrees (`isolation: worktree`) as Work,
 each from its `SubagentStart`, with notes, a catch-up ask at the end of a response and its
-exact Δ kept at each `SubagentStop`. Claim
-precision for interactions only from recorded outcomes (the documented queries),
-quoted as counts, and only as agreement with Dispatch's own later verdict. Notes and
+exact Δ kept at each `SubagentStop`. Since 0.6.1 automatic application never lands a
+result whose changed weak fact is a file the Work edits: it holds that result for a
+person's review, even after passing merged checks. Claim precision for interactions only
+from recorded outcomes (the documented queries), quoted as counts, and only as agreement
+with Dispatch's own later verdict. Notes and
 catch-up asks are measured only as counts of what followed them (the documented
 queries): say what a note or an ask says and when it arrives, not that an agent acted
 on it because of it. Do not claim tokens, minutes or money saved until a real run was

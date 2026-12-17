@@ -1151,13 +1151,13 @@ fn already_present_closes_only_a_patch_wholly_in_the_source() {
     assert_eq!(f.all_feedback(), 1);
 }
 
-/// Repair recovery (plan §4 D): the replacement is new Work, finished with
-/// its changes kept, and neither rejected nor closed. Until there is one, the
+/// Repair recovery (plan §4 D): a finished replacement is new Work with its
+/// changes kept, and neither rejected nor closed. Until there is one, the
 /// old result stays open; closed as superseded, the old one no longer waits,
 /// and the new one is the only result an ID-less decision can mean. Both
 /// patches are kept.
 #[test]
-fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
+fn superseded_by_a_finished_replacement_needs_its_changes_kept() {
     let f = Fixture::new(true);
     let old = f.attach(&[]);
     edit_workspace(&f.workspace);
@@ -1195,17 +1195,6 @@ fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
                 old_id,
             ],
             "cannot supersede itself",
-        ),
-        (
-            vec![
-                "close",
-                old_id,
-                "--reason",
-                "superseded",
-                "--replacement",
-                new_id,
-            ],
-            "has no finished result",
         ),
         (
             vec![
@@ -1291,8 +1280,20 @@ fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
     assert!(patch(&old).contains("+    2"), "{}", patch(&old));
     assert!(patch(&new).contains("+    3"), "{}", patch(&new));
 
-    // Only the replacement waits now.
-    f.dispatch_in_root(&["accept"]).success();
+    // Only the replacement waits now: off a terminal, a bare accept names it
+    // and decides nothing; the command it gives lands it.
+    let preview = f.dispatch_in_root(&["accept"]).failure();
+    let said = Fixture::stderr(&preview);
+    let command = format!("dispatch accept {new} --expect ");
+    let digest = said
+        .split(&command)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"))
+        .trim()
+        .to_owned();
+    assert_eq!(f.metadata(&new)["outcome"]["application"], "not_applied");
+    f.dispatch_in_root(&["accept", &new, "--expect", &digest])
+        .success();
     assert_eq!(f.metadata(&new)["outcome"]["application"], "applied");
     assert_eq!(f.metadata(&old)["outcome"]["application"], "not_applied");
     assert_eq!(
@@ -1300,6 +1301,84 @@ fn superseded_needs_a_finished_replacement_with_its_changes_kept() {
         "pub fn f() -> i32 {\n    3\n}\n"
     );
     assert_eq!(f.goal_feedback_count(&old), 0);
+}
+
+/// Attached Work in progress replaces a result as soon as the person says
+/// so, while its agent goes on, unless it belongs to another project. The
+/// old Δ stays, even once the replacement is closed unfinished, and the old
+/// result is not reopened: nothing but a person closes or reopens it.
+#[test]
+fn superseded_by_attached_work_in_progress_closes_at_once_and_keeps_its_delta() {
+    let f = Fixture::new(true);
+    let old = f.attach(&[]);
+    edit_workspace(&f.workspace);
+    f.dispatch(&["finish", &old]).success();
+    let delta = f.state.join("runs").join(&old).join("delta.patch");
+    let kept = fs::read(&delta).unwrap();
+    let other = f._temp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("README"), "another project\n").unwrap();
+    git(&other, &["init", "--quiet"]);
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "--quiet", "-m", "initial"]);
+    let elsewhere = f._temp.path().join("other-wt");
+    let elsewhere = elsewhere.to_str().unwrap();
+    git(
+        &other,
+        &["worktree", "add", "--quiet", "-b", "w", elsewhere],
+    );
+    let foreign = f
+        .dispatch(&[
+            "attach",
+            "--workspace",
+            elsewhere,
+            "--root",
+            other.to_str().unwrap(),
+            "--allow-unsafe-local",
+        ])
+        .success();
+    let foreign = Fixture::stdout(&foreign)
+        .lines()
+        .find_map(|line| line.strip_prefix("ATTACHED "))
+        .unwrap()
+        .to_owned();
+    let close = |by: &str| {
+        let args = ["close", &old, "--reason", "superseded", "--replacement", by];
+        f.dispatch(&args)
+    };
+    let stderr = Fixture::stderr(&close(&foreign).failure());
+    assert!(
+        stderr.contains(&format!(
+            "Work {foreign} belongs to another project, so it does not replace {old}"
+        )),
+        "{stderr}"
+    );
+    assert!(f.metadata(&old)["outcome"]["closed"].is_null());
+
+    let new = f.attach_at(&f.worktree("wt-new"));
+    let said = Fixture::stdout(&close(&new).success());
+    assert!(
+        said.starts_with(&format!("Closed {old}: superseded by {new}.")),
+        "{said}"
+    );
+    let outcome = &f.metadata(&old)["outcome"];
+    assert_eq!(outcome["closed"]["replacement"], new.as_str());
+    assert_eq!(outcome["review"], "not_requested");
+    assert_eq!(f.metadata(&new)["outcome"]["lifecycle"], "working");
+    let [(id, closed)] = &f.events("work.closed")[..] else {
+        panic!("one work.closed")
+    };
+    assert_eq!(id, &old);
+    assert_eq!(closed["replacement"], new.as_str());
+
+    f.dispatch(&["close", &new, "--reason", "unfinished"])
+        .success();
+    assert_eq!(fs::read(&delta).unwrap(), kept);
+    let outcome = &f.metadata(&old)["outcome"];
+    assert_eq!(outcome["closed"]["reason"], "superseded");
+    assert_eq!(outcome["closed"]["replacement"], new.as_str());
+    let none = Fixture::stderr(&f.dispatch_in_root(&["accept"]).failure());
+    assert!(none.contains("no result waits for review"), "{none}");
 }
 
 /// A worktree that vanished with nothing recorded yet: while an owner watches

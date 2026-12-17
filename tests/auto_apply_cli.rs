@@ -4,10 +4,26 @@
 //! creates one empty file, `dispatch-fake-good.txt`.
 #![cfg(unix)]
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use assert_cmd::cargo_bin_cmd;
 use serde_json::Value;
+
+/// Only `cp` ever writes `path`, so no child another test's thread is
+/// forking holds it open for writing, which fails running it with ETXTBSY.
+fn executable(path: &Path, text: &str) {
+    let staged = path.with_extension("script");
+    fs::write(&staged, text).unwrap();
+    let copied = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(copied.success());
+    fs::remove_file(&staged).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 /// A Git source with no run yet: each test decides how to invoke `run`.
 struct Fixture {
@@ -16,17 +32,37 @@ struct Fixture {
     state: PathBuf,
 }
 
+/// The agent `{editor}` in a fixture's configuration names: it edits line 2
+/// of `README.md` in its workspace while someone else edits line 19 of the
+/// source's, a new line each run, so that every run it finishes has an edited
+/// file changed underneath it.
+const EDITOR: &str = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'fixture 1.0\\n'; exit 0; fi\n\
+    sed -i.bak '2s/.*/line 2, the work/' README.md && rm README.md.bak\n\
+    sed -i.bak \"19s/.*/line 19, root $$/\" \"$SOURCE/README.md\" && rm \"$SOURCE/README.md.bak\"\n\
+    printf '{\"type\":\"result\",\"model\":\"fixture\"}\\n'\n";
+
 impl Fixture {
-    /// `extra_config` is extra YAML appended to `dispatch.yml` (`checks:`, ...).
+    /// `extra_config` is extra YAML appended to `dispatch.yml` (`checks:`,
+    /// ...), where `{editor}` is the path of the `EDITOR` agent.
     fn new(extra_config: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         let state = temp.path().join("state");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("original.txt"), "baseline\n").unwrap();
+        let readme: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        fs::write(source.join("README.md"), readme).unwrap();
+        let editor = temp.path().join("editor");
+        executable(
+            &editor,
+            &EDITOR.replace("$SOURCE", &source.display().to_string()),
+        );
         fs::write(
             source.join("dispatch.yml"),
-            format!("execution:\n  timeout_secs: 600\n{extra_config}"),
+            format!(
+                "execution:\n  timeout_secs: 600\n{}",
+                extra_config.replace("{editor}", &editor.display().to_string())
+            ),
         )
         .unwrap();
         for args in [
@@ -227,4 +263,45 @@ fn refresh_auto_apply_reports_whichever_outcome_happened() {
     } else {
         assert!(stdout.contains("Not applied automatically:"), "{stdout}");
     }
+}
+
+/// An edited file that changed underneath holds the result for a person,
+/// after `run --auto-apply` and `refresh --auto-apply` alike, even with the
+/// merged checks passed: the source keeps only the root's edit and the review
+/// stays pending.
+#[test]
+fn run_and_refresh_auto_apply_hold_an_edited_file_that_changed() {
+    let fixture = Fixture::new(
+        "checks:\n  verify: ['true']\nharnesses:\n  cursor:\n    executable: \"{editor}\"\n",
+    );
+    let task = ["--task", "Edit the README.", "--agent", "cursor"];
+    let source = fixture.source.to_str().unwrap().to_owned();
+    let mut run = vec![
+        "run",
+        source.as_str(),
+        "--allow-unsafe-local",
+        "--auto-apply",
+    ];
+    run.extend(task);
+    let held = Fixture::run_id(&Fixture::stdout(&fixture.dispatch(&run).code(6)));
+    let refreshed = fixture
+        .dispatch(&["refresh", &held, "--auto-apply", "--allow-unsafe-local"])
+        .code(6);
+    let refreshed = Fixture::run_id(&Fixture::stdout(&refreshed));
+
+    for id in [&held, &refreshed] {
+        let metadata = fixture.metadata(id);
+        assert_eq!(
+            metadata["outcome"]["application"], "held_for_review",
+            "{metadata}"
+        );
+        assert_eq!(metadata["outcome"]["review"], "pending");
+        assert!(metadata["outcome"].get("applied_by").is_none());
+        let reasons = &metadata["coherence"]["validity"]["reasons"];
+        assert_eq!(reasons[0]["code"], "file_changed", "{metadata}");
+        assert_eq!(metadata["coherence"]["validity"]["analysis"], "integration");
+    }
+    let readme = fs::read_to_string(fixture.source.join("README.md")).unwrap();
+    assert!(!readme.contains("the work"), "{readme}");
+    assert!(readme.contains("line 19, root "), "{readme}");
 }

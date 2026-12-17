@@ -216,7 +216,9 @@ Coherence section when the source moved or the run is a refresh.
   Work's own tree, so they are its checks. Nothing was applied and no review was
   recorded. Next: dispatch show <id> for its checks' output, then dispatch reject
   <id>.`, and `--despite-refresh` does not get past it; `finish` and `check` give that
-  step in place of `dispatch accept`. `--expect <digest>` accepts only
+  step in place of `dispatch accept`. Under `coherence.accept: strict` the sentence says
+  `strict accept runs no merged checks in their place`, and since 0.6.1 a source that
+  changed since the Work began is refused as drift first. `--expect <digest>` accepts only
   the Δ you reviewed: if the frozen Δ's digest does not start with it, nothing
   happens and both digests are named. If another process holds the Work (the
   project owner recording a verdict, another accept running the merged checks),
@@ -226,11 +228,17 @@ Coherence section when the source moved or the run is a refresh.
   command. `dispatch accept` without an ID does the same, except in a Git project
   where two or more waiting results can land together: it then proposes them as
   one batch, in a safe order, behind one approval, and runs the merged checks
-  once on all of them ([reference](reference.md#one-shot-cli)).
+  once on all of them ([reference](reference.md#one-shot-cli)). Since 0.6.1, when
+  stdin or stdout is not a terminal, as for an agent's shell or a script, an accept
+  without an ID or `--expect` lands nothing, even when only one result is waiting:
+  it prints that result, its verdict and reasons, and `nothing was decided: to land
+  it, run dispatch accept <id> --expect <Δ>`, or why it cannot land now and the next
+  step, and exits 1.
 - `dispatch close <id> --reason <reason>` retires a result without judging it:
   `already-present` when its whole patch is already in the source, or
-  `superseded --replacement <id>` when other finished Work replaces it. It
-  records no review and applies nothing.
+  `superseded --replacement <id>` when other Work replaces it: a finished result, or,
+  since 0.6.1, attached Work still in progress. It records no review and applies
+  nothing.
 - `dispatch refresh [run]` starts a new run of the same task against the
   current source. The task gets a fixed addendum naming the earlier run and up to
   ten reasons it went stale. The old run is untouched. It repeats the original
@@ -281,6 +289,11 @@ ordinary review menu with a notice explaining why:
   "verification failed", "checks cannot run on the merged tree") or "Auto-apply
   blocked: `<Coherence: REFRESH/STOP line>`" (or the bare reason when no verdict was
   computed, for example a strict-mode drift).
+- **Held** (0.6.1): a result whose edited file without symbol support changed
+  underneath it is never applied automatically, even with passing merged checks. The
+  session enters the review menu with a notice that it is held for review, followed by
+  its `Coherence: CONTINUE` line, and the result stays unapplied until you accept or
+  reject it.
 - **Failed** (an apply that was authorized still failed, for example a Git error):
   "Auto-apply failed: `<error>`", also into the review menu.
 
@@ -303,7 +316,9 @@ verification) keeps that exit code unchanged.
 
 Eligibility, in plain words: verification must be configured and must have passed;
 on a moved source, the project's own checks must pass on the merged tree; a
-`REFRESH` or `STOP` verdict is never applied. Nothing is ever refreshed
+`REFRESH` or `STOP` verdict is never applied, and since 0.6.1 neither is a `CONTINUE`
+with `file_changed`: it is held for you ("Not applied automatically:
+file_changed_requires_review. …"). Nothing is ever refreshed
 automatically under this mode. There is no `dispatch.yml` key for it: the policy
 lives only in the process that owns the run (the TUI session or the CLI
 invocation), never on the run record and never across a restart. The exception is
@@ -323,7 +338,8 @@ For a Ready, unapplied run the verdict is recomputed for display; otherwise the
 last stored verdict is used. Viewing it never writes anything.
 
 A reason such as `fact_broken` carries the old and new signature
-(`old => new`). `same_symbol_edited`, `patch_conflict`, `fact_missing`,
+(`old => new`), since 0.6.1 without comments and, in a long declaration, from just
+before where the two first differ. `same_symbol_edited`, `patch_conflict`, `fact_missing`,
 `integration_check_failed` (with the check and its log path) and
 `analysis_uncertain` (a file that does not parse, or a check that could not run)
 also make the verdict `REFRESH`; `already_applied` makes it `STOP`.
@@ -443,12 +459,13 @@ verdict against the source now, what accept would verify, and the commands for
 this Work by its full ID. A stale result offers no accept, and accept's refusal names
 the same step as the summary. Neither does a result whose own checks failed when the
 merged result is its own tree, which accept refuses (above). When its session can be
-resumed in its worktree (registered by its runtime's hook, every session ended, the
-worktree still there), the step is to resume it there and merge the newest recorded
-source by its commit: the session goes on as new Work from the same S0, this Work
-closes as superseded, and the merge moves S0. Otherwise run the agent again on the
-current source, then `dispatch close <old-id> --reason superseded --replacement
-<new-id>`, or reject it. Unfinished Work nobody will finish is closed with
+resumed in its worktree (registered by its runtime's hook or, since 0.6.1, found by
+discovery, every session ended, the worktree still there), the step is to resume it
+there and merge the newest recorded source by its commit: the session goes on as new
+Work from the same S0, this Work closes as superseded, and the merge moves S0. Otherwise
+run the agent again on the current source, then `dispatch close <old-id> --reason
+superseded --replacement <new-id>`, or reject it. Since 0.6.1 that close may come as soon
+as the new Work is attached. Unfinished Work nobody will finish is closed with
 `dispatch close <id> --reason unfinished`; `reject` refuses it, because there is no
 result to judge.
 
@@ -477,12 +494,13 @@ repository, and returns your shell. The owner:
   wrapped attach whose wrapper process died;
 - keeps the verdict of every result waiting for your review current as the code
   moves, native or attached;
-- applies the attached work you marked `--auto-apply` once it is ready and coherent.
+- applies the attached work you marked `--auto-apply` once it is ready and coherent,
+  and holds for your review one whose edited file changed underneath it (0.6.1).
 
 **`dispatch watch`** shows the project view under a line saying who watches. It
 redraws as things change, and leaving it does not stop watching. Piped, or with
 `--plain` or `--json`, it prints one line per run,
-`<id> · agent · CONTINUE/REFRESH/STOP · working/question/ready/applied/blocked · reason`.
+`<id> · agent · CONTINUE/REFRESH/STOP · working/question/ready/held/applied/blocked · reason`.
 
 On a terminal it is a table: WORK, AGENT, STATE, VERDICT, CHECKS and TOUCHES,
 one row per Work. Work is named by its worktree folder, else its task, else its
@@ -629,8 +647,8 @@ work** section (workspace, root, where S0 came from and with what confidence, th
 agent, who owns the work, what it may do) in place of a selection explanation, then
 the verdict. `dispatch refresh` has no
 target for attached work (there is no Dispatch task to relaunch) and is refused;
-`dispatch attach` again for another pass, and once that Work is finished, close
-the old one as superseded by it. In `--json`, an
+`dispatch attach` again for another pass, and close the old one as superseded by
+it, since 0.6.1 as soon as the new Work is attached. In `--json`, an
 attached run appears with `mode: "attached"`; every other run is `mode: "native"`.
 
 No foreign process is ever signaled or killed by Dispatch, and a `REFRESH`/`STOP`
@@ -641,5 +659,6 @@ verdict on attached work is only ever recorded, never enforced against the agent
 An orchestrating agent connected through `dispatch mcp` sees the project's Work, waits
 on it, launches the agents you allowed on tasks it gives, sends live Claude Code workers
 messages, and gets what `dispatch accept` would land, with the exact command for you to
-type. No tool lands anything. Hermes 0.23.2 is not an orchestrator in 0.6.0, and its
-sessions don't get messages. [Orchestrating agents](orchestrating.md) walks through it.
+type, `dispatch accept --expect <digest>` or `dispatch accept <id> --expect <Δ>`. No tool
+lands anything. Hermes 0.23.2 is not an orchestrator, and its sessions don't get
+messages. [Orchestrating agents](orchestrating.md) walks through it.

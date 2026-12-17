@@ -896,6 +896,130 @@ fn a_live_agent_is_asked_once_to_catch_up_merges_and_its_work_continues() {
     assert!(p.events(&b, "catchup.expired").is_empty());
 }
 
+/// The rows of `docs/queries/catchup-measured.sql`'s result set `name`, as
+/// text.
+fn measured(p: &Project, name: &str) -> Vec<Vec<String>> {
+    use rusqlite::{fallible_iterator::FallibleIterator, types::Value as Cell};
+    let db = rusqlite::Connection::open(p.state.join("dispatch.db")).unwrap();
+    let queries = include_str!("../docs/queries/catchup-measured.sql");
+    let mut batch = rusqlite::Batch::new(&db, queries);
+    let mut found = Vec::new();
+    while let Some(mut statement) = batch.next().unwrap() {
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            (0..columns)
+                .map(|i| {
+                    Ok(match row.get::<_, Cell>(i)? {
+                        Cell::Null => "NULL".to_owned(),
+                        Cell::Integer(n) => n.to_string(),
+                        Cell::Text(text) => text,
+                        other => panic!("unexpected {other:?}"),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<String>>>()
+        });
+        let rows = rows.unwrap().map(Result::unwrap);
+        found.extend(rows.filter(|row| row[0] == name));
+    }
+    found
+}
+
+/// B's verdict is the REFRESH it was when it merges as asked: the person
+/// changed `scale` again after A's landing was recorded. The first verdict
+/// after S0 moves is stored all the same, once, and `catchup_s0` gives it;
+/// B is asked once.
+#[test]
+fn the_first_verdict_after_a_catch_up_merge_is_measured_though_it_holds() {
+    let mut p = Project::new();
+    let (wa, a) = p.session("a");
+    let (wb, b) = p.session("b");
+    let changed = LIB.replace("scale(n: i32)", "scale(n: i32, by: i32)");
+    fs::write(wa.join("src/lib.rs"), changed.replace("n * 2", "n * by")).unwrap();
+    let report = "pub fn report() -> i32 {\n    crate::scale(3)\n}\n";
+    fs::write(wb.join("src/report.rs"), report).unwrap();
+
+    p.start_owner();
+    until("the owner lists B", || {
+        p.view().is_some_and(|view| {
+            let participants = view["participants"].as_array().unwrap();
+            participants.iter().any(|p| p["run_id"] == b.as_str())
+        })
+    });
+    p.ok(&["finish", &a]);
+    until("the owner lists A's frozen patch", || p.lists_frozen(&a));
+    p.ok(&["accept", &a]);
+    until("B is asked", || !p.events(&b, "catchup.written").is_empty());
+    let validity = |p: &Project| p.run(&b)["coherence"]["validity"].clone();
+    until("B is stale", || validity(&p)["decision"] == "refresh");
+    let landed = validity(&p)["world_digest"].clone();
+    let lib = p.root.join("src/lib.rs");
+    let again = fs::read_to_string(&lib)
+        .unwrap()
+        .replace("by: i32)", "by: i32, at: i32)");
+    fs::write(&lib, again).unwrap();
+    until("B is stale at the world the person changed", || {
+        validity(&p)["world_digest"] != landed
+    });
+    let stale = validity(&p);
+
+    let reply = p.claude(&stop("b", &wb, false, "Done."));
+    assert_eq!(reply["decision"], "block", "{reply}");
+    let reason = reply["reason"].as_str().unwrap();
+    let given = reason
+        .split_once("run git merge ")
+        .and_then(|(_, rest)| rest.split_once(','))
+        .map(|(commit, _)| commit.to_owned())
+        .unwrap();
+    git(&wb, &["add", "-A"]);
+    git(&wb, &["commit", "--quiet", "-m", "report"]);
+    git(&wb, &["merge", "--quiet", "--no-edit", &given]);
+    until("the first verdict after B's S0 moved is measured", || {
+        measured(&p, "catchup_s0")
+            .iter()
+            .any(|row| row[7] != "NULL")
+    });
+    until("the ask is recorded as delivered", || {
+        !p.events(&b, "catchup.delivered").is_empty()
+    });
+    p.stop_owner();
+
+    let rows = measured(&p, "catchup_s0");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row[1], b);
+    assert_eq!(row[2], format!("[\"{a}\"]"));
+    assert_eq!(row[3], "stop");
+    assert_ne!(row[5], "NULL", "S0 moved");
+    assert_eq!(row[7], "refresh");
+    // The same REFRESH at the same world, for the same reason, worded from
+    // the S0 it moved to.
+    let now = validity(&p);
+    for unchanged in ["decision", "world_digest"] {
+        assert_eq!(now[unchanged], stale[unchanged], "{unchanged}");
+    }
+    let reasons = |validity: &Value| -> Vec<Value> {
+        let reasons = validity["reasons"].as_array().unwrap().iter();
+        reasons
+            .map(|reason| serde_json::json!([reason["code"], reason["path"], reason["fact_id"]]))
+            .collect()
+    };
+    assert_eq!(reasons(&now), reasons(&stale));
+    assert_eq!(p.events(&b, "catchup.written").len(), 1, "once per landing");
+    assert_eq!(p.events(&b, "catchup.delivered").len(), 1);
+    let db = rusqlite::Connection::open(p.state.join("dispatch.db")).unwrap();
+    let after: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events AS verdict, events AS moved \
+             WHERE moved.run_id = ?1 AND moved.event_type = 'attach.s0_moved' \
+               AND verdict.run_id = ?1 AND verdict.id > moved.id \
+               AND json_extract(verdict.payload_json, '$.coherence.decision') IS NOT NULL",
+            [&b],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, 1, "stored once");
+}
+
 #[test]
 fn a_hermes_agent_is_asked_once_at_its_first_verify_merges_and_its_work_continues() {
     let mut p = Project::new();

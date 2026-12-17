@@ -130,6 +130,10 @@ pub enum ApplicationState {
     NotApplied,
     Applied,
     BlockedBySourceDrift,
+    /// Automatic application held it for a person: an edited file changed
+    /// underneath (`file_changed`). Nothing retries it, and an accept by a
+    /// person still lands it.
+    HeldForReview,
     Failed,
 }
 
@@ -230,7 +234,7 @@ pub enum CloseReason {
     WorkspaceRemoved,
     /// A result whose whole patch is already in the source.
     AlreadyPresent,
-    /// Work another finished Work replaces (--replacement).
+    /// Work that other Work replaces (--replacement).
     Superseded,
 }
 
@@ -456,6 +460,9 @@ pub enum FactOrigin {
     Modified,
     Referenced,
     FileFallback,
+    /// A file without symbol support that the work itself edits: weak, like
+    /// `Mentioned`.
+    Edited,
     Mentioned,
 }
 
@@ -481,6 +488,10 @@ pub enum ReasonCode {
     FactBroken,
     FactMissing,
     MentionChanged,
+    /// A file without symbol support that Δ edits changed or disappeared
+    /// underneath: alone it leaves CONTINUE, which the merged checks decide
+    /// at accept, and automatic application holds it for a person.
+    FileChanged,
     SameSymbolEdited,
     PatchConflict,
     AlreadyApplied,

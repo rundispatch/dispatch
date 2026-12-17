@@ -19,7 +19,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use crate::{
     Decision, ReasonCode, SourceKind, Validity,
     coherence::{
-        WorkView, evaluate,
+        WorkView, evaluate, is_weak,
         world::{Signal, observe, signal},
     },
     executor::CancellationToken,
@@ -187,7 +187,8 @@ fn check(
 
 /// Parse errors while a person is mid-edit are normal, so uncertainty must not
 /// invalidate work mid-run. Drop `AnalysisUncertain` reasons; a refresh that
-/// rested only on them is a continue, merged 3-way or not.
+/// rested only on them is a continue when no strong reason remains: weak facts
+/// alone, merged 3-way or not, are for the merged checks to decide.
 pub(crate) fn settle(mut validity: Validity) -> Validity {
     validity
         .reasons
@@ -196,7 +197,7 @@ pub(crate) fn settle(mut validity: Validity) -> Validity {
         && validity
             .reasons
             .iter()
-            .all(|reason| reason.code == ReasonCode::MergedThreeWay)
+            .all(|reason| is_weak(reason) || reason.code == ReasonCode::MergedThreeWay)
     {
         validity.decision = Decision::Continue;
     }
@@ -435,6 +436,30 @@ mod tests {
         let broken = [ReasonCode::FactBroken, ReasonCode::MergedThreeWay];
         let settled = settle(verdict(Decision::Refresh, "w1", &broken));
         assert_eq!(settled.decision, Decision::Refresh);
+    }
+
+    /// Weak facts left behind, alone or with the marker, are a continue; any
+    /// strong reason among them keeps the refresh.
+    #[test]
+    fn a_refresh_that_rested_on_uncertain_reasons_beside_weak_facts_continues() {
+        use ReasonCode::*;
+        for codes in [
+            &[AnalysisUncertain, FileChanged, MentionChanged][..],
+            &[AnalysisUncertain, FileChanged, MergedThreeWay],
+            &[AnalysisUncertain, MentionChanged, MergedThreeWay],
+        ] {
+            let settled = settle(verdict(Decision::Refresh, "w1", codes));
+            assert_eq!(settled.decision, Decision::Continue, "{codes:?}");
+            assert_eq!(settled.reasons.len(), codes.len() - 1);
+        }
+        for codes in [
+            &[AnalysisUncertain, FileChanged, FactBroken][..],
+            &[FileChanged, SameSymbolEdited, MergedThreeWay],
+            &[MentionChanged, PatchConflict],
+        ] {
+            let settled = settle(verdict(Decision::Refresh, "w1", codes));
+            assert_eq!(settled.decision, Decision::Refresh, "{codes:?}");
+        }
     }
 
     fn unreadable_spec(root: &std::path::Path) -> WatchSpec {

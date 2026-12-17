@@ -239,6 +239,7 @@ mod tests {
                     run_id: run_id.into(),
                     delta_sha256: String::new(),
                     analysis: Analysis::Analyzed,
+                    names: None,
                     unresolved: 0,
                 })
                 .into(),

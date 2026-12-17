@@ -233,10 +233,14 @@ delta_after_sha256}`, where `proof` is `ancestor of workspace HEAD`. Every earli
 (S0, Δ) stays recomputable. Δ is then the agent's own change against what it merged, and a
 landed change it later reverts is in Δ as a revert.
 
-**No proof, no move.** S0 stays, and the verdict is what it would have been, while a merge,
-cherry-pick or rebase is in progress (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-merge` or
-`rebase-apply`). S0 does not move forward while HEAD is detached in a workspace whose HEAD
-was on a branch when its Work began (a checkout to look at a commit), nor for a pull of
+**No proof, no move.** S0 stays while a merge, cherry-pick or rebase is in progress
+(`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-merge` or `rebase-apply`). Since 0.6.1 the
+owner also takes no Δ from such a workspace and stores no verdict for it until the merge
+is committed or aborted (owner tick, step 2). Before, it judged the workspace as the
+merge left it, imported files included, which could give a note or a `patch_conflict`
+about a file the agent never changed. S0 does not move forward while HEAD is detached in
+a workspace whose HEAD was on a branch when its Work began (a checkout to look at a
+commit), nor for a pull of
 something never recorded, a cherry-pick or a squash of the landed change, or a merge of a
 source recorded before the Work began that does not descend from its S0. Any HEAD with no
 merge, cherry-pick or rebase in progress, detached or not, can move S0 back ("Moving back",
@@ -568,13 +572,16 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
   1. Load the root's runs and run discovery (see "Work that appears without hooks"):
      list, recognize and register, nothing else. The first successful scan sets
      `discovery_ready` on the watcher record, which `start` waits for.
-  2. Follow active attached Work whose agent can remove its own worktree
+  2. Since 0.6.1, record the marks hooks left ("Hooks never wait", below): needs-you and
+     session ends, once each, in the order they were made. The tick no longer takes
+     them.
+  3. Follow active attached Work whose agent can remove its own worktree
      (`discovery::VANISHING_WORKTREES`: `hermes`), unless Dispatch made its workspace,
      its workspace was already recorded removed, or a live wrapper owns it. Each pass
      checks the worktree against a temporary index kept per run, and only when the tree
      changed writes a new patch and replaces `delta-live.patch` with it. A capture that
      overlaps the worktree's removal is dropped, so the last complete patch stays.
-  3. When such a worktree is gone, record it with the freshest complete patch as the
+  4. When such a worktree is gone, record it with the freshest complete patch as the
      last-seen Δ (`note_workspace_gone`; see "Workspace removal").
 
   Measured on one machine, medians of ten passes: an unchanged pass took about 15 ms and
@@ -589,10 +596,11 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
      lifetime. Then read the session locks of the runtime-made Work it follows for
      liveness (see "Liveness from the session lock"), and clear the "waiting on you" mark
      of Work whose session moved (see "Waiting on you"): one `stat` per waiting Work.
-     Since 0.4.18 the tick also records the marks hooks left and the notes hooks took
-     ("Hooks never wait", "Notes to live agents"), right after loading the runs, and,
-     before evaluating, moves the S0 of Work whose workspace HEAD moved onto a recorded
-     source ("When S0 moves"): one `git rev-parse` per Work that can move.
+     Since 0.4.18 the tick also records the notes hooks took ("Notes to live agents"),
+     right after loading the runs, and, before evaluating, moves the S0 of Work whose
+     workspace HEAD moved onto a recorded source ("When S0 moves"): one `git rev-parse`
+     per Work that can move. From 0.4.18 to 0.6.0 it also recorded the marks hooks left;
+     since 0.6.1 the fast loop does.
   2. Follow every active attached run whose live owner state is not `Live` (a live
      wrapper is that wrapper's own business). For Work the fast loop follows, the
      tick still evaluates from its own scratch patch, but leaves `delta-live.patch` and
@@ -613,6 +621,16 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
        (a person may be mid-edit);
      - then take the run's lock only to record: read the run again, and record only if
        it is still unfinished and live or removed.
+
+     Since 0.6.1 a Work whose worktree is mid-merge, mid-rebase or mid-cherry-pick (Git's
+     `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-merge` or `rebase-apply` in its own Git
+     directory; a lingering `REBASE_HEAD` alone is not enough) is not followed: no patch is
+     taken, no verdict is stored, the interaction view keeps the footprint it last derived
+     (or lists the Work as not known yet), no note's target counts as touched, and a
+     landing records its outcome for that Work as unscorable (`evaluation_failed`, with
+     the digests left null). Its first pass once the merge is committed or aborted
+     evaluates it, even when the root did not move; committed, S0 follows as in "When S0
+     moves". A worktree whose Git directory cannot be read is not followed either.
   3. Re-check every Ready, unapplied, review-pending result, native or attached. It
      is checked when it becomes Ready and whenever the world signal moves, with
      `coherence::live_validity`, which is exactly what `check` shows: a refusal by
@@ -621,15 +639,20 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
      unchanged since it was read.
   4. A verdict is recorded (`apply::persist_verdict`) when it differs from the
      verdict stored on the run in its decision, or is not `CONTINUE` and describes
-     another world. The owner's first check of a Work item is always recorded, so
-     the view says `unmoved` or `CONTINUE` rather than "not checked". The comparison is with
-     the stored verdict, never with the owner's memory, so a restarted owner
-     records what changed while it was away.
+     another world, or, since 0.6.1, gives other reasons: another code, path or fact,
+     however worded or ordered. The first verdict after S0 moves is recorded too, even
+     when it reads as the one before, so a measurement of what followed a move finds it
+     (`catchup-measured.sql`'s `next_verdict`). The owner's first check of a Work item is
+     always recorded, so the view says `unmoved` or `CONTINUE` rather than "not checked".
+     The comparison is with the stored verdict, never with the owner's memory, so a
+     restarted owner records what changed while it was away.
   5. For every attached run that is now `Finished`, `Ready`, unreviewed, unapplied and
      has `capabilities.integrate`, call `auto_apply` (serialized by the same
      per-source lock every applier uses). After its own successful apply, the owner
      re-observes immediately instead of waiting for the next tick — the apply is its
-     own doorbell.
+     own doorbell. Since 0.6.1 a result with `file_changed` is held for review instead
+     ([coherence.md](coherence.md#automatic-application-auto-apply)), also after the
+     owner restarts, and nothing tries it again.
   6. Count the files in each followed run's patch so far (the scratch patch of step 2;
      no new snapshot) and keep the counts in `watchers/<key>.live.json`, rewritten only
      when they change. `status` and `watch` read them as files changed now. Readers
@@ -762,10 +785,15 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
     you, or for its checks when the project's check consent holds);
   - `lost` (its workspace vanished unannounced: you can finish the changes last seen,
     or close it; with nothing kept, only close it);
-  - `ready`, `blocked`, `applied` (`applied by auto-apply` when policy applied it),
-    `closed` (a person closed it; its review is shown as none) or `finished`.
+  - `ready`, `blocked`, `held` (0.6.1: automatic application held it because an edited
+    file changed; `rejected` once you reject it), `applied` (`applied by auto-apply` when
+    policy applied it), `closed` (a person closed it; its review is shown as none) or
+    `finished`.
 
-  A run is shown while it is still active, or for up to an hour after it finished.
+  A run is shown while it is still active, while its result waits for your review, and
+  for an hour after it finished: after its result was frozen, or after it was closed
+  unfinished. Landing, rejecting or closing a result does not start that hour again, so a
+  result that finished more than an hour before it lands leaves the view as it lands.
   On a TTY the block is redrawn in place; otherwise lines are appended. It **renders
   every tick but prints only what changed** since the last redraw — the whole block is
   only ever redrawn if at least one line in it differs from what is already on screen.
@@ -779,7 +807,9 @@ directory is gone. Nothing is applied or launched on start or exit. `dispatch se
   moved. These are the rows `dispatch mcp`'s `work` gives. `subagent` is `{"agent_id",
   "agent_type"}` for a Claude Code subagent's Work, else null; `files_changed` is null
   until the Work finished with a Δ; `interactions` is null while nothing watches the
-  project.
+  project. Since 0.6.1 a result that a session went on from as new Work reads `state:
+  "reopening"` and `ready_for_review: false` from the moment the reopen is noted until
+  it closes as superseded ("Session end and resume").
 
 ## Workspaces Dispatch makes
 
@@ -1061,7 +1091,14 @@ join it:
   survive a crash: the owner closes the earlier Work within a tick when the hook could not;
 - from the moment that note is written, the owner leaves the earlier Work out of its
   interaction view, as if it were already closed: the two are one piece of work, so neither
-  is shown interacting with the other, and no note names one to the other (0.5.0).
+  is shown interacting with the other, and no note names one to the other (0.5.0);
+- since 0.6.1, from that moment too, the earlier result no longer waits for a decision:
+  `work` and `watch --json` show it `reopening`, with `ready_for_review` false, `wait`
+  does not wake for it as finished, and `propose_landing`, a batch and an accept or
+  reject without an ID leave it out. Its record and review history are untouched, and
+  Dispatch's own `send` still refuses it as finished. `check <id>` and `watch`'s rows for
+  people (not `--json`) still show it as before, and `dispatch accept <id>` by its ID can
+  still land it: this is a view, not a lock.
 
 Either the `SessionStart` hook (`source: resume`) or discovery (a new running lock on the
 worktree) may see the session first; the outcome is the same, and the hook's reply names the
@@ -1111,8 +1148,8 @@ only when the `Stop` hook delivers an ask to catch up ("Catch-up in place", belo
   nothing. A newer mark replaces the older one.
 - The mark is recorded on the Work (`attachment.needs_you`) and as `runtime.needs_you {kind,
   message, at, transcript, session_id}`. Since 0.4.18 the owner records it from the file the
-  hook left ("Hooks never wait", below), with the hook's time as `at`, so `watch` shows it
-  one tick later than before.
+  hook left ("Hooks never wait", below), with the hook's time as `at`: from 0.4.18 to 0.6.0
+  on its next tick, and since 0.6.1 on its fast loop, about once a second.
 - `dispatch status` prints `waiting on you: permission · Claude needs your permission · for
   2m`. `dispatch watch` lists the Work under "needs you", with state `waiting` and the next
   step `Its session asks for your permission: answer it there.` or `Its session waits for
@@ -1135,12 +1172,13 @@ SELECT run_id, json_extract(payload_json, '$.by'), timestamp FROM events WHERE e
 Since 0.4.18 a hook in a watched project opens no database and takes no lock of a Work's.
 A session's end (Claude Code's `SessionEnd`, Hermes's `on_session_finalize` when Hermes keeps
 its worktree) and a wait on the person (`Notification`, `Stop`) are left as a file,
-`<state>/marks/<ULID>.json`, written durably. The project owner records each one on its next
-tick, in the order they were made, with the time the hook saw it:
+`<state>/marks/<ULID>.json`, written durably. The project owner records each one, in the
+order they were made, with the time the hook saw it: since 0.6.1 on its fast loop, within
+a second or so, and before that on its next tick:
 - It finds the Work by workspace, else by session, publishing a pending registration first,
   as the hook did before. A mark whose Work cannot be found is dropped, as before.
 - A Work another process holds (a typed `finish` running its checks) is skipped without
-  waiting, and its marks wait for a later tick, with the later marks of that workspace.
+  waiting, and its marks wait for a later pass, with the later marks of that workspace.
 - With no owner running, the marks stay until the next owner records them. An owner from
   before 0.4.18 does not read them; any Dispatch command in the project replaces an owner
   upgraded in place.
@@ -1453,7 +1491,8 @@ head`. Claude Code writes `CLAUDE_BASE` there and locks the worktree `claude age
 agent-<id> (pid <parent pid> start <parent start>)` before `SubagentStart` runs, and removes
 that lock shortly after the subagent's first `SubagentStop`. A subagent that Claude Code
 resumes by itself, after a background shell ends for example, keeps the lock through its
-resumed runs, and can keep it after its last stop ("Known limits").
+resumed runs, and can keep it after its last stop; since 0.6.1 its session ends once
+Claude Code lists it as no longer running ("When Claude Code lists it as done", below).
 
 - **Registration.** In a watched project, `SubagentStart` registers the subagent before its
   first tool call, as `SessionStart` registers a session, within the same 40 s budget. S0 is
@@ -1503,9 +1542,25 @@ resumed runs, and can keep it after its last stop ("Known limits").
   at its `SubagentStop` (`subagent_stop`), or when the owner next sees no lock after that
   stop. Claude Code writes no lock for a run resumed with `SendMessage`, so such a run
   ends at its stop. A run that Claude Code resumes by itself starts under the lock the
-  subagent kept, so it ends with that lock or with the parent. The lock names the parent's
-  process, which every subagent of that parent shares, so Dispatch never records it as the
-  Work's agent.
+  subagent kept, so it ends with that lock, with the parent, or once Claude Code lists it
+  as no longer running (below). The lock names the parent's process, which every subagent
+  of that parent shares, so Dispatch never records it as the Work's agent.
+- **When Claude Code lists it as done** (0.6.1). Claude Code 2.1.335 keeps the agent lock
+  of a subagent whose response ended while a shell it started still ran, and resumes the
+  subagent when the shell ends; after its last stop the lock can stay until the parent
+  exits. Every `Stop` and `SubagentStop` payload of 2.1.335 lists the session's running
+  tasks (`background_tasks`): subagents by their agent id, shells and other kinds by
+  theirs. At a subagent's own `SubagentStop` its hook keeps that list, in
+  `<state>/tasks/<parent session>.<agent id>.json`, and every later `Stop` or
+  `SubagentStop` of the same parent session replaces the session's newest list,
+  `<state>/tasks/<parent session>.json`. A run that started under its agent lock and has
+  stopped then also ends (`not_running`) once a later list names neither the subagent nor
+  any task its own stop listed, other than another subagent. The owner judges that on its
+  tick, again under the Work's lock, and records the end with both lists. With the
+  project's check consent, the Work then finishes, the lock still there. Its own stop
+  never ends it, a later `SubagentStart` opens it again, and Dispatch never touches the
+  lock. A payload without the list, as 2.1.296 sends it, changes nothing. Lists no stop
+  wrote for a day are removed.
 - **Finish and land.** Claude Code removes an unchanged subagent worktree right after its
   stop, with no `WorktreeRemove`; the owner records the removal as exact, from the Δ kept
   at that stop, and the Work closes with no changes. A changed worktree stays. With the
@@ -1886,7 +1941,12 @@ operation lock.
   with no ID does the same, except in a Git project where two or more of those results
   can land together: since 0.5.0 it then proposes them as one batch, behind one approval
   ([reference.md](reference.md#one-shot-cli)), and each result that lands is recorded as
-  a single accept records it, naming the batch. An explicit ID keeps the unique-prefix
+  a single accept records it, naming the batch. Since 0.6.1, off a terminal, an accept
+  with neither an ID nor `--expect` lands nothing, even when only one result is
+  waiting: it shows that result, its verdict and reasons, and the command that lands it,
+  `dispatch accept <id> --expect <Δ>`, or why it cannot land now with the next step
+  `check` gives
+  ([coherence.md](coherence.md#the-accept-path)). An explicit ID keeps the unique-prefix
   rule; the full ID is used for locks, writes and events. Every finish and result
   summary prints its commands with the full ID.
 - **The delivered-result guard.** A review is a judgment of a delivered result; an
@@ -1901,9 +1961,16 @@ operation lock.
   reject or close it."* For a stale result whose session can be resumed in its worktree,
   resume it there and merge the newest recorded source by its commit (the finish
   summary's REFRESH step, above). Otherwise run the agent again on the current source,
-  and once that Work is finished, close the old one as superseded by it. Since 0.5.0,
-  accept's refusal of a stale result ends with the same step: `Next: <step> (or dispatch
-  reject <id>).`.
+  and close the old one as superseded by it: the step says once that Work is finished,
+  and since 0.6.1 the close may come as soon as the new Work is attached ("Closing
+  Work"). Since 0.5.0, accept's refusal of a stale result ends with the same step:
+  `Next: <step> (or dispatch reject <id>).`. Since 0.6.1 Work that discovery registered
+  gets the resume step too, as Work a runtime's hook registered does, and `check`,
+  accept's refusal and the preview of an accept without an ID off a terminal give the
+  same step. For Work that discovery registered, until its S0 moves, a landing recorded
+  within about 2 s after the session's start, as discovery read it, counts as already in
+  S0. In that window the Work gets no landing note, no catch-up ask and no merge step,
+  and is told to run its agent again.
 
 ### Closing Work
 
@@ -1919,7 +1986,7 @@ does, so Work a live wrapper owns is refused.
 | `unfinished` | unfinished Work whose workspace is there | its changes are frozen into `delta.patch` first, without checks |
 | `workspace-removed` | unfinished Work whose workspace is gone | the exact Δ the hook kept, or the last-seen Δ, stays |
 | `already-present` | a result waiting for review | the whole retained patch is already in the source (`git apply --check --reverse`); the world digest is recorded. Part of it is not enough |
-| `superseded` | unfinished Work or a result waiting for review | `--replacement <id>`: different, finished, ready Work on the same source, neither closed nor rejected, with a non-empty retained patch |
+| `superseded` | unfinished Work or a result waiting for review | `--replacement <id>`: different Work on the same source, neither closed nor rejected: attached Work in progress (0.6.1), or a finished, ready result with a non-empty retained patch |
 
 - Closing unfinished Work sets `lifecycle: finished`, `work_result: cancelled`,
   `review: not_requested`. Closing a result keeps its Δ, `work_result: ready` and
@@ -1928,9 +1995,13 @@ does, so Work a live wrapper owns is refused.
   `history`, `watch` and `check`.
 - Reviewed or applied Work cannot be closed, and closed Work cannot be closed again.
 - `--explanation` or `--explanation-file` stores the person's words verbatim.
-- Repairing a workspace is explicit: attach the repaired workspace as new Work, finish
-  it, then close the old Work with `--reason superseded --replacement <new-id>`. Both
-  patches are kept. A source-only repair needs no close: `check` the same Work again.
+- Repairing a workspace is explicit: attach the repaired workspace as new Work, then
+  close the old Work with `--reason superseded --replacement <new-id>`. Since 0.6.1 the
+  close may come while the new Work is still in progress, and the old Work then leaves
+  the interactions and gets no more notes. Both patches are kept, the old one even if the
+  new Work is later closed unfinished. A native run in progress cannot replace Work
+  until it finishes with a ready result. A source-only repair needs no close: `check` the
+  same Work again.
 
 ## Events
 
@@ -1946,7 +2017,7 @@ In addition to the existing coherence, application and review events (see
 | `attach.adopted` | `serve` takes over observation of an orphaned run | `{"owner_state": "adopted"}` |
 | `attach.authorized` | Work gains local authority: from the project's check consent (at registration, or a typed `attach` or `finish` that ran on it), or from a person's `finish --allow-unsafe-local` | `{"unsafe_local": true, "by": "project consent" \| "human"}` |
 | `runtime.session_started` | a hook records a new session on existing Work | `{"session": <RuntimeSession>}` |
-| `runtime.session_ended` | a hook's `SessionEnd`, Hermes's hook when Hermes keeps its worktree (both recorded by the owner from the hook's mark since 0.4.18, at the hook's time), the owner from the session lock ("Liveness from the session lock"), or a subagent's `SubagentStop` (0.5.1, "Subagents") | `{"provider", "session_id", "reason"}`; Hermes's hook gives `shutdown`, the owner's reasons are `process_gone` and `lock_released`, and `SubagentStop`'s is `subagent_stop` |
+| `runtime.session_ended` | a hook's `SessionEnd`, Hermes's hook when Hermes keeps its worktree (both recorded by the owner from the hook's mark since 0.4.18, at the hook's time), the owner from the session lock ("Liveness from the session lock"), a subagent's `SubagentStop` (0.5.1, "Subagents"), or the owner once Claude Code lists a locked subagent as no longer running (0.6.1, "Subagents") | `{"provider", "session_id", "reason"}`; Hermes's hook gives `shutdown`, the owner's reasons are `process_gone`, `lock_released` and `not_running`, and `SubagentStop`'s is `subagent_stop`. A `not_running` end adds `stop` and `later`, each `{"at", "event", "agent", "tasks": [{"id", "type"}]}`: what the subagent's own stop listed, and the later payload that listed neither it nor those tasks |
 | `runtime.agent_running` | the owner records the process a session lock names, once it runs | `{"agent_process": <ProcessIdentity>, "previous"}` |
 | `runtime.agent_gone` | the owner clears it, once that process is gone or its lock released | `{"agent_process": null, "previous": <ProcessIdentity>}` |
 | `runtime.needs_you` | Claude Code's `Notification` or `Stop` hook marks the Work (0.4.17; recorded by the owner from the hook's mark since 0.4.18) | `{"kind": "permission" \| "input" \| "turn_ended", "message", "at", "transcript", "session_id"}` |
@@ -2073,6 +2144,20 @@ directory, exactly as it already refuses any newer schema.
   worktree that lives and vanishes between two passes is missed.
 - Interactions between Work are advisory, exist only while an owner watches the
   project, and never change a verdict or block anything.
+- Work mid-merge (0.6.1, owner tick step 2): only the owner's tick waits it out. The fast
+  loop still writes `delta-live.patch` for a worktree the agent can remove, merge
+  included, as last-seen evidence, and a live wrapper's own watcher still evaluates its
+  workspace mid-merge. A merge that starts between the owner's check and its capture is
+  captured once; the next tick sees it. After a restart mid-merge, the Work is listed as
+  not known yet, with no Δ digest, since none was taken.
+- A result whose reopen was just noted (0.6.1, "Session end and resume") reads
+  `reopening` in `work`, `watch --json` and `wait`, but not in `check` or `watch`'s rows
+  for people, and `dispatch accept <id>` by its ID can still land it.
+- For Work that discovery registered, until its S0 moves, a landing recorded within about
+  2 s after the session's start, as discovery read it, counts as already in S0. In that
+  window the Work gets no landing note, no catch-up ask and no merge step, and is told to
+  run its agent again (0.6.1). Discovery reads that start from the session's lock, in
+  whole seconds, and on Linux it can be up to about 2 s early.
 - `serve` never launches or refreshes anything, and kills only the checks of its own
   finishes when it cancels them. It finishes Work only when the project's check consent
   holds and either a runtime removed the Work's workspace with its exact Δ kept, or a
@@ -2127,11 +2212,35 @@ directory, exactly as it already refuses any newer schema.
     `SubagentStop`. If the parent exits mid-run, that session stays open, and its Work
     waits for a person to finish or close it.
   - **A subagent that Claude Code resumes by itself can stay open until its parent
-    exits.** A subagent whose response ends while its background shell runs is resumed by
-    Claude Code when the shell ends, under the lock it kept. After its last stop the lock
-    can stay, so its session stays open until the parent's process is gone, and its finish
-    by consent waits until then (observed with Claude Code 2.1.296: 18 minutes, through a
-    parent turn). Nothing is lost: its Δ was kept at each stop.
+    exits,** with Claude Code 2.1.296, or with a task that never ends. A subagent whose
+    response ends while its background shell runs is resumed by Claude Code when the
+    shell ends, under the lock it kept. After its last stop the lock can stay, so with
+    2.1.296, whose payloads list no tasks, its session stays open until the parent's
+    process is gone, and its finish by consent waits until then (observed: 18 minutes,
+    through a parent turn). Nothing is lost: its Δ was kept at each stop. Since 0.6.1,
+    with Claude Code 2.1.335, its session ends once a later stop of its parent lists
+    neither it nor any task its stop listed ("When Claude Code lists it as done"). Limits
+    of that rule:
+    - the orchestrating session's own background MCP call, a `wait` on this Work for
+      example, is a task Claude Code lists (type `MCP task`). When the subagent's stop
+      listed it, the session stays open while the call runs, and until a later stop of
+      the parent no longer lists it;
+    - a shell of the parent's or of another subagent, or any task but a subagent,
+      running at its stop delays that end until it is gone, and one that never ends keeps
+      it open until the parent exits;
+    - a parent stop that falls between the shell's end and Claude Code resuming the
+      subagent ends the session, and the resume opens it again; with check consent a
+      finish may run in between, and the resume then reopens the result (not observed);
+    - the parent session is the one the subagent's hooks recorded: after `/clear` gives
+      the parent a new session ID, that ID's stops keep no list for it, so it waits for
+      the lock or the parent's exit, as before;
+    - a stop whose payload Dispatch cannot read, past 64 KiB for example, keeps no list;
+    - the rule was built on stand-in payloads in the key order Claude Code 2.1.335 sends,
+      from one probe. In 0.6.1's own build it then ended a real subagent's session, with
+      no hand finish, 13 minutes after its last stop, held that long by the orchestrator's
+      background `wait`. A subagent its parent kills, a `TaskStop` of a shell, a shell
+      still running at the parent's exit and several subagents with shells at once were
+      not observed.
   - **The parent's own hooks in a subagent's worktree.** A parent whose shell enters a
     subagent's worktree (the probe's did, after that subagent finished) sends its hooks from
     there with no `agent_id`. Before 0.6.0 its `PostToolUse` and `Stop` took that Work's
