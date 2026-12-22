@@ -19,6 +19,14 @@
 -- is zero, and every ratio comes with the counts it was made from. Outcomes
 -- are grouped by `classifier_version` so that classifiers are never mixed.
 -- Both events are recorded on the landed run, so joins also match on run_id.
+--
+-- Classifier 2 (0.6.1) measures something else than 1. A file without symbol
+-- support that the counterpart edits is a weak fact since 0.6.1, so when a
+-- landing changed it, the counterpart's next verdict can be CONTINUE
+-- `file_changed`, which the merged checks decide at accept; under 1 the same
+-- landing gave REFRESH `fact_broken`. A whole-file interaction followed by
+-- that CONTINUE is predicted and not invalidated. Agreement under 2 is not
+-- comparable with agreement under 1.
 
 -- 1. landings_by_status: every `interaction.landed`, by the status of the
 --    owner's view at the landing, with the counterparts it listed.

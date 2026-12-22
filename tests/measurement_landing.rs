@@ -281,6 +281,14 @@ fn accepted_work_records_how_it_interacted_with_every_other_work() {
     assert_eq!(interactions[0]["rule"], "uses");
     assert_eq!(interactions[0]["writer"], "a");
     assert_eq!(interactions[0]["target"]["name"], "validate");
+    // B tried to bind the names its new code uses, and bound them all; D's
+    // new code uses none that could bind.
+    assert!(
+        with_b["names"].as_u64().is_some_and(|names| names > 0),
+        "{with_b}"
+    );
+    assert_eq!(with_b["unresolved"], 0, "{with_b}");
+    assert_eq!(counterpart(landing, &d)["names"], 0, "{landing}");
     // D touches nothing of A's, and is still listed: that is what makes a
     // miss measurable.
     assert_eq!(

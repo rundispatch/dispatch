@@ -246,3 +246,237 @@ fn an_override_without_checks_to_run_is_refused() {
     assert!(!f.source.join("admin.py").exists());
     assert!(f.overridden_events().is_empty());
 }
+
+/// `validate`, then `three`, whose comment is context for the work's edit of
+/// its body.
+const LIB: &str = "pub fn validate(token: &str) -> bool {\n    !token.is_empty()\n}\n\n\
+                   pub fn one() -> i32 {\n    1\n}\n\n// three\npub fn three() -> i32 {\n    3\n}\n";
+
+/// `sh <script> <dir>`: one more run in `<dir>/count`, and a copy of the
+/// `src/lib.rs` it saw as `<dir>/seen-<run>.rs`.
+const RECORD: &str = "n=$(cat \"$1/count\" 2>/dev/null || echo 0); n=$((n+1)); \
+                      echo $n > \"$1/count\"; cp src/lib.rs \"$1/seen-$n.rs\"\n";
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// Attached Git Work whose Δ calls `validate` from `three`, after which the
+/// root changes `three`'s comment and `validate`'s signature: REFRESH
+/// `fact_broken`, with Δ merged 3-way from S0. `{record}` and `{root}` in
+/// `checks` are the recording check and the root.
+struct ThreeWay {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    seen: PathBuf,
+    id: String,
+}
+
+impl ThreeWay {
+    fn new(checks: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let (root, state, seen) = (base.join("root"), base.join("state"), base.join("seen"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir(&seen).unwrap();
+        fs::write(base.join("record.sh"), RECORD).unwrap();
+        let record = format!("sh {} {}", base.join("record.sh").display(), seen.display());
+        fs::write(root.join("src/lib.rs"), LIB).unwrap();
+        fs::write(
+            root.join("dispatch.yml"),
+            checks
+                .replace("{record}", &record)
+                .replace("{root}", &root.display().to_string()),
+        )
+        .unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "--quiet", "-m", "initial"]);
+        let workspace = base.join("wt");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "agent",
+                workspace.to_str().unwrap(),
+            ],
+        );
+        let mut f = Self {
+            _temp: temp,
+            root,
+            state,
+            seen,
+            id: String::new(),
+        };
+        let attached = f.dispatch(&[
+            "attach",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--root",
+            f.root.to_str().unwrap(),
+            "--allow-unsafe-local",
+        ]);
+        assert!(attached.status.success(), "{}", stderr(&attached));
+        f.id = String::from_utf8_lossy(&attached.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("ATTACHED "))
+            .expect("attach prints ATTACHED <id>")
+            .to_owned();
+        fs::write(
+            workspace.join("src/lib.rs"),
+            LIB.replace("    3\n", "    if validate(\"x\") { 30 } else { 3 }\n"),
+        )
+        .unwrap();
+        let finished = f.dispatch(&["finish", &f.id]);
+        assert!(finished.status.success(), "{}", stderr(&finished));
+        fs::write(f.root.join("src/lib.rs"), Self::root_lib()).unwrap();
+        git(&f.root, &["commit", "--quiet", "-am", "someone else"]);
+        f
+    }
+
+    /// The root's `src/lib.rs`: a changed comment above `three`, and a
+    /// required parameter on `validate`.
+    fn root_lib() -> String {
+        LIB.replace("// three\n", "// three, the last\n")
+            .replace("(token: &str)", "(token: &str, strict: bool)")
+    }
+
+    fn dispatch(&self, args: &[&str]) -> Output {
+        cargo_bin_cmd!("dispatch")
+            .arg("--state-dir")
+            .arg(&self.state)
+            .current_dir(&self.root)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn overridden(&self) -> Output {
+        self.dispatch(&[
+            "accept",
+            &self.id,
+            "--despite-refresh",
+            "--explanation",
+            "strict defaults to false at every call site",
+        ])
+    }
+
+    fn metadata(&self) -> Value {
+        let path = self.state.join("runs").join(&self.id).join("metadata.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn lib(&self) -> String {
+        fs::read_to_string(self.root.join("src/lib.rs")).unwrap()
+    }
+}
+
+fn reason_codes(validity: &Value) -> Vec<&str> {
+    validity["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason["code"].as_str().unwrap())
+        .collect()
+}
+
+/// A strong analysis REFRESH whose Δ merges 3-way from S0 may be overridden.
+/// The merged checks run on the merge, and what lands is exactly the tree
+/// they passed on; the REFRESH is kept for audit.
+#[test]
+fn an_overridden_refresh_merged_3_way_lands_the_tree_the_merged_checks_passed_on() {
+    let f = ThreeWay::new("checks:\n  verify:\n    - {record}\n");
+    let check = f.dispatch(&["check", &f.id, "--json"]);
+    let check: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check["validity"]["decision"], "refresh", "{check}");
+    assert_eq!(
+        reason_codes(&check["validity"]),
+        ["fact_broken", "merged_three_way"]
+    );
+
+    // The merged checks pass on the merge once; the override reuses that pass.
+    let checked = f.dispatch(&["check", &f.id, "--merged"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    let count = || fs::read_to_string(f.seen.join("count")).unwrap();
+    let passed = count();
+
+    let landed = f.overridden();
+
+    assert!(landed.status.success(), "{}", stderr(&landed));
+    assert_eq!(count(), passed, "the pass was reused");
+    let merged =
+        ThreeWay::root_lib().replace("    3\n", "    if validate(\"x\") { 30 } else { 3 }\n");
+    let seen = fs::read_to_string(f.seen.join(format!("seen-{}.rs", passed.trim()))).unwrap();
+    assert_eq!(seen, merged);
+    assert_eq!(f.lib(), merged);
+    assert!(
+        String::from_utf8_lossy(&landed.stdout).contains("Merged 3-way from S0; what landed:"),
+        "{}",
+        String::from_utf8_lossy(&landed.stdout)
+    );
+    let metadata = f.metadata();
+    assert_eq!(metadata["outcome"]["application"], "applied");
+    assert_eq!(metadata["outcome"]["review"], "accepted");
+    assert_eq!(
+        reason_codes(&metadata["coherence"]["overridden"]),
+        ["fact_broken", "merged_three_way"]
+    );
+    assert_eq!(metadata["coherence"]["validity"]["analysis"], "integration");
+    assert_eq!(
+        reason_codes(&metadata["coherence"]["validity"]),
+        ["merged_three_way"]
+    );
+}
+
+/// No pass, no override: the merged checks failing, not running, or passing
+/// on a source that moved before the landing leave the source and the review
+/// as they were.
+#[test]
+fn an_override_merged_3_way_without_a_pass_on_the_tree_that_would_land_is_refused() {
+    let moved = "n=$(cat {root}/moved.txt 2>/dev/null || echo 0); echo $((n+1)) > {root}/moved.txt";
+    for (name, checks, said) in [
+        (
+            "failing",
+            "checks:\n  verify:\n    - '! grep -q strict src/lib.rs'\n".to_owned(),
+            "it needs the checks to pass on the merged tree, and they did not",
+        ),
+        (
+            "skipped",
+            "checks:\n  verify: ['true']\ncoherence:\n  integration_checks: false\n".to_owned(),
+            "none ran",
+        ),
+        (
+            // The checks themselves move the root after they read it.
+            "a changed target",
+            format!("checks:\n  verify:\n    - '{moved}'\n"),
+            "which no longer matches the tree",
+        ),
+    ] {
+        let f = ThreeWay::new(&checks);
+
+        let refused = f.overridden();
+
+        assert!(!refused.status.success(), "{name}");
+        assert!(
+            stderr(&refused).contains(said) && !stderr(&refused).contains("cannot be overridden"),
+            "{name}: {}",
+            stderr(&refused)
+        );
+        assert_eq!(f.lib(), ThreeWay::root_lib(), "{name}");
+        let metadata = f.metadata();
+        assert_eq!(metadata["outcome"]["review"], "pending", "{name}");
+        assert_ne!(metadata["outcome"]["application"], "applied", "{name}");
+        assert!(metadata["coherence"]["overridden"].is_null(), "{name}");
+    }
+}

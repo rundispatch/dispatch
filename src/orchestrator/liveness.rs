@@ -24,11 +24,22 @@
 //! UNOBSERVED`): their liveness is `Unknown` for good, so their Work never
 //! reads "agent running" and no end of their sessions is ever recorded. No
 //! process is guessed at: Cursor's lingering `worker-server` is not the agent.
+//!
+//! A Claude Code subagent's run that stops while a shell it started still
+//! runs keeps its worktree's agent lock for good (2.1.335): its session also
+//! ends once Claude Code itself lists it as no longer running, as each
+//! `Stop` and `SubagentStop` of its parent session lists the session's
+//! running tasks. The hooks leave those lists here (`mark_tasks`).
 
-use std::{path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use super::{attach::end_session, persist_event};
 use crate::{
@@ -40,7 +51,7 @@ use crate::{
         claude::{self, Liveness, Lock},
         hermes,
     },
-    state::State,
+    state::{State, write_atomically},
 };
 
 /// One owner tick for `root`, with the runs the owner loaded: reads each
@@ -159,20 +170,189 @@ fn observe_run(state: &State, root: &Path, run: &RunRecord) -> Result<()> {
 /// its parent session, which every subagent of that session shares, so no
 /// process is ever recorded for it. A session whose run started under the
 /// lock ends once the lock goes, or once its process is gone (the parent
-/// exited), whether or not its stop came. A run that started without it, as
-/// a resumed run does, ends at its stop (`freeze_at_stop`), or here when no
-/// lock is held and that stop could not end it; a lock left behind by a
-/// parent gone is not its own.
+/// exited), whether or not its stop came, or once it stopped and Claude Code
+/// lists it as no longer running (`not_running`). A run that started without
+/// it, as a resumed run does, ends at its stop (`freeze_at_stop`), or here
+/// when no lock is held and that stop could not end it; a lock left behind by
+/// a parent gone is not its own.
 fn observe_subagent(state: &State, run: &RunRecord, lock: Option<Lock>) -> Result<()> {
     let locked = |s: &RuntimeSession| s.subagent.as_ref().is_some_and(|s| s.locked);
     let stopped = |s: &RuntimeSession| s.subagent.as_ref().is_some_and(|s| s.stopped_at.is_some());
     match lock {
         Some(lock) => match claude::liveness(&lock) {
             Liveness::Gone => end_sessions(state, run, locked, "process_gone"),
-            Liveness::Running | Liveness::Unknown => Ok(()),
+            Liveness::Running | Liveness::Unknown => {
+                end_not_running(state, run, |s| locked(s) && stopped(s))
+            }
         },
         None => end_sessions(state, run, |s| locked(s) || stopped(s), "lock_released"),
     }
+}
+
+/// Under the state root: the running tasks (`background_tasks`) that the
+/// `Stop` and `SubagentStop` payloads of a Claude Code session list, left by
+/// its hooks. `<session>.<agent id>.json` is the list that subagent's own
+/// latest stop gave, and `<session>.json` the newest any payload of that
+/// session gave since one of its subagents stopped.
+const TASKS: &str = "tasks";
+
+/// Why a subagent's session ended once Claude Code listed it as no longer
+/// running.
+const NOT_RUNNING: &str = "not_running";
+
+/// A task a payload lists as running: a subagent, by its agent id, a shell,
+/// or another kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Task {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// The running tasks of one payload, as its hook read them: its event, its
+/// `agent_id`, if any, and when the hook started.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Listed {
+    pub at: DateTime<Utc>,
+    pub event: String,
+    pub agent: Option<String>,
+    pub tasks: Vec<Task>,
+}
+
+/// Where the newest list of `session` is kept, or, for `agent`, the list
+/// its own latest stop gave. Neither ID can hold a `.`.
+fn listed_at(state: &State, session: &str, agent: Option<&str>) -> PathBuf {
+    let name = match agent {
+        Some(agent) => format!("{session}.{agent}.json"),
+        None => format!("{session}.json"),
+    };
+    state.root.join(TASKS).join(name)
+}
+
+/// The hook's side, for a payload of `session`, a Claude Code session ID,
+/// that lists running tasks (`listed`: `None` without a list, as 2.1.296
+/// sends it, or with one past what Dispatch reads). The own stop of
+/// `subagent`, in its own worktree, keeps its list for it, and it is the
+/// session's newest; one without a list keeps nothing for it. Any other
+/// payload's list is the newest of a session one of whose subagents
+/// stopped, and is not read otherwise.
+pub(crate) fn mark_tasks(
+    state: &State,
+    session: &str,
+    subagent: Option<&str>,
+    listed: impl FnOnce() -> Option<Listed>,
+) -> Result<()> {
+    let newest = listed_at(state, session, None);
+    let Some(agent) = subagent else {
+        return match newest.exists().then(listed).flatten() {
+            Some(listed) => write_atomically(&newest, &serde_json::to_vec(&listed)?),
+            None => Ok(()),
+        };
+    };
+    let own = listed_at(state, session, Some(agent));
+    let Some(listed) = listed() else {
+        return match fs::remove_file(&own) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    // Lists no stop has written for a day are of sessions long over.
+    let entries = fs::read_dir(state.root.join(TASKS));
+    for entry in entries.into_iter().flatten().flatten() {
+        let modified = entry.metadata().and_then(|m| m.modified());
+        if modified.is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 24 * 60 * 60)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let bytes = serde_json::to_vec(&listed)?;
+    write_atomically(&own, &bytes)?;
+    write_atomically(&newest, &bytes)
+}
+
+/// Whether Claude Code lists `agent`, a subagent of `session`, as no longer
+/// running: a payload of that session later than the agent's own latest
+/// stop lists neither the agent nor any task that stop listed, but another
+/// subagent. What that stop listed and that payload, if so.
+fn not_running(state: &State, session: &str, agent: &str) -> Option<(Listed, Listed)> {
+    let read =
+        |path: PathBuf| -> Option<Listed> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
+    let stop = read(listed_at(state, session, Some(agent)))?;
+    let later = read(listed_at(state, session, None))?;
+    let runs =
+        |task: &Task| task.id == agent || (task.kind != "subagent" && stop.tasks.contains(task));
+    (later.at > stop.at && !later.tasks.iter().any(runs)).then_some((stop, later))
+}
+
+/// `not_running` for the subagent of `session`, one of `sessions`, with
+/// where its stop's list is kept. Its parent session is the one a session
+/// of that subagent recorded: discovery's records none.
+fn reported(
+    state: &State,
+    session: &RuntimeSession,
+    sessions: &[RuntimeSession],
+) -> Option<(PathBuf, Listed, Listed)> {
+    let agent = &session.subagent.as_ref()?.agent_id;
+    let parent = sessions
+        .iter()
+        .filter_map(|s| s.subagent.as_ref().filter(|s| &s.agent_id == agent))
+        .find_map(|s| s.parent_session.as_deref())?;
+    let (stop, later) = not_running(state, parent, agent)?;
+    Some((listed_at(state, parent, Some(agent)), stop, later))
+}
+
+/// End each open session of `run` that `waits` once Claude Code lists its
+/// subagent as no longer running (`reported`), judged again under the run's
+/// lock, with what its stop and that later payload listed; that stop's list
+/// is then let go. A run busy now is left for the next tick.
+fn end_not_running(
+    state: &State,
+    run: &RunRecord,
+    waits: impl Fn(&RuntimeSession) -> bool,
+) -> Result<()> {
+    let ends = |session: &RuntimeSession, sessions: &[RuntimeSession]| {
+        (session.ended_at.is_none() && waits(session))
+            .then(|| reported(state, session, sessions))
+            .flatten()
+    };
+    let sessions = run.attachment.as_ref().map_or(&[][..], |a| &a.sessions[..]);
+    if !sessions.iter().any(|s| ends(s, sessions).is_some()) {
+        return Ok(());
+    }
+    let Ok(_lock) = OperationLock::acquire(
+        &state.run_dir(&run.id).join(".operation.lock"),
+        "attached work is busy",
+    ) else {
+        return Ok(());
+    };
+    let mut run = state.load_run(&run.id)?;
+    let Some(attachment) = run.attachment.as_mut() else {
+        return Ok(());
+    };
+    let sessions = attachment.sessions.clone();
+    let mut ended = Vec::new();
+    for session in &mut attachment.sessions {
+        let Some((kept, stop, later)) = ends(session, &sessions) else {
+            continue;
+        };
+        session.ended_at = Some(Utc::now());
+        session.end_reason = Some(NOT_RUNNING.into());
+        let payload = serde_json::json!({
+            "provider": session.provider, "session_id": session.session_id,
+            "reason": NOT_RUNNING, "stop": stop, "later": later,
+        });
+        ended.push((kept, payload));
+    }
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let mut db = Database::open(state.db_path())?;
+    db.sync_run(&run)?;
+    for (kept, payload) in ended {
+        let kind = "runtime.session_ended";
+        super::inbox::record(state, &db, &mut run, kind, Utc::now(), payload)?;
+        let _ = fs::remove_file(kept);
+    }
+    Ok(())
 }
 
 /// A removed workspace has no lock left: only the recorded process is
@@ -198,9 +378,11 @@ fn follow_removed(state: &State, run: &RunRecord) -> Result<()> {
 /// lock, for a worktree Claude Code or Hermes made in the project at `root`:
 /// the lock names a process that no longer runs (a closed terminal leaves
 /// the lock behind), or there is no lock, as the runtime releases it when it
-/// exits. Either way, the process Dispatch recorded as the agent must not
-/// run either. Anything that cannot be told, including a worktree no
-/// runtime made, which has no lock to judge by, is not gone.
+/// exits. A subagent's agent lock also stops counting once its latest
+/// session ended as Claude Code listed it no longer running: Claude Code
+/// kept that lock. Either way, the process Dispatch recorded as the agent
+/// must not run either. Anything that cannot be told, including a worktree
+/// no runtime made, which has no lock to judge by, is not gone.
 pub(crate) fn session_process_gone(root: &Path, run: &RunRecord) -> bool {
     let Some(attachment) = run.attachment.as_ref() else {
         return false;
@@ -212,11 +394,14 @@ pub(crate) fn session_process_gone(root: &Path, run: &RunRecord) -> bool {
     let workspace = attachment.workspace.as_path();
     let signals = claude::worktree_signals(workspace);
     let lock_gone = if claude::made_by_claude(root, workspace, &signals) {
+        let done = || {
+            let last = attachment.sessions.last();
+            last.and_then(|s| s.end_reason.as_deref()) == Some(NOT_RUNNING)
+        };
         match &signals.lock {
             None => true,
-            Some(lock @ (Lock::Session { .. } | Lock::Agent { .. })) => {
-                claude::liveness(lock) == Liveness::Gone
-            }
+            Some(lock @ Lock::Session { .. }) => claude::liveness(lock) == Liveness::Gone,
+            Some(lock @ Lock::Agent { .. }) => claude::liveness(lock) == Liveness::Gone || done(),
             Some(Lock::Other(_)) => false,
         }
     } else if hermes::made(root, workspace) {
@@ -794,6 +979,67 @@ mod tests {
         record_session_start(&p.state, &p.run_id, session, wait).unwrap();
         observe(&p.state, &p.root, &runs).unwrap();
         assert_eq!(p.sessions(), [("p_agent-a1".into(), None)]);
+    }
+
+    /// Claude Code lists a stopped subagent as no longer running only in a
+    /// list of its parent session later than its own stop's, holding neither
+    /// it nor any task its stop listed but another subagent. A list of a
+    /// session none of whose subagents stopped is not kept, and a stop
+    /// without a list keeps nothing.
+    #[test]
+    fn a_later_list_without_the_subagent_or_its_stops_tasks_says_it_is_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::discover(Some(temp.path().join("state"))).unwrap();
+        let task = |id: &str, kind: &str| Task {
+            id: id.into(),
+            kind: kind.into(),
+        };
+        let at = Utc::now();
+        let listed = |seconds: i64, tasks: Vec<Task>| {
+            let at = at + Duration::seconds(seconds);
+            move || {
+                let event = "Stop".into();
+                Some(Listed {
+                    at,
+                    event,
+                    agent: None,
+                    tasks,
+                })
+            }
+        };
+        mark_tasks(&state, "p", None, listed(0, vec![])).unwrap();
+        assert!(!listed_at(&state, "p", None).exists());
+
+        let others = [
+            task("b", "subagent"),
+            task("x", "shell"),
+            task("m", "monitor"),
+        ];
+        let stop = [vec![task("a", "subagent")], others.to_vec()].concat();
+        mark_tasks(&state, "p", Some("a"), listed(1, stop)).unwrap();
+        assert!(not_running(&state, "p", "a").is_none(), "its own stop");
+        for (tasks, done) in [
+            (vec![task("a", "subagent")], false),
+            (vec![task("x", "shell")], false),
+            (vec![task("m", "monitor")], false),
+            (vec![task("b", "subagent"), task("y", "shell")], true),
+            (vec![], true),
+        ] {
+            mark_tasks(&state, "p", None, listed(2, tasks.clone())).unwrap();
+            assert_eq!(not_running(&state, "p", "a").is_some(), done, "{tasks:?}");
+        }
+        // A hook that started before the stop's.
+        mark_tasks(&state, "p", None, listed(0, vec![])).unwrap();
+        assert!(not_running(&state, "p", "a").is_none());
+        mark_tasks(&state, "q", None, listed(2, vec![])).unwrap();
+        assert!(not_running(&state, "p", "a").is_none(), "another session");
+
+        mark_tasks(&state, "p", None, listed(2, vec![])).unwrap();
+        mark_tasks(&state, "p", Some("a"), || None).unwrap();
+        assert!(
+            not_running(&state, "p", "a").is_none(),
+            "a stop without a list"
+        );
     }
 
     const HERMES: &str = ".worktrees/hermes-0a1b2c3d";

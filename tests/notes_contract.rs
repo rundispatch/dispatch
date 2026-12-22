@@ -106,6 +106,7 @@ fn participant(run_id: &str) -> Participant {
         run_id: run_id.into(),
         delta_sha256: format!("sha-of-{run_id}"),
         analysis: Analysis::Analyzed,
+        names: None,
         unresolved: 0,
     }
 }

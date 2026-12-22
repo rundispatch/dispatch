@@ -384,34 +384,48 @@ pub enum AcceptGate {
 }
 
 /// Whether a human may override `validity`: a REFRESH whose every reason
-/// comes from the file and symbol analysis. STOP (already applied), a patch
-/// that no longer applies, and a check that failed on the merged tree are
-/// facts no human judgment can change.
+/// comes from the file and symbol analysis, at least one of them more than a
+/// weak fact, whether Δ merged 3-way from S0 or not. STOP (already applied), a
+/// patch that no longer applies, and a check that failed on the merged tree
+/// are facts no human judgment can change.
 pub fn overridable(validity: &Validity) -> bool {
     validity.decision == Decision::Refresh
-        && !validity.reasons.is_empty()
+        && validity
+            .reasons
+            .iter()
+            .any(|reason| !is_weak(reason) && reason.code != ReasonCode::MergedThreeWay)
         && validity.reasons.iter().all(|reason| {
             matches!(
                 reason.code,
                 ReasonCode::FactBroken
                     | ReasonCode::FactMissing
                     | ReasonCode::MentionChanged
+                    | ReasonCode::FileChanged
                     | ReasonCode::SameSymbolEdited
                     | ReasonCode::AnalysisUncertain
+                    | ReasonCode::MergedThreeWay
             ) && !integration::is_integration_reason(reason)
         })
 }
 
+/// Whether `reason` is a weak fact that changed: a file the work edits without
+/// symbol support, or one it only mentions. Alone such reasons leave CONTINUE,
+/// for the merged checks to decide at accept.
+pub(crate) fn is_weak(reason: &Reason) -> bool {
+    matches!(
+        reason.code,
+        ReasonCode::MentionChanged | ReasonCode::FileChanged
+    )
+}
+
 /// Whether `validity` is a CONTINUE that the merged checks decide at accept:
-/// one carrying weak mentions that changed, or Δ merged 3-way from S0.
+/// one carrying weak facts that changed, or Δ merged 3-way from S0.
 pub fn rests_on_merged_checks(validity: &Validity) -> bool {
     validity.decision == Decision::Continue
-        && validity.reasons.iter().any(|reason| {
-            matches!(
-                reason.code,
-                ReasonCode::MentionChanged | ReasonCode::MergedThreeWay
-            )
-        })
+        && validity
+            .reasons
+            .iter()
+            .any(|reason| is_weak(reason) || reason.code == ReasonCode::MergedThreeWay)
 }
 
 /// Such a CONTINUE when the merged checks cannot run: REFRESH, saying why first.
@@ -426,7 +440,23 @@ fn cannot_rest_on_merged_checks(validity: &mut Validity, why: impl fmt::Display)
             detail: format!("merged checks cannot run — {why}"),
         },
     );
-    validity.reasons.truncate(MAX_REASONS);
+    bound(&mut validity.reasons);
+}
+
+/// Cut `reasons` to `MAX_REASONS` from the end, keeping what decides how the
+/// verdict ends however many analysis reasons come before it: what the merged
+/// checks found, and the 3-way marker that says how Δ lands.
+pub(crate) fn bound(reasons: &mut Vec<Reason>) {
+    while reasons.len() > MAX_REASONS {
+        let last = reasons
+            .iter()
+            .rposition(|reason| {
+                !integration::is_integration_reason(reason)
+                    && reason.code != ReasonCode::MergedThreeWay
+            })
+            .unwrap_or(MAX_REASONS);
+        reasons.remove(last);
+    }
 }
 
 /// The run's directory, which holds its frozen configuration: where its first
@@ -500,13 +530,19 @@ pub(crate) fn gate(
     }
     if despite_refresh && overridable(&validity) {
         // The override sets aside the analysis, never the checks: they must
-        // run on the merged tree and pass.
+        // run on the merged tree and pass. Δ merged 3-way lands only as the
+        // tree they passed on, so the marker goes with them.
         let (verified, checks) = block_on(integration::verify_integration(
             run,
             candidate_label,
             Validity {
                 decision: Decision::Continue,
-                reasons: Vec::new(),
+                reasons: validity
+                    .reasons
+                    .iter()
+                    .filter(|reason| reason.code == ReasonCode::MergedThreeWay)
+                    .cloned()
+                    .collect(),
                 ..validity.clone()
             },
             run_dir,
@@ -519,20 +555,25 @@ pub(crate) fn gate(
                 checks,
             },
             (Decision::Continue, checks) => {
-                validity.reasons.push(Reason {
+                validity.reasons.insert(0, Reason {
                     code: ReasonCode::AnalysisUncertain,
                     fact_id: None,
                     path: None,
                     detail: "an override needs checks.verify to run and pass on the merged tree, and none ran".into(),
                 });
+                bound(&mut validity.reasons);
                 AcceptGate::Blocked {
                     validity,
                     checks: Some(checks),
                 }
             }
             (_, checks) => {
-                validity.reasons.extend(verified.reasons);
-                validity.reasons.truncate(MAX_REASONS);
+                for reason in verified.reasons {
+                    if !validity.reasons.contains(&reason) {
+                        validity.reasons.push(reason);
+                    }
+                }
+                bound(&mut validity.reasons);
                 AcceptGate::Blocked {
                     validity,
                     checks: Some(checks),
@@ -573,7 +614,8 @@ fn block_on<T: Send>(future: impl Future<Output = T> + Send) -> Result<T> {
 /// conflict, a patch that already reverses cleanly is present in the source,
 /// and a patch that does not apply cleanly needs a refresh. Only when L0
 /// continues and the world moved does L1 check the symbols and files the patch
-/// assumes. A broken weak mention stays CONTINUE pending merged checks; strong
+/// assumes. A broken weak fact (a file the work edits without symbol support,
+/// or one it only mentions) stays CONTINUE pending merged checks; strong
 /// failures require REFRESH.
 pub fn evaluate(world: &WorldObservation, work: &WorkView) -> Result<Validity> {
     evaluate_with(world, work, &facts::Memo::default())
@@ -613,16 +655,12 @@ fn assess(
                 // every declaration Δ edits would read as edited by both.
                 let (mut found, level) = facts::check(work, world, memo)?;
                 analysis = level;
-                let decision = if found
-                    .iter()
-                    .all(|reason| reason.code == ReasonCode::MentionChanged)
-                {
+                let decision = if found.iter().all(is_weak) {
                     Decision::Continue
                 } else {
                     Decision::Refresh
                 };
                 if merged {
-                    found.truncate(MAX_REASONS - 1);
                     found.push(Reason {
                         code: ReasonCode::MergedThreeWay,
                         fact_id: None,
@@ -649,7 +687,7 @@ fn assess(
             }
         }
     };
-    reasons.truncate(MAX_REASONS);
+    bound(&mut reasons);
     let validity = Validity {
         decision,
         evaluated_at: Utc::now(),
@@ -1600,6 +1638,158 @@ mod tests {
         // A spawned task runs on a worker, where `block_in_place` is allowed.
         let spawned = multi.block_on(async { tokio::spawn(async { block_on(async { 4 }) }).await });
         assert_eq!(spawned.unwrap().unwrap(), 4);
+    }
+
+    fn reason(code: ReasonCode, detail: &str) -> Reason {
+        Reason {
+            code,
+            fact_id: None,
+            path: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// A REFRESH from the analysis may be overridden, Δ merged 3-way or not,
+    /// edited files among its reasons or not; weak reasons and the marker
+    /// alone are no refusal of the analysis, and what the checks found never
+    /// is.
+    #[test]
+    fn only_a_refresh_of_the_analysis_is_overridable() {
+        use ReasonCode::*;
+        let refresh = |codes: &[ReasonCode]| Validity {
+            decision: Decision::Refresh,
+            evaluated_at: Utc::now(),
+            world_digest: String::new(),
+            world_changed: true,
+            changed_files: 1,
+            reasons: codes.iter().map(|code| reason(*code, "x")).collect(),
+            analysis: AnalysisLevel::Symbols,
+        };
+        for codes in [
+            &[FactBroken][..],
+            &[FactBroken, MergedThreeWay],
+            &[FactBroken, FileChanged],
+            &[
+                SameSymbolEdited,
+                FileChanged,
+                MentionChanged,
+                MergedThreeWay,
+            ],
+        ] {
+            assert!(overridable(&refresh(codes)), "{codes:?}");
+        }
+        for codes in [
+            &[][..],
+            &[MergedThreeWay],
+            &[FileChanged, MergedThreeWay],
+            &[MentionChanged],
+            &[FactBroken, PatchConflict],
+            &[FactBroken, IntegrationCheckFailed],
+            &[AlreadyApplied],
+        ] {
+            assert!(!overridable(&refresh(codes)), "{codes:?}");
+        }
+        let mut could_not_run = refresh(&[FactBroken]);
+        could_not_run.reasons.push(reason(
+            AnalysisUncertain,
+            "integration checks could not run: no workspace",
+        ));
+        assert!(!overridable(&could_not_run));
+        assert!(!overridable(&Validity {
+            decision: Decision::Stop,
+            ..refresh(&[FactBroken])
+        }));
+    }
+
+    /// The bound drops analysis reasons from the end, never what the merged
+    /// checks found or the 3-way marker, wherever they are.
+    #[test]
+    fn the_reason_bound_keeps_what_the_checks_found_and_the_marker() {
+        let mut reasons = vec![reason(
+            ReasonCode::AnalysisUncertain,
+            "merged checks cannot run — x",
+        )];
+        reasons.extend((0..MAX_REASONS).map(|_| reason(ReasonCode::FileChanged, "edited file")));
+        reasons.push(reason(ReasonCode::MergedThreeWay, "applied 3-way from S0"));
+        reasons.push(reason(
+            ReasonCode::IntegrationCheckFailed,
+            "check `x` failed",
+        ));
+        reasons.push(reason(
+            ReasonCode::AnalysisUncertain,
+            "integration checks could not run: y",
+        ));
+        bound(&mut reasons);
+        let codes: Vec<ReasonCode> = reasons.iter().map(|reason| reason.code).collect();
+        assert_eq!(codes.len(), MAX_REASONS);
+        assert_eq!(codes[0], ReasonCode::AnalysisUncertain);
+        assert_eq!(
+            codes[MAX_REASONS - 3..],
+            [
+                ReasonCode::MergedThreeWay,
+                ReasonCode::IntegrationCheckFailed,
+                ReasonCode::AnalysisUncertain
+            ]
+        );
+        assert!(
+            codes[1..MAX_REASONS - 3]
+                .iter()
+                .all(|c| *c == ReasonCode::FileChanged)
+        );
+    }
+
+    /// A check the executor could not run is something the merged checks
+    /// found, as a failure is: the bound keeps it behind any number of weak
+    /// reasons, no override sets it aside, and what `check` shows keeps the
+    /// REFRESH that rests on it while the world is as it was.
+    #[test]
+    fn a_check_that_could_not_run_is_what_the_merged_checks_found() {
+        let logs = TempDir::new().unwrap();
+        let not_run = crate::CheckResult {
+            name: "verify 1".into(),
+            phase: crate::CheckPhase::Verify,
+            command: "cargo test".into(),
+            status: crate::CheckStatus::NotRun,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_path: logs.path().join("out.log"),
+            stderr_path: logs.path().join("err.log"),
+        };
+        let [could_not_run] = &integration::failure_reasons(&[not_run])[..] else {
+            panic!("one reason per check that did not pass");
+        };
+        assert!(
+            integration::is_integration_reason(could_not_run),
+            "{could_not_run:?}"
+        );
+
+        let mut reasons: Vec<Reason> = (0..MAX_REASONS)
+            .map(|_| reason(ReasonCode::FileChanged, "edited file"))
+            .collect();
+        reasons.push(could_not_run.clone());
+        bound(&mut reasons);
+        assert_eq!(reasons.len(), MAX_REASONS);
+        assert_eq!(reasons.last(), Some(could_not_run));
+
+        let fixture = Fixture::new(true, &base_files());
+        let mut run = fixture.run(fixture.patch(PATCH_A));
+        fixture.write("b.txt", "b edited\n");
+        let live = evaluate_run(&run, "A", None).unwrap();
+        assert_eq!(live.decision, Decision::Continue);
+        let stored = Validity {
+            decision: Decision::Refresh,
+            reasons: vec![reason(ReasonCode::FactBroken, "x"), could_not_run.clone()],
+            ..live
+        };
+        assert!(!overridable(&stored));
+        run.coherence = Some(CoherenceRecord {
+            version: 1,
+            refreshed_from: None,
+            validity: Some(stored.clone()),
+            first_invalid_at: None,
+            overridden: None,
+        });
+        assert_eq!(shown_validity(&run, "A", None).unwrap(), stored);
     }
 
     #[test]

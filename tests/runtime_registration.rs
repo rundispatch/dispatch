@@ -611,9 +611,11 @@ fn a_repeated_session_start_while_pending_lands_on_the_one_work() {
 }
 
 /// Claude Code reports a worktree session's end from the main checkout. Arriving
-/// while the registration is pending, the end is left for the owner, which
-/// publishes the registration first, matched by session, for the hook, then
-/// records the end on it.
+/// while the registration is pending, the end is left for the owner. Its fast
+/// pass, which records the end, publishes the registration first, matched by
+/// session, as the hook would ("hook"), unless the tick, on its own thread,
+/// published it a moment before ("owner"). Either way it is the same Work,
+/// and the end is recorded on it.
 #[test]
 fn a_session_end_from_the_checkout_while_pending_publishes_then_records_it() {
     let mut p = Project::new();
@@ -630,7 +632,13 @@ fn a_session_end_from_the_checkout_while_pending_publishes_then_records_it() {
     p.owner("recorded the end", |p| {
         p.recorded(&id) == 1 && p.events(&id, "runtime.session_ended").len() == 1
     });
-    let run = published_once(&p, &id, "hook");
+    // Both publish through `registration::settle`, under the workspace's
+    // lock, so the first does and the other finds it done: `via` names which.
+    let created = p.events(&id, "attach.created");
+    let via = created.first().and_then(|event| event["via"].as_str());
+    let via = via.unwrap_or_default().to_owned();
+    assert!(["hook", "owner"].contains(&via.as_str()), "{created:?}");
+    let run = published_once(&p, &id, &via);
     assert_eq!(
         run["attachment"]["sessions"][0]["end_reason"],
         "prompt_input_exit"

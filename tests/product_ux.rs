@@ -216,8 +216,20 @@ fn latest_project_diff_accept_reject_and_explain_need_no_run_id() -> anyhow::Res
         .assert()
         .success()
         .stdout(predicates::str::contains("Chosen explicitly with --agent"));
+    // Off a terminal, accept without an ID or a digest decides nothing: it
+    // names the result and the digest that lands it, still with no ID.
+    let preview = base().arg("accept").assert().failure();
+    let said = String::from_utf8_lossy(&preview.get_output().stderr).into_owned();
+    let command = format!("dispatch accept {id} --expect ");
+    let digest = said
+        .split(&command)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"))
+        .trim()
+        .to_owned();
+    assert!(!source.join("agent-work.txt").exists());
     base()
-        .arg("accept")
+        .args(["accept", "--expect", &digest])
         .assert()
         .success()
         .stdout(predicates::str::contains("Applied Candidate"))

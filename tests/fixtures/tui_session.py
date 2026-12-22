@@ -30,9 +30,9 @@ position=0
 
 def pump(seconds=.1):
     global transcript,clean
-    end=time.time()+seconds
-    while time.time()<end:
-        if select.select([master],[],[],max(0,end-time.time()))[0]:
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        if select.select([master],[],[],max(0,end-time.monotonic()))[0]:
             try: chunk=os.read(master,65536)
             except BlockingIOError: continue
             transcript+=chunk
@@ -42,12 +42,13 @@ def pump(seconds=.1):
 
 # Longest wait for any expected screen or state. Waits return as soon as the
 # condition holds, so a generous limit only matters on a slow machine; set
-# DISPATCH_TEST_WAIT_SECS to change it.
+# DISPATCH_TEST_WAIT_SECS to change it. Every deadline is on time.monotonic(),
+# which does not count time the machine sleeps.
 WAIT=float(os.environ.get('DISPATCH_TEST_WAIT_SECS','300'))
 def wait(word,timeout=WAIT):
     global position
-    end=time.time()+timeout
-    while time.time()<end:
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
         pump()
         index=clean.find(word,position)
         if index>=0:
@@ -94,6 +95,15 @@ try:
         send(b'Add tests in src/lib.rs\r');wait('[y/N]');send(b'y\r')
         wait('Auto-apply skipped: no checks configured');wait('Leave pending')
         send(b'n\r');wait('accomplish?');send(b'\x04')
+    elif scenario=='auto_apply_held':
+        send(b'\x1b[Z');wait('auto-apply on')
+        send(b'Add tests in src/lib.rs\r');wait('[y/N]');send(b'y\r')
+        # The verdict, then the notice that it is held, each with the edited
+        # file's reason; redrawn rows keep only the cells that changed, so the
+        # notice's first words may not be whole in the transcript.
+        wait('edited file notes.md changed since the work started');wait('edited file notes.md changed since the work started')
+        wait('Leave pending');assert 'Auto-apply blocked' not in clean,clean[-3000:]
+        send(b'n\r');wait('accomplish?');send(b'\x04')
     else:
         if scenario=='natural': send(b"Let's adjust the size of the bouncing ball to make it twice as big.\r")
         elif scenario=='plain': send(b'Add tests in src/lib.rs\n')
@@ -107,14 +117,14 @@ try:
             wait('elapsed');activity_start=len(transcript)
             # The indicator must move; a loaded machine may draw frames slowly.
             frames=lambda: sum(c.encode() in transcript[activity_start:] for c in '◐◓◑◒')
-            end=time.time()+WAIT
-            while frames()<2 and time.time()<end: pump(.2)
+            end=time.monotonic()+WAIT
+            while frames()<2 and time.monotonic()<end: pump(.2)
             assert frames()>=2, 'activity indicator did not update'
             resize(38,16);resize(100,28)
         if scenario in ('cancel','active-eof','hangup'):
-            end=time.time()+WAIT
+            end=time.monotonic()+WAIT
             while not os.path.exists(os.path.join(os.path.dirname(state),'invocations')):
-                if time.time()>=end: raise AssertionError('the agent never started\n'+clean[-3000:])
+                if time.monotonic()>=end: raise AssertionError('the agent never started\n'+clean[-3000:])
                 pump()
             if scenario=='active-eof':send(b'\x04')
             elif scenario=='hangup':os.kill(int(open(os.path.join(state,'pty-'+str(pid)+'-child')).read()),signal.SIGHUP)
@@ -132,8 +142,8 @@ try:
             if scenario=='drift': open(os.path.join(source,'src','lib.rs'),'w').write('// user edit\n')  # conflicts with the delivered change; unrelated edits no longer block
             send(b'A\n' if scenario=='plain' else b'r\r' if scenario in ('reject','recovery','concurrent','natural') else b'a\r')
             wait('accomplish?');send(b'\x04')
-    end=time.time()+WAIT
-    while time.time()<end:
+    end=time.monotonic()+WAIT
+    while time.monotonic()<end:
         pump()
         done,status=os.waitpid(pid,os.WNOHANG)
         if done:break
@@ -168,6 +178,14 @@ try:
         elif scenario=='drift':assert run['outcome']['application']=='blocked_by_source_drift'
         elif scenario in ('reject','recovery','concurrent','natural'):assert run['outcome']['review']=='rejected'
         elif scenario=='auto_apply_skipped':assert run['outcome']['application']=='not_applied'
+        elif scenario=='auto_apply_held':
+            assert run['outcome']['application']=='held_for_review',diagnosis(run)
+            assert run['outcome']['review']=='pending'
+            with sqlite3.connect(os.path.join(state,'dispatch.db')) as db:
+                held=db.execute("select payload_json from events where run_id=? and event_type='auto_apply.blocked'",(run['id'],)).fetchall()
+            assert [json.loads(p)['reason'] for (p,) in held]==['file_changed_requires_review'],held
+            notes=open(os.path.join(source,'notes.md')).read()
+            assert 'line 19, edited' in notes and 'line 2, edited' not in notes,notes
         elif scenario=='auto_apply_goal':
             assert run['outcome']['application']=='applied'
             assert run['outcome']['applied_by']=='auto_apply'

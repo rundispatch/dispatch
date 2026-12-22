@@ -73,6 +73,8 @@ pub struct Footprint {
     pub reads: BTreeSet<Target>,
     /// Keyed by path.
     pub text: BTreeMap<String, TextEdits>,
+    /// Names the added lines use that could bind (`facts::Derived::names`).
+    pub names: u32,
     /// Referenced names left unbound (ambiguous or too common).
     pub unresolved: u32,
     /// Supported files whose post-image does not parse cleanly.
@@ -99,6 +101,7 @@ pub fn footprint(work: &WorkView, memo: &facts::Memo) -> Result<Footprint> {
     let derived = memo.derive(work, &patch)?;
     let changed: BTreeMap<String, DeltaStatus> = facts::changed_paths(&patch).into_iter().collect();
     let mut found = Footprint {
+        names: derived.names,
         unresolved: derived.unbound,
         unparsed: derived.unparsed.clone(),
         ..Footprint::default()
@@ -418,6 +421,10 @@ pub struct Participant {
     pub run_id: String,
     pub delta_sha256: String,
     pub analysis: Analysis,
+    /// How many names its footprint tried to bind, `unresolved` of them in
+    /// vain; `None` in a view written before 0.6.1 counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<u32>,
     pub unresolved: u32,
 }
 
@@ -1229,6 +1236,7 @@ mod tests {
             run_id: id.into(),
             delta_sha256: String::new(),
             analysis,
+            names: None,
             unresolved: 0,
         };
         let projection = Projection {

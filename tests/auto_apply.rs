@@ -601,3 +601,204 @@ fn post_hoc_reject_after_auto_apply_does_not_revert_the_source() {
     assert_eq!(metadata["outcome"]["application"], "applied");
     assert!(fixture.source.join("delivered.txt").is_file());
 }
+
+/// A project owner (`dispatch serve`), killed and reaped on drop so that a
+/// failing assertion never leaves it running.
+struct Owner(std::process::Child);
+
+impl Owner {
+    fn start(root: &Path, state_dir: &Path) -> Self {
+        let child = Command::new(assert_cmd::cargo_bin!("dispatch"))
+            .arg("--state-dir")
+            .arg(state_dir)
+            .args(["serve", "--root"])
+            .arg(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "not met in 300 s");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// Twenty numbered lines, `edits` replacing some.
+fn doc(edits: &[(usize, &str)]) -> String {
+    (1..=20)
+        .map(|n| match edits.iter().find(|(at, _)| *at == n) {
+            Some((_, line)) => format!("{line}\n"),
+            None => format!("line {n}\n"),
+        })
+        .collect()
+}
+
+/// Attached Work with the integrate capability (`attach --auto-apply`) in a
+/// worktree `name` of `root`, writing `edits` and finished.
+fn integrated(root: &Path, state_dir: &Path, name: &str, edits: &[(&str, &str)]) -> String {
+    let workspace = root.with_file_name(name);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            name,
+            workspace.to_str().unwrap(),
+        ],
+    );
+    let attached = cargo_bin_cmd!("dispatch")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("attach")
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--root")
+        .arg(root)
+        .args(["--allow-unsafe-local", "--auto-apply"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let id = String::from_utf8(attached)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("ATTACHED "))
+        .expect("attach prints ATTACHED <id>")
+        .to_owned();
+    for (path, contents) in edits {
+        fs::write(workspace.join(path), contents).unwrap();
+    }
+    cargo_bin_cmd!("dispatch")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(["finish", &id])
+        .assert()
+        .success();
+    id
+}
+
+/// The persisted integrate capability, read by an owner that restarted:
+/// pending Work whose edited file changed underneath is held for a person,
+/// once and quietly, as an earlier block stays; Work without such a change
+/// still lands by itself, and a person's accept lands the held one.
+#[test]
+fn a_restarted_owner_holds_an_edited_file_that_changed_and_a_block_stays_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let (root, state_dir) = (base.join("root"), base.join("state"));
+    fs::create_dir_all(&root).unwrap();
+    for path in ["README.md", "conflict.md"] {
+        fs::write(root.join(path), doc(&[])).unwrap();
+    }
+    fs::write(
+        root.join("dispatch.yml"),
+        "checks:\n  verify: ['true']\ncoherence:\n  poll_secs: 1\n",
+    )
+    .unwrap();
+    git(&root, &["init", "--quiet"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "--quiet", "-m", "initial"]);
+    let land = |path: &str, contents: &str| {
+        fs::write(root.join(path), contents).unwrap();
+        git(&root, &["commit", "--quiet", "-am", "someone else"]);
+    };
+    let application = |id: &str| metadata(&state_dir, id)["outcome"]["application"].clone();
+    let quiet = |id: &str| {
+        (
+            event_count(&state_dir, id, "auto_apply.blocked"),
+            event_count(&state_dir, id, "result.applied"),
+        )
+    };
+
+    // An earlier owner blocks a result whose patch no longer applies.
+    let blocked = integrated(
+        &root,
+        &state_dir,
+        "wb",
+        &[("conflict.md", &doc(&[(2, "the work's")]))],
+    );
+    land("conflict.md", &doc(&[(2, "the root's")]));
+    let owner = Owner::start(&root, &state_dir);
+    wait_until(|| application(&blocked) == "blocked_by_source_drift");
+    drop(owner);
+
+    // While no owner runs, one result edits a file the root also edits,
+    // lines apart, and one only adds a file.
+    let held = integrated(
+        &root,
+        &state_dir,
+        "wh",
+        &[("README.md", &doc(&[(2, "the work's")]))],
+    );
+    land("README.md", &doc(&[(19, "the root's")]));
+    let clean = integrated(&root, &state_dir, "wc", &[("added.md", "added\n")]);
+
+    let owner = Owner::start(&root, &state_dir);
+    wait_until(|| application(&clean) == "applied" && application(&held) == "held_for_review");
+    assert_eq!(quiet(&blocked), (1, 0));
+    assert_eq!(quiet(&held), (1, 0));
+    let payload = event_payload(&state_dir, &held, "auto_apply.blocked");
+    assert_eq!(payload["reason"], "file_changed_requires_review");
+    assert_eq!(payload["coherence"]["decision"], "continue");
+    assert_eq!(payload["coherence"]["reasons"][0]["code"], "file_changed");
+    assert_eq!(payload["coherence"]["analysis"], "integration");
+    assert_eq!(metadata(&state_dir, &held)["outcome"]["review"], "pending");
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        doc(&[(19, "the root's")])
+    );
+    drop(owner);
+
+    // Once more after a restart, while no person has decided: another
+    // result lands, so the owner's pass went by both and left them.
+    let owner = Owner::start(&root, &state_dir);
+    let another = integrated(&root, &state_dir, "wa", &[("another.md", "another\n")]);
+    wait_until(|| application(&another) == "applied");
+    assert_eq!(quiet(&blocked), (1, 0));
+    assert_eq!(quiet(&held), (1, 0));
+    assert_eq!(application(&held), "held_for_review");
+    drop(owner);
+
+    cargo_bin_cmd!("dispatch")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["accept", &held])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        doc(&[(2, "the work's"), (19, "the root's")])
+    );
+    let metadata = metadata(&state_dir, &held);
+    assert_eq!(metadata["outcome"]["application"], "applied");
+    assert_eq!(metadata["outcome"]["applied_by"], "human");
+    assert_eq!(metadata["outcome"]["review"], "accepted");
+}

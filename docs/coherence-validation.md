@@ -10,7 +10,7 @@ of the product. The technical reference is [coherence.md](coherence.md).
 | Claim | Status |
 |---|---|
 | A finished result is validated against the source as it is now, and a stale result is never applied | Shipped; `tests/coherence_accept.rs`, `tests/coherence_cli.rs` |
-| Verdicts carry reasons, including the old and new declaration for a broken symbol fact | Shipped for Rust and Python; file-level facts elsewhere |
+| Verdicts carry reasons, including the old and new declaration for a broken symbol fact | Shipped for Rust and Python; file-level facts elsewhere. Since 0.6.1 the two declarations are shown without comments, from just before where they first differ |
 | Zero false CONTINUE and zero false REFRESH on the fixture matrix | True for the 36 scenarios in `tests/coherence_matrix.rs`, each on a Git and a plain-directory source. This is agreement with the matrix's own labels on scenarios written for it, not precision on real work. On Dispatch's own builds, most verdicts the facts changed were false (see "Falsifier review, December 2026") |
 | Agents need no protocol; nothing is locked; no index | Shipped |
 | Watching runs as one local background process per project (`dispatch start`, stopped by `dispatch stop`). It keeps verdicts current and applies only attached Work allowed to integrate; it never launches, refreshes or discovers agents. Since 0.4.7 there is a background process, so "no daemon" is no longer claimed | Shipped; `tests/background.rs` |
@@ -18,11 +18,11 @@ of the product. The technical reference is [coherence.md](coherence.md).
 | Tokens, minutes or money saved | Not claimed. Only wall-clock time after the first invalid verdict is recorded, and it is not cost |
 | Works across languages | Not claimed. Symbol facts exist for `.rs` and `.py` only |
 | Scales to many concurrent tasks | Not observed |
-| Eligible results can be applied automatically under a session or invocation policy; the review stays not performed | Shipped; `tests/auto_apply.rs`, `tests/auto_apply_cli.rs` |
+| Eligible results can be applied automatically under a session or invocation policy; the review stays not performed | Shipped; `tests/auto_apply.rs`, `tests/auto_apply_cli.rs`. Since 0.6.1 a result with `file_changed` is held for a person on every automatic path, after an owner restart too, even with passing merged checks (`tests/auto_apply.rs`, `tests/auto_apply_cli.rs`, `tests/review_session.rs`) |
 | Two runs finishing against one source serialize on the source lock and the second is re-judged against the new world; an edit during integration checks is fenced and re-validated once | Shipped; `tests/auto_apply_concurrency.rs` |
 | Work done by an external agent in its own worktree is judged by the same coherence model as Dispatch-launched work; S0 is the Git merge base with full confidence, or a snapshot at attach with partial confidence | Shipped; `tests/attach_cli.rs`, `tests/attach_wrapped.rs`, `tests/attach_scenarios.rs`; real-agent attach with Claude Code (`claude-sonnet-5`) on 2026-09-22 (`248c09d`) |
 | A repo-scoped foreground loop re-evaluates foreign attached work when the root moves and applies eligible work through the same auto-apply path | Shipped; `tests/serve.rs`, `tests/attach_scenarios.rs` |
-| While a project is watched, Work not yet integrated is compared and interactions are reported: the same declaration or file, textual overlap, a contract one changes and the other uses, a file one changes and the other relies on. Advisory: no verdict changes and nothing is blocked. Since 0.5.0 the same facts also set a batch's order, a change before what uses it, and so which results land when the merged checks fail. They also decide which live agents are asked to catch up | Shipped in 0.4.8; exact to the declaration for Rust and Python, to the file elsewhere; `tests/interactions.rs` |
+| While a project is watched, Work not yet integrated is compared and interactions are reported: the same declaration or file, textual overlap, a contract one changes and the other uses, a file one changes and the other relies on. Advisory: an interaction changes no verdict and blocks nothing. The verdict on a file both edit comes from the facts, and since 0.6.1 a file without symbol support that a Work edits is a weak fact, so once the other Work lands, that verdict can be CONTINUE `file_changed`, for the merged checks to decide. Since 0.5.0 the same facts also set a batch's order, a change before what uses it, and so which results land when the merged checks fail. They also decide which live agents are asked to catch up | Shipped in 0.4.8; exact to the declaration for Rust and Python, to the file elsewhere; `tests/interactions.rs` |
 | How often a reported interaction is followed by an invalid verdict is measured locally | Shipped in 0.4.9; `tests/measurement_landing.rs`, `tests/measurement_queries.rs`. No results from real use are published, and "invalidated" is Dispatch's own later verdict, not a confirmed conflict |
 | Every eligible runtime session in a watched project ends registered, pending or told it is not tracked, with no half-created Work | Shipped in 0.4.10; `tests/runtime_registration.rs`, `tests/runtime_hooks.rs`; stress trial in `docs/plan-0.4.10.md` |
 | The B/A/C scenario holds with real agents: the interaction is reported, accepting B applies it, A is REFRESH with B's broken `validate` fact, C stays CONTINUE | Runner shipped in 0.4.14 (`scripts/harness-trial.sh`, results in `docs/harness-conformance.md`). Local trial on 2026-10-15 with Dispatch 0.4.14: pass for Claude Code 2.1.296, Codex 0.155.1 and Cursor Agent 2026.10.14 on attach, native and each one's own worktree mode. Hermes Agent 0.18.2 passed attach and native; its own worktree mode failed, because Hermes removes its worktree at session end and Dispatch does not recognize it. For Codex and Cursor worktrees, the session's end is not observable by design; the runner accepts that only where Dispatch declares it. Pass or fail against Dispatch's contract only; agents are never compared |
@@ -36,6 +36,9 @@ of the product. The technical reference is [coherence.md](coherence.md).
 | A Δ that no longer applies as it is, but merges 3-way from S0 without conflict, is CONTINUE `merged_three_way`, and lands only as the tree the merged checks passed on; an overlapping edit stays REFRESH | Shipped in 0.5.0; `tests/coherence_three_way.rs`, the `coherence::` and `source::` unit tests, on Git 2.39.5 (CI's Linux image) and macOS's Git. On 0.5.0's own build no landing needed it: no event carries `merged_three_way` and no `result.applied` a landed patch. That is read from the run events; no documented query counts it. Nothing is claimed about how often real work needs it |
 | An orchestrating agent connected through `dispatch mcp` reads the project's Work, waits on it and gets the landing proposal with the exact `dispatch accept` command; it launches native runs only of the agents the person's launch consent for the project names, while fewer of the project's native runs are running than that consent allows; no tool lands, accepts, rejects, closes, refreshes or retries | Shipped in 0.6.0; `tests/mcp.rs` (`no_tool_can_land_and_stdout_is_the_protocol_only`, the `start_` and `wait_` tests), the `consent::` unit tests, `tests/first_use.rs` for setup's steps. In the release's conformance trial (2026-12-02; [harness-conformance.md](harness-conformance.md), "MCP cells"), Claude Code 2.1.296, Codex 0.170.0 and Cursor Agent 2026.12.02 passed connect, start, wait and the proposal, each orchestrator driving two workers from task to proposal, and nothing landed. Hermes 0.23.2 could not orchestrate: its gateway started `dispatch mcp` outside the project |
 | An orchestrating session's messages reach a live Claude Code session or subagent once and verbatim under one label line, through the hooks that carry notes, and are recorded as messages, never as notes; Codex, Cursor and native runs are refused, since no hook carries messages to them | Shipped in 0.6.0; `tests/mcp.rs` (the `send_` tests), `tests/catchup.rs`, `tests/hook_delivery.rs`, the `inbox::` unit tests, and `tests/measurement_queries.rs` (`the_note_queries_count_no_message`). No documented query counts messages, and nothing is claimed about whether an agent acts on one. In the release's conformance trial ([harness-conformance.md](harness-conformance.md), "MCP cells"), a message was delivered once to a Claude Code 2.1.296 session, by its waiter, and once to a subagent, at its next tool call. To a Hermes 0.23.2 session, `send` accepted one as `next_turn`, and it was not delivered: it was recorded `message.expired` when the Work finished |
+| A file without symbol support that the Work edits is a weak fact: when it changed underneath, the verdict is CONTINUE `file_changed` and the merged checks decide at accept; when they cannot run, accept refuses and says why, and `--despite-refresh` cannot stand in for them. Strong file facts stay for a path new Rust or Python production code names and for a Rust or Python file whose baseline does not parse | Shipped in 0.6.1; `tests/coherence_matrix.rs` ("A file the work edits without symbol support"), the `coherence::facts` unit tests. Its cost: two disjoint edits of one file can contradict each other in ways the checks do not test, and Dispatch lands them when the patch applies and the checks pass. Nothing measures how often that happens. `docs/queries/file-changed.sql` counts how often the reason appeared in what landed, not whether landing it was wise |
+| Every landing records, in one transaction with the Work's applied state, the digest of Δ and of what landed, how it was let land and on which checks, and the source's tree before and after | Shipped in 0.6.1; `tests/batch_landing.rs`, `tests/coherence_accept.rs`, `tests/auto_apply_concurrency.rs`, `tests/measurement_queries.rs`. Git writes, and the other members of a batch, are outside that transaction |
+| Off a terminal, `dispatch accept` without an ID or `--expect` lands nothing: for one result it shows what would land and the command that lands it | Shipped in 0.6.1; `tests/coherence_accept.rs`, `tests/batch_landing.rs`. It prevents an accident only: a process that can type a command can also read the digest it needs |
 
 Every public statement must fit this table. When a row changes, change the
 README and the website in the same release.
@@ -85,7 +88,9 @@ review below had to rebuild both from the build logs.
   alone would have said. This is the direct measure of whether L1 earns its keep.
 - **Reason and analysis level.** Distribution of reason codes and of `symbols`,
   `files_only` and `integration`. The share of REFRESH from `FileFallback` facts
-  measures the cost of the language gap.
+  measures the cost of the language gap. Since 0.6.1 a file the Work edits without
+  symbol support gives `file_changed` instead, and `file-changed.sql` counts it per
+  landing.
 - **Integration check cost.** Wall-clock per L2 run and how often it flips a
   verdict. From 0.4.16, L2 runs in a warm check workspace per project under the
   source lock, and a tree with a recorded pass is not checked again; count a reuse
@@ -173,6 +178,17 @@ What these numbers can support, and what they cannot:
 - **Unknown stays unknown.** A counterpart without an outcome (result set 5) is
   neither a hit nor a miss, and a precision with no predicted outcome is NULL,
   not zero. No composite score is computed.
+- **Classifier 2 measures something else.** Since 0.6.1 outcomes carry
+  `classifier_version` 2. A file without symbol support that the counterpart edits
+  is a weak fact, so after a whole-file interaction its next verdict can be
+  CONTINUE `file_changed`, left to the merged checks, where under classifier 1 the
+  same landing gave REFRESH `fact_broken`. A file interaction followed by that
+  CONTINUE counts as predicted and not invalidated. Agreement under 2 is
+  therefore not comparable with 1, and every result set keeps the versions apart.
+- **Unbound names.** Since 0.6.1 each counterpart of `interaction.landed` carries
+  `names`, how many names its footprint tried to bind, beside `unresolved`. Quote
+  `unresolved` of `names` only where `names` is known and above zero: before 0.6.1
+  it is absent, and zero means no name was tried.
 
 ## Measuring notes (0.4.18)
 
@@ -253,7 +269,8 @@ and the next verdict is Dispatch's own.
    `failed`.
 3. `landing_counts`: over all Work, the Work landed, how many in batches, the batches,
    approvals (one per batch, one per single accept), suite runs and reuses, counted as
-   0.4.17 and 0.4.18 counted them.
+   0.4.17 and 0.4.18 counted them. Since 0.6.1 automatic application records its merged
+   checks too (`by: auto_apply`), so its runs and reuses are among them.
 
 An attached finish that checks in its workspace is counted from the `checks` table, so
 only a Work's last checks are seen. No event records a manual step, so neither query
@@ -269,6 +286,49 @@ Where each of 0.5.0's measured conditions reads from:
 - **One decision:** `batch_check_runs` rows with `passed` 1 and `full_runs` equal to
   `verifications`; then `approvals` over `landed_works`.
 - **Fast:** `suite_runs` over `landed_works` (at most 1.75), with `reuses` beside them.
+
+## Measuring edited files that changed (0.6.1)
+
+Each landing's `result.applied` names the verdict it was judged on and how it was let
+land ([coherence.md](coherence.md#the-accept-path), "What each landing records").
+`docs/queries/file-changed.sql` reads it, read-only, on a consistent copy of the
+database, made while nothing lands:
+
+```bash
+sqlite3 <state>/dispatch.db ".backup copy.db"
+sqlite3 -header -column copy.db < docs/queries/file-changed.sql
+```
+
+1. `applied_reconciliation`: every disagreement between the Work recorded as applied and
+   its `result.applied` events, both ways: `missing_event`, `duplicate_events`,
+   `orphan_event`, and a batch member listed by its batch with no event naming the batch
+   (`batch_member_unrecorded`) or the reverse (`batch_member_unlisted`). No row when they
+   agree.
+2. `file_changed_by_work`: one row per applied Work, zero included, with its landing, who
+   applied it, `gate.path`, its count of `file_changed`, the count's coverage, the key
+   the count was read from, and whether the source's tree after the landing matched the
+   one expected.
+3. `file_changed_by_landing`: one row per physical landing, a batch or a single Work, with
+   its Work, how many had a hit, the sum, the least certain coverage and the digest of the
+   patch that landed. A member's reasons count once each, even when two members name the
+   same path.
+4. `file_changed_totals`: landed Work, landings, landings with any hit, landings by
+   coverage, and trees that differed or were not seen.
+
+The verdict is read from the REFRESH a person overrode (`gate.overridden`), else from
+`gate.validity` (a source that had not moved, or a batch member's staged verdict), else
+from `coherence`. Coverage is `exact` under 20 reasons, `lower_bound` at the 20-reason
+bound, `inapplicable` for a `legacy` landing, which judges no fact, and `unknown` with no
+event or one from before 0.6.1. A count that is not known is NULL, never 0.
+
+The same rules hold as for the queries above, and two more:
+- **It counts how often the reason appeared,** not whether landing it was wise, and no
+  count, 0 included, says what automatic application would have done.
+- **A landed Work and a landing differ.** A batch is one landing of several Works; quote
+  both counts.
+
+`tests/measurement_queries.rs` checks every result set against counts derived by hand from
+`tests/fixtures/measurement/file-changed.jsonl`.
 
 ## What would falsify the positioning
 
@@ -337,6 +397,11 @@ can test what it cannot:
 
 If the facts then give true verdicts that L0 and the merged checks miss, or catch the
 same ones much earlier, this decision is reviewed again.
+
+**Since the review.** 0.6.1 applies the rule that 0.4.18 gave weak mentions to every file
+without symbol support that the Work edits, so a change to such a file underneath is
+decided by the merged checks, not by a REFRESH. That narrows what the facts decide, in line
+with the decision, and adds no language. Its cost is in the claims table above.
 
 ## Messaging rules
 

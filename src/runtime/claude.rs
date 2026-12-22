@@ -30,7 +30,7 @@ use serde_json::Value;
 use super::{EventKind, Hook, Reply, RuntimeEvent};
 use crate::{
     NeedsYouKind, Subagent,
-    orchestrator::{catchup, inbox},
+    orchestrator::{catchup, inbox, liveness},
     state::State,
 };
 
@@ -230,6 +230,13 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
     // takes no note or ask there: they are the Work's there.
     let agent = text("agent_id");
     let subagent = agent.and_then(|id| isolated(cwd?, id));
+    // What a stop lists running in its session, for the liveness of that
+    // session's subagents; a subagent's own stop keeps its list (`stopped`).
+    let parent = text("session_id").filter(|id| super::session_id(id));
+    let tasks = || listed(input, event?, agent);
+    if let (Some("Stop" | "SubagentStop"), Some(parent), None) = (event, parent, subagent) {
+        let _ = liveness::mark_tasks(state, parent, None, tasks);
+    }
     if subagent.is_none() && matches!(event, Some("SubagentStart" | "SubagentStop")) {
         return notice(Ok(Reply::Silent), None);
     }
@@ -268,7 +275,7 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
         };
     }
     if let (Some("SubagentStop"), Some(cwd), Some(id)) = (event, cwd, subagent) {
-        return notice(stopped(state, cwd, id), None);
+        return notice(stopped(state, cwd, parent, id, tasks), None);
     }
     if event == Some("PostToolUse") {
         let notes = deliver("PostToolUse").map(|notes| ("PostToolUse", notes));
@@ -337,19 +344,52 @@ pub fn handle(state: &State, input: &[u8]) -> Output {
 /// It runs once per response, so it never ends a session by itself: its
 /// Work's exact Δ is kept now, as Claude Code removes an unchanged worktree
 /// right after with no `WorktreeRemove`. A session whose run started under
-/// its agent lock ends when liveness sees that lock go, shortly after; one
-/// that started without, a resumed run, ends now. In a project nobody
-/// watches it decides from the files alone, as every hook there does: the
-/// owner finishes nothing there, a changed worktree stays, and an unchanged
-/// one holds nothing to keep.
-fn stopped(state: &State, cwd: &Path, agent_id: &str) -> Result<Reply> {
+/// its agent lock ends when liveness sees that lock go, shortly after, or,
+/// as the lock may stay, once a later stop of its `parent` session lists
+/// running neither it nor any task its own stop lists (`tasks`, kept before
+/// the stop is recorded); one that started without, a resumed run, ends
+/// now. In a project nobody watches it decides from the files alone, as
+/// every hook there does: the owner finishes nothing there, a changed
+/// worktree stays, and an unchanged one holds nothing to keep.
+fn stopped(
+    state: &State,
+    cwd: &Path,
+    parent: Option<&str>,
+    agent_id: &str,
+    tasks: impl FnOnce() -> Option<liveness::Listed>,
+) -> Result<Reply> {
     if super::unwatched(state, cwd) {
         return Ok(Reply::Silent);
     }
     let Some(workspace) = super::workspace(cwd) else {
         return Ok(Reply::Silent);
     };
-    super::stopped(state, &workspace, agent_id).context("keeping this subagent's changes")
+    let kept = parent.map_or(Ok(()), |parent| {
+        liveness::mark_tasks(state, parent, Some(agent_id), tasks)
+    });
+    let reply =
+        super::stopped(state, &workspace, agent_id).context("keeping this subagent's changes")?;
+    kept.context("keeping what this subagent's stop lists running")?;
+    Ok(reply)
+}
+
+/// The tasks a `Stop` or `SubagentStop` payload lists running in its
+/// session (`background_tasks`, since Claude Code 2.1.335), as this hook,
+/// of `agent` if any, reads them now.
+fn listed(input: &[u8], event: &str, agent: Option<&str>) -> Option<liveness::Listed> {
+    #[derive(Deserialize)]
+    struct Stopped {
+        background_tasks: Option<Vec<liveness::Task>>,
+    }
+    let tasks = serde_json::from_slice::<Stopped>(input)
+        .ok()?
+        .background_tasks?;
+    Some(liveness::Listed {
+        at: super::process_started().1,
+        event: event.into(),
+        agent: agent.map(str::to_owned),
+        tasks,
+    })
 }
 
 /// Whether the worktree holding `cwd` is locked by the hook's own session,

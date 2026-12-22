@@ -235,6 +235,8 @@ enum Command {
     },
     /// Accept and safely apply a result; without an ID, the only one waiting,
     /// or, when several can land together, all of them behind one approval.
+    /// Off a terminal, without an ID or --expect, it only shows what it would
+    /// land and the command that lands it.
     Accept(AcceptArgs),
     /// Reject a result without changing the source tree; without an ID, the
     /// only one waiting.
@@ -301,7 +303,8 @@ struct RunArgs {
     jsonl: bool,
 
     /// Apply the result automatically when verification passed and the work
-    /// is coherent with the current source. Records no human review.
+    /// is coherent with the current source. Records no human review. A result
+    /// whose edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 
@@ -343,7 +346,8 @@ struct RefreshArgs {
     jsonl: bool,
 
     /// Apply the result automatically when verification passed and the work
-    /// is coherent with the current source. Records no human review.
+    /// is coherent with the current source. Records no human review. A result
+    /// whose edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 }
@@ -375,7 +379,8 @@ struct AttachArgs {
     #[arg(long)]
     allow_unsafe_local: bool,
 
-    /// Apply automatically once the work is ready and coherent.
+    /// Apply automatically once the work is ready and coherent. A result whose
+    /// edited file without symbol support changed is held for your review.
     #[arg(long)]
     auto_apply: bool,
 
@@ -423,7 +428,8 @@ struct CloseArgs {
     #[arg(long, value_enum)]
     reason: dispatch::CloseReason,
 
-    /// The finished Work that replaces it; required with --reason superseded.
+    /// The Work that replaces it, attached Work in progress or a finished
+    /// result; required with --reason superseded.
     #[arg(long)]
     replacement: Option<String>,
 

@@ -18,7 +18,8 @@
 //!   in the next delivery.
 //! - **Marks**: a session's end, or a wait on the person, that a hook
 //!   reports. Each is one file under `marks/`, recorded on its Work by the
-//!   owner on its next tick, or by the next owner if none runs.
+//!   owner's fast pass, which runs each second, or by the next owner if
+//!   none runs.
 
 use std::{
     collections::HashSet,
@@ -357,24 +358,11 @@ pub(crate) fn mark(state: &State, mark: &Mark) -> Result<()> {
     write_durably(&path, &serde_json::to_vec(mark)?)
 }
 
-/// The owner's step, each tick, for the project at `root`, whose Work is
-/// `runs`: record the marks hooks left, the notes they delivered, and the
-/// notes whose Work is no longer in progress. Whatever cannot be done now
-/// (its Work busy) stays for a later tick; each error goes to `errors`.
-/// Returns whether anything was recorded.
-pub(crate) fn settle(
-    state: &State,
-    root: &Path,
-    runs: &[RunRecord],
-    errors: &mut Vec<anyhow::Error>,
-) -> bool {
-    let mut recorded = false;
-    let mut collect = |result: Result<bool>| match result {
-        Ok(changed) => recorded |= changed,
-        Err(error) => errors.push(error),
-    };
-    // Marks in the order they were made; one that waits holds back the
-    // later ones of its workspace.
+/// The owner's fast step, each second, for the project at `root`: record
+/// the marks hooks left, in the order they were made. One whose Work is busy
+/// stays for a later pass, and holds back the later ones of its workspace;
+/// each error goes to `errors`.
+pub(crate) fn marks(state: &State, root: &Path, errors: &mut Vec<anyhow::Error>) {
     let mut waiting = HashSet::new();
     for path in files(&state.root.join(MARKS), "json") {
         let mark = fs::read(&path)
@@ -385,9 +373,7 @@ pub(crate) fn settle(
             Ok(mark) => mark,
             Err(error) => {
                 let _ = fs::remove_file(&path);
-                collect(Err(
-                    error.context(format!("unreadable mark {}", path.display()))
-                ));
+                errors.push(error.context(format!("unreadable mark {}", path.display())));
                 continue;
             }
         };
@@ -400,8 +386,22 @@ pub(crate) fn settle(
         if !matches!(applied, Ok(Some(_))) {
             waiting.insert(mark.workspace.clone());
         }
-        collect(applied.map(|applied| applied == Some(true)));
+        if let Err(error) = applied {
+            errors.push(error);
+        }
     }
+}
+
+/// The owner's step, each tick, for the project whose Work is `runs`: record
+/// the notes hooks delivered, and the notes whose Work is no longer in
+/// progress. Whatever cannot be done now (its Work busy) stays for a later
+/// tick; each error goes to `errors`. Returns whether anything was recorded.
+pub(crate) fn settle(state: &State, runs: &[RunRecord], errors: &mut Vec<anyhow::Error>) -> bool {
+    let mut recorded = false;
+    let mut collect = |result: Result<bool>| match result {
+        Ok(changed) => recorded |= changed,
+        Err(error) => errors.push(error),
+    };
     let inbox = state.root.join(INBOX);
     for path in files(&inbox.join("delivered"), "json") {
         collect(delivered(state, &path, runs));
@@ -664,9 +664,16 @@ mod tests {
     fn tick(state: &State, run: &RunRecord) -> bool {
         let mut errors = Vec::new();
         let runs = [state.load_run(&run.id).unwrap()];
-        let recorded = settle(state, &run.source_path, &runs, &mut errors);
+        let recorded = settle(state, &runs, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         recorded
+    }
+
+    /// The owner's fast step, which must not fail.
+    fn pass(state: &State, run: &RunRecord) {
+        let mut errors = Vec::new();
+        marks(state, &run.source_path, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     fn workspace_of(run: &RunRecord) -> PathBuf {
@@ -697,11 +704,14 @@ mod tests {
         assert!(files(&state.root.join("inbox/delivered"), "json").is_empty());
         assert!(!tick(&state, &run), "nothing more to record");
         // Busy Work is written later: nothing now, and the owner never waits.
+        // It returns while the lock is held, so it did not wait for it to be
+        // free; within `SEND_WAIT`, the shortest wait Dispatch takes for a
+        // run's lock (`send`, typed commands), so it did not wait as they do.
         let _busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
         let started = std::time::Instant::now();
         assert!(!write(&state, &run.id, &notes(&[("n4", "four")])).unwrap());
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < SEND_WAIT,
             "the owner waited {:?} for a busy run",
             started.elapsed()
         );
@@ -1055,7 +1065,7 @@ mod tests {
         mark(&state, &waiting(workspace_of(&run), &run.source_path, "s2")).unwrap();
         let elsewhere = temp.path().join("elsewhere");
         mark(&state, &waiting(elsewhere, &run.source_path, "s1")).unwrap();
-        assert!(tick(&state, &run));
+        pass(&state, &run);
         let waits = || {
             state
                 .load_run(&run.id)
@@ -1082,13 +1092,13 @@ mod tests {
             ..waiting(workspace_of(&run), &run.source_path, "s3")
         };
         super::mark(&state, &locked).unwrap();
-        assert!(tick(&state, &run));
+        pass(&state, &run);
         assert_eq!(waits().unwrap().session_id, "s3");
         assert_eq!(events(&state, &run, "runtime.needs_you").len(), 2);
     }
 
     #[test]
-    fn a_mark_on_busy_work_waits_for_a_later_tick_without_stalling_this_one() {
+    fn a_mark_on_busy_work_waits_for_a_later_pass_without_stalling_this_one() {
         let (_temp, state, run) = attached();
         with_session(&state, &run);
         let at = Utc::now();
@@ -1113,19 +1123,22 @@ mod tests {
             },
         )
         .unwrap();
-        // A typed command holds the run's lock, as `finish` does through its checks.
+        // A typed command holds the run's lock, as `finish` does through its
+        // checks. The pass returns while it is held, and within `SEND_WAIT`,
+        // the shortest wait Dispatch takes for a run's lock: it waits neither
+        // for the lock to be free nor as `send` and typed commands do.
         let busy = OperationLock::acquire(&run_lock(&state, &run.id), "busy").unwrap();
         let started = std::time::Instant::now();
-        assert!(!tick(&state, &run));
+        pass(&state, &run);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the tick waited {:?} for a busy run",
+            started.elapsed() < SEND_WAIT,
+            "the pass waited {:?} for a busy run",
             started.elapsed()
         );
         assert_eq!(files(&state.root.join(MARKS), "json").len(), 1);
         assert!(events(&state, &run, "runtime.needs_you").is_empty());
         drop(busy);
-        assert!(tick(&state, &run));
+        pass(&state, &run);
         assert_eq!(events(&state, &run, "runtime.needs_you").len(), 1);
         assert!(files(&state.root.join(MARKS), "json").is_empty());
     }

@@ -46,13 +46,68 @@ pub struct SourceSnapshot {
 pub struct ApplyReport {
     pub candidate_label: String,
     pub files_changed: u64,
-    /// What landed instead of Δ, merged 3-way from S0 (`LANDED_PATCH`).
+    /// The frozen Δ's digest, read before anything was applied.
+    pub delta_digest: String,
+    /// What landed instead of Δ: Δ merged 3-way from S0 (`LANDED_PATCH`),
+    /// or a batch's one patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_patch: Option<PathBuf>,
+    /// The digest of `landed_patch`, read before it was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_digest: Option<String>,
     /// The paths it changed that did not hold the merge right after it
     /// landed (`unlanded`): the landing is not confirmed there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<PathBuf>,
+    pub trees: Trees,
+}
+
+/// The working tree of a landing's source as Git saw it right before and
+/// right after the landing (`world_tree`), and the tree the applied patch
+/// makes of the first, staged apart from it: `None` for a plain directory,
+/// and for each that could not be seen. An editor can write under
+/// Dispatch's lock, so `after` is observed, never taken from `expected`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trees {
+    pub before: Option<String>,
+    pub expected: Option<String>,
+    pub after: Option<String>,
+}
+
+impl Trees {
+    /// `run`'s source before `patch` lands on it.
+    pub(crate) fn before(run: &RunRecord, patch: &Path) -> Self {
+        let before = observed_tree(run);
+        let expected = before.as_deref().and_then(|tree| {
+            let git = || git_command(&run.source_path);
+            match stage(&git, tree, &[Patch::new(patch, &run.baseline_path)], false) {
+                Ok(Stage::Staged { tree }) => Some(tree),
+                _ => None,
+            }
+        });
+        Self {
+            before,
+            expected,
+            after: None,
+        }
+    }
+
+    /// Whether the source right after is the tree the patch makes of it
+    /// before: `None` when either is unknown.
+    pub fn matches(&self) -> Option<bool> {
+        Some(self.after.as_ref()? == self.expected.as_ref()?)
+    }
+}
+
+/// The tree of `run`'s source as it is now (`world_tree`), or `None` for a
+/// plain directory or when it cannot be seen.
+pub(crate) fn observed_tree(run: &RunRecord) -> Option<String> {
+    if matches!(run.source_kind, SourceKind::Directory) {
+        return None;
+    }
+    world_tree(&run.source_path)
+        .inspect_err(|error| tracing::debug!("could not observe the source's tree: {error:#}"))
+        .ok()
 }
 
 /// Resolve an explicit source directory, or the current directory when omitted.
@@ -4000,6 +4055,44 @@ mod tests {
         assert_eq!(unlanded(&run, &paths, &tree), [PathBuf::from("agent.txt")]);
         // Git cannot read a tree that is not there: nothing is confirmed.
         assert_eq!(unlanded(&run, &paths, &"0".repeat(40)), paths);
+    }
+
+    /// A landing's trees are what Git sees: the tree after is the tree Δ
+    /// makes of the one before, until an editor writes an unrelated file
+    /// under the lock; a source Git cannot read, or a plain directory, has
+    /// none, and nothing is said to match.
+    #[test]
+    fn a_landings_trees_are_observed_and_compared_only_when_seen() {
+        let temp = TempDir::new().unwrap();
+        let source = twenty_line_source(&temp);
+        let run = edited_run(&temp, &source, "agent", "a.txt");
+        let delta = run.candidates[0].diff_path.clone();
+
+        let mut trees = Trees::before(&run, &delta);
+        let before = trees.before.clone().unwrap();
+        assert_eq!(before, run_git(&source, &["rev-parse", "HEAD^{tree}"]));
+        apply_through_world(&run, &delta);
+        trees.after = observed_tree(&run);
+        assert_eq!(trees.matches(), Some(true));
+        assert_ne!(trees.after.as_deref(), Some(before.as_str()));
+
+        write(&source.join("b.txt"), "an editor's\n");
+        trees.after = observed_tree(&run);
+        assert_eq!(trees.matches(), Some(false));
+
+        let unreadable = RunRecord {
+            source_path: temp.path().join("not-a-checkout"),
+            ..run.clone()
+        };
+        fs::create_dir(&unreadable.source_path).unwrap();
+        assert_eq!(observed_tree(&unreadable), None);
+        trees.after = None;
+        assert_eq!(trees.matches(), None);
+        let plain = RunRecord {
+            source_kind: SourceKind::Directory,
+            ..run
+        };
+        assert_eq!(Trees::before(&plain, &delta), Trees::default());
     }
 
     /// `patch` applied to `run`'s source through the digest of its world now.
