@@ -114,6 +114,11 @@ impl State {
     pub fn append_event(&self, event: &EventRecord) -> Result<()> {
         let path = self.events_path(&event.run_id);
         let _lock = self.projection_lock(&event.run_id)?;
+        // A reader's repair between the commit and this append may have
+        // projected the event already.
+        if projected_sequences(&path).contains(&event.sequence) {
+            return Ok(());
+        }
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -226,14 +231,7 @@ impl State {
             return Ok(());
         }
         let _lock = self.projection_lock(run_id)?;
-        let saved = fs::read(&path).ok().and_then(|current| {
-            current
-                .split(|byte| *byte == b'\n')
-                .filter_map(|line| {
-                    serde_json::from_slice::<serde_json::Value>(line).ok()?["sequence"].as_u64()
-                })
-                .max()
-        });
+        let saved = projected_sequences(&path).into_iter().max();
         if saved > events.last().map(|event| event.sequence) {
             return Ok(());
         }
@@ -319,6 +317,19 @@ fn current(
         "run metadata identity does not match directory {id}"
     );
     Ok((run, behind))
+}
+
+/// The sequences of the events the `events.jsonl` at `path` holds.
+fn projected_sequences(path: &Path) -> Vec<u64> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            serde_json::from_slice::<serde_json::Value>(line).ok()?["sequence"].as_u64()
+        })
+        .collect()
 }
 
 /// Replace `path` with `bytes` through a uniquely named temporary file in the
@@ -498,6 +509,23 @@ mod projection_tests {
         publish(&state, &db, &mut run, "later");
         state.repair_event_projection(&run.id, &loaded).unwrap();
         assert_eq!(events(&state, &run.id), ["run.created", "later"]);
+    }
+
+    /// A reader loads between a writer's commit and its append: the reader's
+    /// repair projects the committed event, and the append must not add it
+    /// again.
+    #[test]
+    fn an_append_after_a_repair_that_projected_its_event_adds_nothing() {
+        let (_temp, state, db, mut run) = published();
+        let event = EventRecord {
+            run_id: run.id.clone(),
+            event_type: "closed".into(),
+            ..Default::default()
+        };
+        let event = db.commit_transition(&mut run, event).unwrap();
+        state.load_run(&run.id).unwrap();
+        state.append_event(&event).unwrap();
+        assert_eq!(events(&state, &run.id), ["run.created", "closed"]);
     }
 
     /// `sync_run` changes the committed run at its revision. A reader loads
