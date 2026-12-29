@@ -3,6 +3,7 @@ name: Stability
 # The twenty-clean-runs bar: the whole suite, run repeatedly on both shipped
 # platforms, and on macOS also under load. Failures are listed with counts in
 # the step summary, and each failing run's log is uploaded. Nothing is retried.
+# A platform's runs may be split across jobs, each running its part of them.
 on:
   schedule:
     - cron: "17 7 * * *"
@@ -19,19 +20,25 @@ permissions:
 
 jobs:
   stability:
-    name: stability (${{ matrix.os }}${{ matrix.loops > 0 && ', under load' || '' }})
+    name: stability (${{ matrix.os }}${{ matrix.loops > 0 && ', under load' || '' }}${{ matrix.parts > 1 && format(', part {0} of {1}', matrix.part, matrix.parts) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, loops: 0 }
-          - { os: macos-15, loops: 0 }
+          - { os: ubuntu-22.04, loops: 0, part: 1, parts: 1 }
+          # A macOS job of all its runs takes 340 to 357 minutes, at the edge
+          # of the 360 GitHub allows one job, so its runs are split in two.
+          - { os: macos-15, loops: 0, part: 1, parts: 2 }
+          - { os: macos-15, loops: 0, part: 2, parts: 2 }
           # macOS has no test image, so its load runs on the runner itself.
-          - { os: macos-15, loops: 16 }
+          - { os: macos-15, loops: 16, part: 1, parts: 2 }
+          - { os: macos-15, loops: 16, part: 2, parts: 2 }
     env:
       RUNS: ${{ inputs.runs || 20 }}
+      PART: ${{ matrix.part }}
+      PARTS: ${{ matrix.parts }}
     steps:
       - uses: actions/checkout@v6
 
@@ -60,7 +67,7 @@ jobs:
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
 
-      - name: Build the tests once, then run the suite ${{ env.RUNS }} times
+      - name: Build the tests once, then run its part of the suite's ${{ env.RUNS }} runs
         id: repeat
         env:
           DISPATCH_DOCKER_TARGET_DIR: ${{ runner.temp }}/cargo-target
@@ -90,7 +97,11 @@ jobs:
 
           : > failures.txt
           failed_runs=0
+          part_runs=0
           for i in $(seq 1 "$RUNS"); do
+            # Run i belongs to part (i - 1) % PARTS + 1.
+            [ $(((i - 1) % PARTS + 1)) -eq "$PART" ] || continue
+            part_runs=$((part_runs + 1))
             log="stability-logs/run-$i.log"
             status=0
             suite cargo test --locked --no-fail-fast > "$log" 2>&1 || status=$?
@@ -110,7 +121,7 @@ jobs:
           done
 
           {
-            echo "## Stability on ${{ matrix.os }}${{ matrix.loops > 0 && ', under load' || '' }}: $((RUNS - failed_runs))/$RUNS clean runs"
+            echo "## Stability on ${{ matrix.os }}${{ matrix.loops > 0 && ', under load' || '' }}${{ matrix.parts > 1 && format(', part {0} of {1}', matrix.part, matrix.parts) || '' }}: $((part_runs - failed_runs))/$part_runs clean runs of $RUNS"
             if [ "$failed_runs" -gt 0 ]; then
               echo
               echo "| Failing test | Runs failed |"
@@ -126,7 +137,7 @@ jobs:
         if: steps.repeat.outputs.failed_runs != '' && steps.repeat.outputs.failed_runs != '0'
         uses: actions/upload-artifact@v4
         with:
-          name: stability-failures-${{ matrix.os }}-${{ matrix.loops }}
+          name: stability-failures-${{ matrix.os }}-${{ matrix.loops }}-${{ matrix.part }}
           path: stability-logs/run-*.log
           if-no-files-found: error
 
